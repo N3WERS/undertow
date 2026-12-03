@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import type { JSX } from 'react'
 import { IconClose, IconShrink, IconWave, IconX } from './Icons'
+import { useFocusTrap } from '../useFocusTrap'
 
 interface Props {
   onTray: () => void
@@ -10,6 +11,8 @@ interface Props {
 
 export default function CloseDialog({ onTray, onQuit, onCancel }: Props): JSX.Element {
   const primary = useRef<HTMLButtonElement | null>(null)
+  const card = useRef<HTMLDivElement | null>(null)
+  useFocusTrap(card)
 
   useEffect(() => {
     primary.current?.focus()
@@ -32,6 +35,7 @@ export default function CloseDialog({ onTray, onQuit, onCancel }: Props): JSX.El
     >
       <div
         className="close-card"
+        ref={card}
         role="dialog"
         aria-modal="true"
         aria-labelledby="close-title"

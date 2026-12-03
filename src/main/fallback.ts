@@ -9,10 +9,12 @@
  * запуск того же трека не тратил 2–3 секунды на поиск.
  */
 import { app } from 'electron'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
+import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
 import * as youtube from './providers/youtube'
 import { ytSearchResolve } from './ytdlp'
+import { cleanTitle, scoreMatch, type MatchScore } from '../shared/match'
+import { LruSet } from '../shared/lru'
 import type { ResolvedStream, Track } from './providers/types'
 
 interface Mapping {
@@ -40,51 +42,35 @@ function filePath(): string {
 
 function load(): MapFile {
   if (cache) return cache
-  try {
-    cache = JSON.parse(readFileSync(filePath(), 'utf8')) as MapFile
-  } catch {
-    cache = {}
+  const result = readJson<Partial<MapFile>>(filePath(), {
+    fallback: {},
+    validate: (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+  })
+  if (result.corrupt && result.corruptRaw) quarantineCorrupt(filePath(), result.corruptRaw)
+  cache = {}
+  if (result.value && typeof result.value === 'object') {
+    for (const [id, mapping] of Object.entries(result.value)) {
+      // мусорные записи без videoId не нужны: по ним всё равно ищем заново
+      if (mapping && typeof mapping === 'object' && typeof mapping.videoId === 'string' && mapping.videoId) {
+        cache[id] = mapping
+      }
+    }
   }
   return cache
 }
 
 function save(): void {
-  const data = load()
-  const file = filePath()
-  try {
-    const dir = dirname(file)
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-    const tmp = `${file}.tmp`
-    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8')
-    renameSync(tmp, file)
-  } catch (e) {
-    console.error('[fallback] не сохранил карту:', e instanceof Error ? e.message : e)
-  }
+  // jsonStore: очередь записей по файлу, уникальный tmp, fsync и `.bak`
+  void writeJson(filePath(), load(), true)
 }
 
-/** Нормализация для сравнения названий: без регистра, скобок и пунктуации. */
-function normalize(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
-function overlap(a: string, b: string): number {
-  const ta = new Set(normalize(a).split(' ').filter((w) => w.length > 1))
-  const tb = new Set(normalize(b).split(' ').filter((w) => w.length > 1))
-  if (!ta.size || !tb.size) return 0
-  let hit = 0
-  for (const w of ta) if (tb.has(w)) hit += 1
-  return hit / Math.max(ta.size, tb.size)
-}
+// 4.1: нормализация названий и исполнителей больше не дублируется — единый
+// матчер в src/shared/match.ts (транслит, ё→е, штраф за неизвестную длительность).
+// Здесь остаётся только то, что специфично для YouTube: канал и «официальность».
 
 /** Убирает из названия хвосты вроде «(Remastered 2011)», чтобы поиск не промахнулся. */
 function searchQuery(track: Track): string {
-  const clean = (s: string) => s.replace(/\((?:feat|ft|prod|remaster|live|version)[^)]*\)/gi, ' ').trim()
-  return `${clean(track.artist)} ${clean(track.title)}`.replace(/\s+/g, ' ').trim()
+  return `${cleanTitle(track.artist)} ${cleanTitle(track.title)}`.replace(/\s+/g, ' ').trim()
 }
 
 function toTrack(trackId: string, m: Mapping): Track {
@@ -102,13 +88,19 @@ function toTrack(trackId: string, m: Mapping): Track {
 
 const STORE_LIMIT = 5000
 
-/** Видео, которые уже не отдали поток: не выбираем их повторно при redo. */
-const badVideos = new Set<string>()
+/**
+ * Видео, которые уже не отдали поток: не выбираем их повторно при redo.
+ * Раньше это был безразмерный Set — за долгую сессию он копил всё, что
+ * вообще когда-либо не открылось. Хватает ограниченного «недавнего» списка.
+ */
+const badVideos = new LruSet<string>(500)
 
 interface Candidate {
   track: Track
   delta: number
   titleScore: number
+  /** полная оценка единого матчера: название + исполнитель + длительность */
+  match: MatchScore
   score: number
   artistHit: boolean
   official: boolean
@@ -120,10 +112,14 @@ const BAD_VERSION =
   /(remix|slowed|sped ?up|nightcore|8d|reverb|cover|acoustic|piano|guitar|instrumental|karaoke|tribute|минус|\balt\.? ?version|\balternate|\blive\b|\bextended\b|\bedit\b|rework|bootleg|mashup)/i
 /** Признаки официальной загрузки. */
 const OFFICIAL = /(official|topic|records|ost|label)/i
+/**
+ * Ворота матчера для YouTube. Длительность тут не главный сигнал (клипы и
+ * radio-версии гуляют на ±20 с), поэтому допуск шире, чем у Яндекса, а
+ * название весит больше — оно и раньше было решающим.
+ */
+const MATCH_OPTIONS = { strict: 0.62, unknownDuration: 0.88, toleranceSec: 20, titleWeight: 0.72 }
 
 function rate(track: Track, results: Track[]): Candidate[] {
-  const want = track.durationSec
-  const artistTokens = normalize(track.artist).split(' ').filter((w) => w.length > 1)
   const originalHasBad = BAD_VERSION.test(track.title)
 
   return results
@@ -135,33 +131,37 @@ function rate(track: Track, results: Track[]): Candidate[] {
         !badVideos.has(r.id.replace(/^yt:/, ''))
     )
     .map((r) => {
-      const delta = want != null && r.durationSec != null ? Math.abs(r.durationSec - want) : 0
-      let titleScore = Math.max(overlap(track.title, r.title), overlap(track.artist, r.title) * 0.7)
-
-      const haystack = normalize(`${r.title} ${r.artist}`)
-      const artistHit = artistTokens.some((w) => haystack.includes(w))
-      if (artistHit) titleScore = Math.min(1, titleScore + 0.15)
+      const delta = track.durationSec != null && r.durationSec != null ? Math.abs(r.durationSec - track.durationSec) : 0
+      // 4.1: оценка считается единым матчером (транслит, ё→е, частичное
+      // совпадение слов). Бонусы за канал/официальность остаются поверх —
+      // это специфика YouTube, которой в общем матчере быть не должно.
+      const match = scoreMatch(
+        { title: track.title, artist: track.artist, durationSec: track.durationSec },
+        { title: r.title, artist: r.artist, durationSec: r.durationSec },
+        MATCH_OPTIONS
+      )
+      let titleScore = Math.max(match.title, (match.artist ?? 0) * 0.7)
+      const artistHit = (match.artist ?? 0) >= 0.34
+      if (artistHit) titleScore = Math.min(1, titleScore + 0.08)
       // чужой канал без упоминания исполнителя — обычно не тот трек
-      else titleScore *= 0.8
+      else titleScore *= 0.9
 
       const uploader = `${r.artist}`.toLowerCase()
       const topic = /- ?topic$/i.test(r.artist)
       const official = OFFICIAL.test(uploader) || /official (audio|video)/i.test(r.title)
-      if (topic) titleScore = Math.min(1, titleScore + 0.18)
-      else if (official) titleScore = Math.min(1, titleScore + 0.12)
+      if (topic) titleScore = Math.min(1, titleScore + 0.08)
+      else if (official) titleScore = Math.min(1, titleScore + 0.05)
 
       // чужая версия (ремикс, замедленная, концерт) — сильный минус,
       // иначе на «Sweet Dreams» подхватывается Alt. Version вместо оригинала
       const badVersion = !originalHasBad && BAD_VERSION.test(r.title)
       if (badVersion) titleScore *= 0.55
 
-      // трек с «лишними» словами в названии обычно менее точен
-      const wantWords = normalize(track.title).split(' ').length
-      const gotWords = normalize(r.title).split(' ').length
-      if (gotWords > wantWords + 3) titleScore *= 0.92
-
-      const score = titleScore - delta / 120
-      return { track: r, delta, titleScore, score, artistHit, official, badVersion }
+      // Итог — смесь общего матчера и YouTube-специфичных поправок: матчер
+      // даёт устойчивость к транслиту и неизвестной длительности, поправки —
+      // к качеству загрузки. Длительность уже учтена внутри match.total.
+      const score = match.total * 0.6 + titleScore * 0.4 - Math.min(delta, 60) / 300
+      return { track: r, delta, titleScore, match, score, artistHit, official, badVersion }
     })
     .sort((a, b) => b.score - a.score)
 }
@@ -355,8 +355,13 @@ async function fastTry(track: Track): Promise<{ mapping: Mapping; stream: Resolv
     const rated = rate(track, [found])[0]
     if (!rated) return null
 
-    // на быстром пути нет альтернатив для сравнения — требуем больше уверенности
-    const strict = !rated.badVersion && rated.titleScore >= 0.5 && (rated.delta <= 12 || track.durationSec == null)
+    // на быстром пути нет альтернатив для сравнения — требуем больше уверенности,
+    // но решение принимает общий матчер (4.1), а не отдельная формула
+    const strict =
+      !rated.badVersion &&
+      rated.match.total >= 0.66 &&
+      rated.titleScore >= 0.45 &&
+      (track.durationSec == null || rated.delta <= 15)
     if (!strict) {
       console.log(`[fallback] быстрый путь не подошёл: ${one.title} (score ${rated.titleScore.toFixed(2)}, Δ${Math.round(rated.delta)})`)
       return null

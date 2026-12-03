@@ -272,7 +272,7 @@ export async function youtubeAlbumPage(ref: {
   trackTitle?: string
 }): Promise<BrowsePage> {
   const albumId = (ref.id ?? '').replace(/^yt-album:/, '')
-  if (/^MPREb/.test(albumId)) {
+  if (albumId.startsWith('MPREb')) {
     try {
       const page = await albumPageFromId(albumId)
       if (albumFits(page, ref)) return page

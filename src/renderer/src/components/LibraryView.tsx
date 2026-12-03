@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { SavedAlbum, Track } from '../types'
+import type { SavedAlbum, Track } from '../../../shared/types'
 import TrackList from './TrackList'
 import { enqueueDownloads } from '../downloads'
 import { IconPlay, IconSearch, IconX } from './Icons'

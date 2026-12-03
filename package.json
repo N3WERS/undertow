@@ -1,17 +1,24 @@
 {
   "name": "undertow",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "private": true,
   "type": "module",
   "description": "Undertow — personal music streaming client",
   "main": "./out/main/index.mjs",
   "scripts": {
     "dev": "electron-vite dev",
-    "build": "electron-vite build",
+    "dev:safe": "electron-vite dev --noSandbox -- --user-data-dir=.devdata",
+    "typecheck": "tsc -b",
+    "test": "node --experimental-strip-types scripts/run-tests.ts",
+    "test:watch": "node --watch --experimental-strip-types scripts/run-tests.ts",
+    "check": "npm run typecheck && npm run lint && npm test",
+    "build": "npm run typecheck && electron-vite build",
     "preview": "electron-vite preview",
-    "dist": "npm run build:helper && electron-vite build && electron-builder --win --publish never",
-    "dist:dir": "npm run build:helper && electron-vite build && electron-builder --win --dir",
-    "build:helper": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-helper.ps1"
+    "dist": "npm run typecheck && npm run build:helper && npm run zapret:manifest && electron-vite build && electron-builder --win --publish never",
+    "dist:dir": "npm run typecheck && npm run build:helper && npm run zapret:manifest && electron-vite build && electron-builder --win --dir",
+    "build:helper": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-helper.ps1",
+    "zapret:manifest": "node --experimental-strip-types scripts/zapret-manifest.ts",
+    "lint": "oxlint src"
   },
   "devDependencies": {
     "@types/react": "^19.3.0",
@@ -21,10 +28,12 @@
     "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",
     "hls.js": "^1.7.4",
+    "oxlint": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8"
+    "vite": "^8.3.8",
+    "vitest": "^3.2.7"
   },
   "dependencies": {
     "discord-rpc": "^4.0.1",
@@ -73,7 +82,10 @@
         "provider": "github",
         "owner": "N3WERS",
         "repo": "undertow",
-        "releaseType": "release"
+        "releaseType": "release",
+        "publisherName": [
+          "N3WERS"
+        ]
       }
     ],
     "asar": true,
@@ -86,17 +98,19 @@
           ]
         }
       ],
-      "icon": "build/icon.ico"
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": true,
+      "verifyUpdateCodeSignature": true
     },
     "nsis": {
       "oneClick": false,
       "perMachine": true,
-      "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Undertow",
       "artifactName": "Undertow-Setup-${version}.${ext}",
-      "include": "build/installer.nsh"
+      "include": "build/installer.nsh",
+      "allowToChangeInstallationDirectory": true
     }
   }
 }

@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import type { OfflineEntry, OfflineProgress, Track } from './types'
+import type { OfflineEntry, OfflineProgress, Track } from '../../shared/types'
 import { notify } from './notify'
 
 export interface OfflineState {

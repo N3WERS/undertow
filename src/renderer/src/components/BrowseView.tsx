@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { BrowsePage, Track } from '../types'
+import type { BrowsePage, Track } from '../../../shared/types'
 import TrackList from './TrackList'
 import { IconBookmark, IconDownload, IconPlay, IconRadio, IconWave } from './Icons'
 import { enqueueDownloads } from '../downloads'

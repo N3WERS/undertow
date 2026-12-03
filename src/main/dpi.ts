@@ -12,6 +12,7 @@
  */
 import { app, dialog } from 'electron'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { connect } from 'node:net'
 import {
   existsSync,
@@ -97,18 +98,21 @@ function bundledRoot(): string {
     : join(app.getAppPath(), 'resources', 'zapret')
 }
 
-function candidateRoots(): string[] {
-  const desktop = app.getPath('desktop')
-  const downloads = app.getPath('downloads')
-  const documents = app.getPath('documents')
-  return [
-    join(desktop, 'zprtnew'),
-    join(desktop, 'zapret-discord-youtube'),
-    join(downloads, 'zprtnew'),
-    join(downloads, 'zapret-discord-youtube'),
-    join(documents, 'zprtnew'),
-    join(documents, 'zapret-discord-youtube')
-  ]
+/**
+ * Папки, которые мы НЕ угадываем.
+ *
+ * Раньше приложение само искало `winws.exe` в Desktop/Downloads/Documents и
+ * запускало его от имени администратора. Любой процесс пользователя мог
+ * положить туда свой `winws.exe` (вместе с подложными DLL) и дождаться
+ * повышения прав. Теперь запускаем только встроенную копию из resources
+ * или папку, которую пользователь явно выбрал в настройках.
+ */
+function installRoots(): string[] {
+  const configured = readConfig().zapretPath
+  const bundled = bundledRoot()
+  const roots = [bundled]
+  if (configured && configured.toLowerCase() !== bundled.toLowerCase()) roots.push(configured)
+  return roots
 }
 
 function locate(root: string, bundled = false): Install | null {
@@ -132,9 +136,7 @@ function locate(root: string, bundled = false): Install | null {
 }
 
 function install(): Install | null {
-  const configured = readConfig().zapretPath
-  const bundled = bundledRoot()
-  const roots = [...(configured ? [configured] : []), bundled, ...candidateRoots()]
+  const roots = installRoots()
   const seen = new Set<string>()
   let incomplete: Install | null = null
 
@@ -144,12 +146,68 @@ function install(): Install | null {
     const key = root.toLowerCase()
     if (seen.has(key)) continue
     seen.add(key)
-    const found = locate(root, key === bundled.toLowerCase())
+    const found = locate(root, key === bundledRoot().toLowerCase())
     if (!found) continue
     if (found.missing.length === 0) return found
     if (!incomplete) incomplete = found
   }
   return incomplete
+}
+
+interface Manifest {
+  version: number
+  algorithm: string
+  files: Record<string, string>
+}
+
+/** Манифест хэшей поставляемых бинарей (`resources/zapret/manifest.json`). */
+function readManifest(): Manifest | null {
+  try {
+    const raw = readFileSync(join(bundledRoot(), 'manifest.json'), 'utf8')
+    const parsed = JSON.parse(raw) as Partial<Manifest>
+    if (!parsed || typeof parsed !== 'object' || !parsed.files) return null
+    const files: Record<string, string> = {}
+    for (const [rel, hash] of Object.entries(parsed.files)) {
+      if (typeof hash === 'string' && /^[0-9a-f]{64}$/i.test(hash)) files[rel] = hash.toLowerCase()
+    }
+    return { version: 1, algorithm: 'sha256', files }
+  } catch {
+    return null
+  }
+}
+
+function sha256(path: string): string {
+  return createHash('sha256').update(readFileSync(path)).digest('hex')
+}
+
+/**
+ * Проверка целостности бинарей zapret перед запуском с повышенными правами.
+ *
+ * winws и драйвер WinDivert запускаются службой от SYSTEM, поэтому подмена
+ * файла в `resources\zapret\bin` (или в выбранной пользователем папке) — это
+ * готовый способ выполнить свой код от SYSTEM. Сверяем SHA-256 с манифестом,
+ * который лежит во встроенной копии: пользовательская папка принимается,
+ * только если в ней те же самые бинари.
+ *
+ * Fail-closed: нет манифеста, нет файла, хэш не совпал — запуск запрещён.
+ */
+function verifyIntegrity(found: Install): string | null {
+  const manifest = readManifest()
+  if (!manifest) return 'Повреждён установщик: не найден манифест файлов обхода DPI. Переустанови Undertow.'
+  for (const [rel, expected] of Object.entries(manifest.files)) {
+    const path = join(found.root, rel)
+    if (!existsSync(path)) return `Не хватает файла обхода DPI: ${rel}. Переустанови Undertow.`
+    let actual = ''
+    try {
+      actual = sha256(path)
+    } catch {
+      return `Не удалось прочитать файл обхода DPI: ${rel}.`
+    }
+    if (actual !== expected) {
+      return `Файл обхода DPI ${rel} не совпал с поставкой — запуск отменён. Переустанови Undertow.`
+    }
+  }
+  return null
 }
 
 function psQuote(text: string): string {
@@ -384,10 +442,13 @@ ${argsPs}
 function startElevatedSupervisor(): Promise<void> {
   return new Promise((resolve, reject) => {
     const script = scriptPath()
-    const command =
-      `$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -PassThru ` +
-      `-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','${psQuote(script)}'); ` +
-      `if (-not $p) { exit 1 }`
+    const body = readFileSync(script, 'utf8').replace(/^\uFEFF/, '')
+    // TOCTOU: раньше скрипт писался на диск и запускался по пути `-File`.
+    // Между записью и запускающимся от админа PowerShell любой процесс
+    // пользователя успевал подменить `supervise.ps1`. Теперь тело передаётся
+    // в `-EncodedCommand` (UTF-16LE base64) — файл на диске только для отладки.
+    const encoded = Buffer.from(body, 'utf16le').toString('base64')
+    const command = `$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${encoded}'); if (-not $p) { exit 1 }`
     execFile(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
@@ -433,6 +494,21 @@ export async function getStatus(): Promise<DpiStatus> {
       bundled: found.bundled,
       mode,
       error: `В папке zapret не хватает: ${found.missing.join(', ')}`
+    }
+  }
+
+  // Подменённые бинари не запускаем и не показываем как доступные.
+  const integrity = found ? verifyIntegrity(found) : null
+  if (integrity) {
+    return {
+      supported,
+      available: false,
+      running: service.reachable ? service.running : Boolean(await runningPid()),
+      state: 'error',
+      path,
+      bundled: Boolean(found?.bundled),
+      mode,
+      error: integrity
     }
   }
 
@@ -496,6 +572,12 @@ export async function setEnabled(on: boolean): Promise<DpiStatus> {
   if (!found) throw new Error('Не найдены файлы zapret. Укажи папку в настройках.')
   if (found.missing.length > 0) {
     throw new Error(`В папке zapret не хватает: ${found.missing.join(', ')}`)
+  }
+  // До любого повышения прав: служба от SYSTEM не должна запускать подменённый бинарь.
+  const integrity = verifyIntegrity(found)
+  if (integrity) {
+    lastError = integrity
+    throw new Error(integrity)
   }
 
   const service = await serviceProbe()
@@ -611,6 +693,8 @@ export async function chooseFolder(): Promise<DpiStatus> {
   if (found.missing.length > 0) {
     throw new Error(`В папке zapret не хватает: ${found.missing.join(', ')}`)
   }
+  const integrity = verifyIntegrity(found)
+  if (integrity) throw new Error(integrity)
   writeConfig({ ...readConfig(), zapretPath: root })
   lastError = null
   return getStatus()

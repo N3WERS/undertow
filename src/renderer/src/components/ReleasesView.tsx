@@ -1,4 +1,4 @@
-import type { ReleaseItem } from '../types'
+import type { ReleaseItem } from '../../../shared/types'
 import { IconPlay, IconRefresh, IconSpark } from './Icons'
 
 interface Data {

@@ -13,7 +13,6 @@ import type { Innertube } from 'youtubei.js'
 import { log } from './log'
 
 let clientPromise: Promise<Innertube> | null = null
-let ready = false
 
 function fastClient(): Promise<Innertube> {
   if (!clientPromise) {
@@ -27,13 +26,11 @@ function fastClient(): Promise<Innertube> {
         })
       )
       .then((yt) => {
-        ready = true
         log('fast client ready')
         return yt
       })
       .catch((e) => {
         clientPromise = null
-        ready = false
         log('fast client err', e instanceof Error ? e.message.slice(0, 120) : String(e))
         throw e
       })
@@ -46,9 +43,6 @@ export function warmFastClient(): void {
   void fastClient().catch(() => {})
 }
 
-export function isFastReady(): boolean {
-  return ready
-}
 
 export interface FastAudio {
   url: string

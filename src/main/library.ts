@@ -5,14 +5,15 @@
  * на тысячи записей этого достаточно, а нативной сборки (better-sqlite3)
  * не требуется — нечему ломаться при обновлении Electron.
  *
- * Запись атомарная (tmp + rename) и с задержкой, чтобы пачка лайков
- * не дёргала диск на каждый клик.
+ * Запись атомарная (tmp + fsync + `.bak`, см. jsonStore) и с задержкой, чтобы
+ * пачка лайков не дёргала диск на каждый клик. Главное правило: битый файл
+ * НЕ считается «пустой библиотекой» — данные спасаются в `.corrupt`, а файл
+ * не перезаписывается, пока пользователь что-то не поменяет сам.
  */
 import { app } from 'electron'
-import { existsSync, readFileSync } from 'node:fs'
-import { promises as fsp } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import type { Track } from './providers/types'
+import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
 
 export interface LikedEntry {
   track: Track
@@ -46,7 +47,8 @@ const FILE_VERSION = 1 as const
 let cache: LibraryFile | null = null
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let updatedAt: number | null = null
-let writeChain: Promise<void> = Promise.resolve()
+/** Состояние испорчено и ещё не подтверждено живой правкой: файл не трогаем. */
+let blocked = false
 
 function filePath(): string {
   return join(app.getPath('userData'), 'library.json')
@@ -92,19 +94,69 @@ export function sanitizeTrack(t: Track): Track {
   }
 }
 
+/**
+ * Разбирает содержимое `library.json` без Electron и файловой системы.
+ * `null` — JSON не разобрался или это не объект библиотеки.
+ */
+export function parseLibraryFile(text: string): LibraryFile | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const data = parsed as Partial<LibraryFile>
+  if (!Array.isArray(data.likes) && !Array.isArray(data.history)) return null
+  return {
+    version: FILE_VERSION,
+    likes: Array.isArray(data.likes) ? (data.likes as LikedEntry[]).filter((e) => e?.track?.id) : [],
+    history: Array.isArray(data.history) ? (data.history as HistoryEntry[]).filter((e) => e?.track?.id) : []
+  }
+}
+
+export interface LibraryState {
+  data: LibraryFile
+  /** Файл испорчен и не восстановился: писать поверх нельзя, пока нет живой правки. */
+  blocked: boolean
+}
+
+/**
+ * Читает библиотеку по конкретному пути. Без Electron и без кэша — чтобы это
+ * можно было проверить тестами и не потерять данные при битом файле.
+ */
+export function loadLibrary(file: string): LibraryState {
+  const result = readJson<LibraryFile>(file, {
+    fallback: empty(),
+    validate: (value) => {
+      const v = value as Partial<LibraryFile> | null
+      return Boolean(v && typeof v === 'object' && (Array.isArray(v.likes) || Array.isArray(v.history)))
+    },
+    // Данные не теряем: сырой файл уезжает в `.corrupt` для ручного спасения.
+    // Работаем на пустом кэше, но сохранение блокируем (см. `blocked`) — иначе
+    // следующий flush затрёт файл пустым состоянием и живой `.bak` тоже.
+    onCorrupt: () => empty()
+  })
+  if (result.corruptRaw) quarantineCorrupt(file, result.corruptRaw)
+  // файл восстановлен из `.bak` — сохранять можно, иначе первая же правка потеряется
+  return { data: result.value, blocked: result.corrupt }
+}
+
+/**
+ * Пишет библиотеку, если состояние не заблокировано испорченным файлом.
+ * `false` — запись пропущена: подменять живой файл пустым кэшем нельзя.
+ */
+export function saveLibrary(file: string, state: LibraryState): boolean {
+  if (state.blocked) return false
+  void writeJson(file, state.data)
+  return true
+}
+
 function load(): LibraryFile {
   if (cache) return cache
-  try {
-    const raw = readFileSync(filePath(), 'utf8')
-    const parsed = JSON.parse(raw) as Partial<LibraryFile>
-    cache = {
-      version: FILE_VERSION,
-      likes: Array.isArray(parsed.likes) ? (parsed.likes as LikedEntry[]).filter((e) => e?.track?.id) : [],
-      history: Array.isArray(parsed.history) ? (parsed.history as HistoryEntry[]).filter((e) => e?.track?.id) : []
-    }
-  } catch {
-    cache = empty()
-  }
+  const result = loadLibrary(filePath())
+  blocked = result.blocked
+  cache = result.data
   return cache
 }
 
@@ -116,23 +168,11 @@ function scheduleSave(): void {
   }, 250)
 }
 
+/** Сохранение на диск: атомарно, через jsonStore (tmp + fsync + `.bak`). */
 export function flush(): void {
   const data = load()
-  const file = filePath()
-  const payload = JSON.stringify(data)
-  // Запись не должна блокировать event loop во время переключения трека.
-  writeChain = writeChain
-    .then(async () => {
-      const dir = dirname(file)
-      if (!existsSync(dir)) await fsp.mkdir(dir, { recursive: true })
-      const tmp = `${file}.tmp`
-      await fsp.writeFile(tmp, payload, { encoding: 'utf8' })
-      await fsp.rename(tmp, file)
-      updatedAt = Date.now()
-    })
-    .catch((e) => {
-      console.error('[library] не удалось сохранить:', e instanceof Error ? e.message : e)
-    })
+  if (!saveLibrary(filePath(), { data, blocked })) return
+  updatedAt = Date.now()
 }
 
 /* --------------------------------- лайки --------------------------------- */
@@ -151,8 +191,10 @@ export function setLike(track: Track, liked: boolean): boolean {
   const exists = data.likes.some((e) => e.track.id === track.id)
   if (liked && !exists) {
     data.likes.unshift({ track: sanitizeTrack(track), likedAt: Date.now() })
+    blocked = false
   } else if (!liked && exists) {
     data.likes = data.likes.filter((e) => e.track.id !== track.id)
+    blocked = false
   }
   scheduleSave()
   return liked
@@ -170,6 +212,7 @@ export function mergeLikes(entries: { track: Track; likedAt?: number }[]): numbe
     added += 1
   }
   if (added) {
+    blocked = false
     // свежие лайки сверху: сортируем по времени проставления
     data.likes.sort((a, b) => b.likedAt - a.likedAt)
     scheduleSave()
@@ -181,6 +224,7 @@ export function mergeLikes(entries: { track: Track; likedAt?: number }[]): numbe
 export function clearLikes(): void {
   const data = load()
   data.likes = []
+  blocked = false
   scheduleSave()
   flush()
 }
@@ -193,12 +237,14 @@ export function addHistory(track: Track): void {
   data.history = data.history.filter((e) => e.track.id !== clean.id)
   data.history.unshift({ track: clean, playedAt: Date.now() })
   if (data.history.length > MAX_HISTORY) data.history.length = MAX_HISTORY
+  blocked = false
   scheduleSave()
 }
 
 export function clearHistory(): void {
   const data = load()
   data.history = []
+  blocked = false
   scheduleSave()
   flush()
 }
@@ -234,6 +280,7 @@ export function patchTracks(patches: Map<string, TrackPatch>): number {
   data.likes = data.likes.map((e) => ({ ...e, track: apply(e.track) }))
   data.history = data.history.map((e) => ({ ...e, track: apply(e.track) }))
   if (changed) {
+    blocked = false
     updatedAt = Date.now()
     scheduleSave()
   }

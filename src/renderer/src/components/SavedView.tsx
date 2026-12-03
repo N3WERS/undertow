@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { DownloadItem, Track } from '../types'
+import type { DownloadItem, Track } from '../../../shared/types'
 import TrackList from './TrackList'
 import { clearOffline, fmtBytes, refreshOffline, useOffline } from '../offline'
 import {

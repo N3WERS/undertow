@@ -7,14 +7,16 @@
  * не включается сам, но очередь уже на месте. Позиция внутри трека не
  * запоминается — после запуска любой трек начинается с начала.
  *
- * Файл небольшой (до 500 треков), пишется атомарно и с задержкой. Старше
- * двух недель очередь не восстанавливаем: за это время она уже неактуальна.
+ * Файл небольшой (до 500 треков), пишется атомарно через jsonStore и с
+ * задержкой. Очищенная очередь тоже сохраняется (пустым списком), иначе после
+ * перезапуска «воскресала» бы из старого файла. Старше двух недель очередь
+ * не восстанавливаем: за это время она уже неактуальна.
  */
 import { app } from 'electron'
-import { existsSync, readFileSync, rmSync } from 'node:fs'
-import { promises as fsp } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { rmSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Track } from './providers/types'
+import { readJson, writeJson } from './jsonStore'
 
 const FILE_VERSION = 1 as const
 const MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000
@@ -27,7 +29,8 @@ export interface SavedQueue {
   savedAt: number
 }
 
-interface QueueFile {
+/** Формат `queue.json`; экспортируется, чтобы тесты собирали его без Electron. */
+export interface QueueFile {
   v: number
   at: number
   index: number
@@ -38,8 +41,6 @@ interface QueueFile {
 let state: QueueFile | null = null
 let loaded = false
 let saveTimer: ReturnType<typeof setTimeout> | null = null
-let writeChain: Promise<void> = Promise.resolve()
-let writeVersion = 0
 
 function filePath(): string {
   return join(app.getPath('userData'), 'queue.json')
@@ -86,32 +87,50 @@ function cleanTrack(t: Track): Track | null {
   }
 }
 
+/**
+ * Разбирает содержимое `queue.json` без Electron: `null` — это не очередь
+ * (битый JSON, чужая версия) или она устарела. Пустой список треков —
+ * валидное состояние (очищенная очередь), а не повод откатиться к `.bak`.
+ */
+export function parseQueueFile(input: unknown, now = Date.now()): QueueFile | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null
+  const json = input as Partial<QueueFile>
+  if (json.v !== FILE_VERSION || !Array.isArray(json.tracks)) return null
+  const at = Number(json.at)
+  if (!Number.isFinite(at) || at <= 0 || now - at > MAX_AGE_MS) return null
+  const tracks = json.tracks
+    .map((t) => cleanTrack(t as Track))
+    .filter((t): t is Track => t !== null)
+    .slice(0, MAX_TRACKS)
+  return {
+    v: FILE_VERSION,
+    at,
+    index: tracks.length ? Math.max(0, Math.min(Math.floor(Number(json.index) || 0), tracks.length - 1)) : 0,
+    shuffled: Boolean(json.shuffled),
+    tracks
+  }
+}
+
+/** Читает очередь по конкретному пути (без Electron — для тестов). */
+export function loadQueueFile(file: string): QueueFile | null {
+  const result = readJson<unknown>(file, {
+    fallback: { v: FILE_VERSION, at: 0, index: 0, shuffled: false, tracks: [] },
+    validate: (value) => parseQueueFile(value) !== null
+  })
+  if (result.missing) return null
+  return parseQueueFile(result.value)
+}
+
+/** Пишет очередь по конкретному пути (без Electron — для тестов). */
+export function saveQueueFile(file: string, data: QueueFile): Promise<void> {
+  return writeJson(file, data)
+}
+
 function read(): QueueFile | null {
   if (loaded) return state
   loaded = true
-  try {
-    const raw = readFileSync(filePath(), 'utf8')
-    const parsed = JSON.parse(raw) as Partial<QueueFile>
-    if (parsed.v !== FILE_VERSION || !Array.isArray(parsed.tracks)) return null
-    const at = Number(parsed.at)
-    if (!Number.isFinite(at) || Date.now() - at > MAX_AGE_MS) return null
-    const tracks = parsed.tracks
-      .map((t) => cleanTrack(t as Track))
-      .filter((t): t is Track => t !== null)
-      .slice(0, MAX_TRACKS)
-    if (!tracks.length) return null
-    const index = Math.max(0, Math.min(Math.floor(Number(parsed.index) || 0), tracks.length - 1))
-    state = {
-      v: FILE_VERSION,
-      at,
-      index,
-      shuffled: Boolean(parsed.shuffled),
-      tracks
-    }
-    return state
-  } catch {
-    return null
-  }
+  state = loadQueueFile(filePath())
+  return state
 }
 
 function scheduleSave(): void {
@@ -123,53 +142,51 @@ function scheduleSave(): void {
 }
 
 export function flush(): void {
-  if (!state) return
-  const file = filePath()
-  const payload = JSON.stringify(state)
-  const version = ++writeVersion
-  writeChain = writeChain
-    .then(async () => {
-      if (version !== writeVersion) return
-      const dir = dirname(file)
-      if (!existsSync(dir)) await fsp.mkdir(dir, { recursive: true })
-      const tmp = `${file}.tmp`
-      await fsp.writeFile(tmp, payload, { encoding: 'utf8' })
-      await fsp.rename(tmp, file)
-    })
-    .catch(() => {
-      /* диск недоступен — переживём, очередь просто не сохранится */
-    })
+  const data = state
+  if (!data) return
+  // jsonStore сам сериализует записи по файлу: клики по следующему треку
+  // не могут обогнать предыдущую запись и записать устаревший индекс
+  void writeJson(filePath(), data)
 }
 
 /** Полная замена сохранённой очереди (при изменении состава). */
 export function save(input: { tracks: Track[]; index: number; shuffled: boolean }): void {
-  const tracks = input.tracks
-    .map((t) => cleanTrack(t))
-    .filter((t): t is Track => t !== null)
-    .slice(0, MAX_TRACKS)
-  if (!tracks.length) return
+  const tracks = Array.isArray(input?.tracks)
+    ? input.tracks
+        .map((t) => cleanTrack(t))
+        .filter((t): t is Track => t !== null)
+        .slice(0, MAX_TRACKS)
+    : []
+  // Пустая очередь — тоже состояние: сохраняем её явно, чтобы очистка
+  // пережила перезапуск (раньше `save([])` просто ничего не делал).
   state = {
     v: FILE_VERSION,
     at: Date.now(),
-    index: Math.max(0, Math.min(Math.floor(input.index), tracks.length - 1)),
+    index: tracks.length ? Math.max(0, Math.min(Math.floor(Number(input.index) || 0), tracks.length - 1)) : 0,
     shuffled: Boolean(input.shuffled),
     tracks
   }
+  loaded = true
   scheduleSave()
 }
 
 export function load(): SavedQueue | null {
   const data = read()
-  if (!data) return null
+  if (!data || !data.tracks.length) return null
   return { tracks: data.tracks, index: data.index, shuffled: data.shuffled, savedAt: data.at }
 }
 
+/** Очистить очередь: удаляем файл, чтобы следующий запуск не «воскрешал» её. */
 export function clear(): void {
-  writeVersion += 1
   state = null
   loaded = true
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+  }
   try {
     rmSync(filePath(), { force: true })
+    rmSync(`${filePath()}.bak`, { force: true })
   } catch {
     /* ignore */
   }

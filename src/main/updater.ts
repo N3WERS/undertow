@@ -42,6 +42,7 @@ let state: UpdateState = {
   error: null
 }
 let initialized = false
+let installing = false
 let autoTimer: NodeJS.Timeout | null = null
 
 function cleanNotes(value: unknown): string | null {
@@ -82,6 +83,8 @@ export function initUpdater(): void {
   autoUpdater.autoDownload = false
   autoUpdater.autoInstallOnAppQuit = false
   autoUpdater.allowPrerelease = false
+  // Откат на старую версию — это тоже способ подменить установленный билд.
+  autoUpdater.allowDowngrade = false
 
   autoUpdater.on('checking-for-update', () => {
     publish({ status: 'checking', error: null })
@@ -110,10 +113,9 @@ export function initUpdater(): void {
     publish({ status: 'downloaded', version: info.version, progress: 100, error: null })
   })
   autoUpdater.on('error', (error) => {
-    log('update error', error.message)
     publish({
       status: 'error',
-      error: error.message || 'Не удалось проверить обновление',
+      error: updateErrorText(error),
       progress: 0
     })
   })
@@ -158,6 +160,21 @@ export async function checkForUpdates(): Promise<UpdateState> {
   return getUpdateState()
 }
 
+function updateErrorText(e: unknown): string {
+  const message = e instanceof Error ? e.message : String(e)
+  // Fail-closed проверка подписи в electron-updater (ERR_UPDATER_INVALID_SIGNATURE):
+  // установщик скачан, но его Authenticode-подпись не совпала с publisherName из
+  // app-update.yml. Это либо скомпрометированный канал обновлений, либо сборка
+  // без сертификата — в обоих случаях ставить такой апдейт нельзя.
+  const code = e instanceof Error && 'code' in e ? String((e as { code?: unknown }).code) : ''
+  if (code === 'ERR_UPDATER_INVALID_SIGNATURE' || /is not signed by the application owner/i.test(message)) {
+    log('update signature rejected:', message)
+    return 'Обновление не прошло проверку подписи и не будет установлено. Скачай установщик с официальной страницы релиза.'
+  }
+  log('update failed:', code || 'no-code', message)
+  return message || 'Не удалось скачать обновление'
+}
+
 export async function downloadUpdate(): Promise<UpdateState> {
   if (!app.isPackaged) return getUpdateState()
   if (state.status !== 'available' && state.status !== 'error') return getUpdateState()
@@ -167,7 +184,7 @@ export async function downloadUpdate(): Promise<UpdateState> {
   } catch (e) {
     publish({
       status: 'error',
-      error: e instanceof Error ? e.message : String(e),
+      error: updateErrorText(e),
       progress: 0
     })
   }
@@ -175,7 +192,30 @@ export async function downloadUpdate(): Promise<UpdateState> {
 }
 
 export function installUpdate(): void {
-  if (!app.isPackaged || state.status !== 'downloaded') return
-  // false — не тихо, true — запустить приложение после установки
-  autoUpdater.quitAndInstall(false, true)
+  // Двойной клик/повторный IPC не должен запускать второй установщик:
+  // quitAndInstall() синхронно спавнит NSIS, но окно ещё живёт пару секунд.
+  if (installing) {
+    log('update install: already in progress, ignored')
+    return
+  }
+  if (!app.isPackaged) return
+  if (state.status !== 'downloaded') {
+    log('update install: nothing downloaded, status=', state.status)
+    return
+  }
+  installing = true
+  log('update install: starting', state.version ?? '')
+  try {
+    // false — не тихо (установщик покажет окно), true — запустить приложение после установки
+    autoUpdater.quitAndInstall(false, true)
+  } catch (e) {
+    installing = false
+    const message = e instanceof Error ? e.message : String(e)
+    log('update install failed:', message)
+    publish({
+      status: 'error',
+      error: `Не удалось запустить установку обновления: ${message}`,
+      progress: 0
+    })
+  }
 }

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
-import type { Track } from '../types'
+import type { Track } from '../../../shared/types'
 import { IconCheck, IconDisc, IconDownload, IconHeart, IconListPlus, IconNote, IconPlay, IconPlus, IconWave, IconX } from './Icons'
 import { removeOffline, saveTrack, useOffline } from '../offline'
 import ArtistLine from './ArtistLine'
@@ -161,6 +161,9 @@ export default function TrackList({
     <div
       ref={listRef}
       className={`tracks${ranked ? ' ranked' : ''}${onSelect ? ' selectable' : ''}${virtual ? ' virtual' : ''}`}
+      role={onSelect ? 'listbox' : 'list'}
+      aria-multiselectable={onSelect ? true : undefined}
+      aria-label={`Треки: ${list.length}`}
       style={virtual ? { height: list.length * step - ROW_GAP } : undefined}
     >
       {visible.map((t, vi) => {
@@ -177,7 +180,9 @@ export default function TrackList({
         return (
           <div
             key={`${t.id}-${i}`}
-            role="button"
+            role={onSelect ? 'option' : 'button'}
+            aria-selected={onSelect ? Boolean(selection?.has(t.id)) : undefined}
+            aria-label={t.playable ? `${t.title} — ${t.artist}` : `${t.title} — ${t.artist}, недоступен`}
             tabIndex={0}
             className={`track${ranked ? ' ranked' : ''}${isCurrent ? ' playing' : ''}${
               t.playable ? '' : ' locked'

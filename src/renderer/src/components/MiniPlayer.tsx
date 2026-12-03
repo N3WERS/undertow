@@ -22,7 +22,7 @@ import { useProgressSlow } from '../audio/progress'
 import { coverAt } from '../covers'
 import { removeOffline, saveTrack, useOffline } from '../offline'
 import type { RepeatMode } from '../audio/engine'
-import type { FlowRoute, Track } from '../types'
+import type { FlowRoute, Track } from '../../../shared/types'
 
 interface Props {
   track: Track | null

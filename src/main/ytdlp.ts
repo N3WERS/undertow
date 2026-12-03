@@ -2,7 +2,7 @@
  * Обёртка над yt-dlp: единственный компонент, который умеет получать
  * реальный аудио-URL (youtubei.js этого больше не может — SABR/PO-token).
  */
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
@@ -21,30 +21,111 @@ interface Runner {
 
 let resolvedRunner: Runner | null = null
 
-function runOnce(
-  cmd: string,
-  args: string[],
-  timeoutMs = 90000,
-  extraEnv?: Record<string, string>
-): Promise<{ code: number; out: string; err: string }> {
+/**
+ * 4.10: завершает процесс ВМЕСТЕ с дочерними.
+ *
+ * `child.kill()` на Windows убивает только сам `yt-dlp.exe`, а он запускает
+ * `ffmpeg.exe` (склейка форматов) — тот остаётся висеть и жевать CPU после
+ * таймаута. `taskkill /T /F` снимает всё дерево; на POSIX — kill по группе.
+ */
+function killTree(child: ChildProcess): void {
+  if (!child.pid || child.killed) return
+  if (process.platform === 'win32') {
+    try {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore'
+      }).on('error', () => {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          /* процесс уже умер */
+        }
+      })
+      return
+    } catch {
+      /* ниже — обычный kill */
+    }
+  }
+  try {
+    // На POSIX yt-dlp запускается не в своей группе процессов, поэтому
+    // бьём по pid — этого хватает: дочерние получают SIGPIPE от закрытых пайпов.
+    child.kill('SIGKILL')
+  } catch {
+    /* процесс уже умер */
+  }
+}
+
+/**
+ * Безопасный JSON.parse вывода yt-dlp: процесс мог упасть посередине, а перед
+ * JSON иногда печатается предупреждение. Ошибка парсинга не должна выглядеть
+ * как «SyntaxError: Unexpected token» в консоли и в UI.
+ */
+function parseJsonSafe(out: string, what: string): unknown {
+  const text = out.trim()
+  const direct = tryJson(text)
+  if (direct.ok) return direct.value
+  // Ищем первую `{` и последнюю `}` — защита от мусорных строк до/после JSON.
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    const sliced = tryJson(text.slice(start, end + 1))
+    if (sliced.ok) return sliced.value
+  }
+  throw new Error(`yt-dlp вернул не JSON (${what}): ${text.slice(0, 120) || 'пусто'}`)
+}
+
+function tryJson(text: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown }
+  } catch {
+    return { ok: false }
+  }
+}
+
+interface RunOptions {
+  timeoutMs?: number
+  env?: Record<string, string>
+  /** Внешняя отмена: скачивание закрыли, трек пропустили. */
+  signal?: AbortSignal
+}
+
+function runOnce(cmd: string, args: string[], opts: RunOptions = {}): Promise<{ code: number; out: string; err: string }> {
+  const timeoutMs = opts.timeoutMs ?? 90000
+  const extraEnv = opts.env
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { windowsHide: true, env: extraEnv ? { ...process.env, ...extraEnv } : process.env })
     let out = ''
     let err = ''
+    let settled = false
+    const done = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', onAbort)
+      fn()
+    }
     const timer = setTimeout(() => {
-      child.kill()
-      reject(new Error(`yt-dlp timeout after ${timeoutMs}ms`))
+      killTree(child)
+      done(() => reject(new Error(`yt-dlp timeout after ${timeoutMs}ms`)))
     }, timeoutMs)
+    const onAbort = (): void => {
+      killTree(child)
+      done(() => reject(new Error('yt-dlp: отменено')))
+    }
+    if (opts.signal?.aborted) {
+      onAbort()
+      return
+    }
+    opts.signal?.addEventListener('abort', onAbort, { once: true })
 
     child.stdout.on('data', (d) => (out += d.toString()))
     child.stderr.on('data', (d) => (err += d.toString()))
     child.on('error', (e) => {
-      clearTimeout(timer)
-      reject(e)
+      done(() => reject(e))
     })
     child.on('close', (code) => {
-      clearTimeout(timer)
-      resolve({ code: code ?? -1, out, err })
+      done(() => resolve({ code: code ?? -1, out, err }))
     })
   })
 }
@@ -65,7 +146,7 @@ async function resolveRunner(): Promise<Runner> {
   for (const candidate of bundled) {
     if (!existsSync(candidate)) continue
     try {
-      const { code, out } = await runOnce(candidate, ['--version'], 20_000)
+      const { code, out } = await runOnce(candidate, ['--version'], { timeoutMs: 20_000 })
       if (code === 0) {
         resolvedRunner = {
           cmd: candidate,
@@ -83,7 +164,7 @@ async function resolveRunner(): Promise<Runner> {
 
   for (const candidate of ['yt-dlp', exeName]) {
     try {
-      const { code, out } = await runOnce(candidate, ['--version'], 20_000)
+      const { code, out } = await runOnce(candidate, ['--version'], { timeoutMs: 20_000 })
       if (code === 0) {
         resolvedRunner = {
           cmd: candidate,
@@ -101,7 +182,7 @@ async function resolveRunner(): Promise<Runner> {
 
   for (const cmd of PYTHON_CANDIDATES) {
     try {
-      const { code, out } = await runOnce(cmd, ['-m', 'yt_dlp', '--version'], 20_000)
+      const { code, out } = await runOnce(cmd, ['-m', 'yt_dlp', '--version'], { timeoutMs: 20_000 })
       if (code === 0) {
         resolvedRunner = {
           cmd,
@@ -138,10 +219,12 @@ export async function ytdlpInfo(): Promise<Runner | null> {
   }
 }
 
-async function run(args: string[], timeoutMs = 90000, env?: Record<string, string>): Promise<string> {
+async function run(args: string[], opts: RunOptions = {}): Promise<string> {
   const runner = await resolveRunner()
-  const { code, out, err } = await runOnce(runner.cmd, [...runner.prefix, ...args], timeoutMs, env)
+  const { code, out, err } = await runOnce(runner.cmd, [...runner.prefix, ...args], opts)
   if (code !== 0) {
+    // 4.10: код возврата + хвост stderr — единственный способ понять, что
+    // именно случилось (403, «Sign in to confirm», битый URL).
     const tail = err.trim().split('\n').slice(-2).join(' ')
     throw new Error(`yt-dlp: ${tail || `exit ${code}`}`)
   }
@@ -163,9 +246,12 @@ export interface YtdlpEntry {
 }
 
 /** Быстрый поиск: --flat-playlist не тянет форматы, ~2.4 с на 24 результата. */
-export async function ytSearch(query: string, limit = 24): Promise<YtdlpEntry[]> {
-  const out = await run(['--no-warnings', '--force-ipv4', '--socket-timeout', '4', '--flat-playlist', '-J', `ytsearch${limit}:${query}`])
-  const data = JSON.parse(out) as { entries?: Record<string, unknown>[] }
+export async function ytSearch(query: string, limit = 24, signal?: AbortSignal): Promise<YtdlpEntry[]> {
+  const out = await run(
+    ['--no-warnings', '--force-ipv4', '--socket-timeout', '4', '--flat-playlist', '-J', `ytsearch${limit}:${query}`],
+    { timeoutMs: 90_000, signal }
+  )
+  const data = parseJsonSafe(out, 'поиск') as { entries?: Record<string, unknown>[] }
   return (data.entries ?? []).map((e) => {
     const thumbs = (e.thumbnails as { url: string; preference?: number }[] | undefined) ?? []
     const best = [...thumbs].sort((a, b) => (b.preference ?? 0) - (a.preference ?? 0))[0]
@@ -199,7 +285,7 @@ export async function ytWarmup(): Promise<void> {
         '%(id)s',
         'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
       ],
-      60_000
+      { timeoutMs: 60_000 }
     )
   } catch {
     /* прогрев необязателен */
@@ -239,7 +325,7 @@ function candidateRank(f: RawFormat): number {
  * аудио-URL. Все они подписаны и могут указывать на разные CDN-узлы:
  * проверяем пачкой и берём первый живой, не запуская Python заново.
  */
-export async function ytFormats(videoId: string, playerClient?: string): Promise<YtdlpCandidate[]> {
+export async function ytFormats(videoId: string, playerClient?: string, signal?: AbortSignal): Promise<YtdlpCandidate[]> {
   const args = [
     '--no-warnings',
     '--force-ipv4',
@@ -250,8 +336,13 @@ export async function ytFormats(videoId: string, playerClient?: string): Promise
     `https://www.youtube.com/watch?v=${videoId}`
   ]
   if (playerClient) args.push('--extractor-args', `youtube:player_client=${playerClient}`)
-  const out = await run(args, 45_000)
-  const data = JSON.parse(out) as { formats?: RawFormat[]; requested_formats?: RawFormat[]; url?: string; ext?: string }
+  const out = await run(args, { timeoutMs: 45_000, signal })
+  const data = parseJsonSafe(out, 'форматы') as {
+    formats?: RawFormat[]
+    requested_formats?: RawFormat[]
+    url?: string
+    ext?: string
+  }
   const raw = [...(data.formats ?? []), ...(data.requested_formats ?? [])]
   if (data.url) raw.push({ url: data.url, ext: data.ext, format_id: 'selected', acodec: 'audio' })
 
@@ -293,7 +384,7 @@ const AUDIO_FORMATS = [
   'bestaudio/best'
 ]
 
-export async function ytResolve(videoId: string, attempt = 0): Promise<YtdlpStream> {
+export async function ytResolve(videoId: string, attempt = 0, signal?: AbortSignal): Promise<YtdlpStream> {
   const format = AUDIO_FORMATS[Math.abs(attempt) % AUDIO_FORMATS.length]
   const out = await run([
     '--no-warnings',
@@ -337,7 +428,7 @@ export interface YtdlpSearchResolve {
  * PYTHONIOENCODING=utf-8 обязателен: без него русские названия приходят
  * в консольной кодировке Windows и превращаются в мусор.
  */
-export async function ytSearchResolve(query: string): Promise<YtdlpSearchResolve | null> {
+export async function ytSearchResolve(query: string, signal?: AbortSignal): Promise<YtdlpSearchResolve | null> {
   const fmt = '%(id)s\t%(title)s\t%(duration)s\t%(uploader)s\t%(ext)s\t%(abr)s\t%(url)s'
   const out = await run(
     [
@@ -351,8 +442,7 @@ export async function ytSearchResolve(query: string): Promise<YtdlpSearchResolve
       fmt,
       `ytsearch1:${query}`
     ],
-    60000,
-    { PYTHONIOENCODING: 'utf-8' }
+    { timeoutMs: 60_000, env: { PYTHONIOENCODING: 'utf-8' }, signal }
   )
   const line = out
     .split('\n')
@@ -389,7 +479,8 @@ export async function ytDownload(
   onPercent?: (percent: number) => void,
   format = 'bestaudio[acodec=opus]/bestaudio/best',
   timeoutMs = 300_000,
-  retries = 10
+  retries = 10,
+  signal?: AbortSignal
 ): Promise<{ file: string; bytes: number }> {
   const { readdir, stat, rm } = await import('node:fs/promises')
   const path = await import('node:path')
@@ -420,10 +511,30 @@ export async function ytDownload(
     const child = spawn(runner.cmd, args, { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })
     let err = ''
     let last = -1
+    let settled = false
+    const done = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      fn()
+    }
+    // 4.10/4.11: и таймаут, и отмена должны снимать ВСЁ дерево процессов,
+    // иначе ffmpeg остаётся качать в фоне после закрытия приложения.
     const timer = setTimeout(() => {
-      child.kill()
-      reject(new Error('yt-dlp: скачивание заняло слишком много времени'))
+      killTree(child)
+      done(() => reject(new Error('yt-dlp: скачивание заняло слишком много времени')))
     }, timeoutMs)
+    const onAbort = (): void => {
+      killTree(child)
+      done(() => reject(new Error('yt-dlp: скачивание отменено')))
+    }
+    if (signal?.aborted) {
+      killTree(child)
+      done(() => reject(new Error('yt-dlp: скачивание отменено')))
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
 
     child.stdout.on('data', (d) => {
       const text = d.toString()
@@ -440,13 +551,13 @@ export async function ytDownload(
       err += d.toString()
     })
     child.on('error', (e) => {
-      clearTimeout(timer)
-      reject(e)
+      done(() => reject(e))
     })
     child.on('close', (code) => {
-      clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error(`yt-dlp: ${err.trim().split('\n').slice(-2).join(' ') || `exit ${code}`}`))
+      if (code === 0) done(() => resolve())
+      // 4.10: завершение по коду с хвостом stderr — без него 403/«Sign in»
+      // выглядели как «yt-dlp не оставил файл».
+      else done(() => reject(new Error(`yt-dlp: ${err.trim().split('\n').slice(-2).join(' ') || `exit ${code}`}`)))
     })
   })
 

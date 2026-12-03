@@ -1,0 +1,1075 @@
+/* -------------------------------- тосты ---------------------------------- */
+
+.toasts {
+  position: fixed;
+  left: 22px;
+  bottom: calc(var(--player) + 16px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 60;
+  pointer-events: none;
+}
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  max-width: 420px;
+  padding: 10px 14px;
+  border-radius: 11px;
+  font-size: 12.5px;
+  background: rgba(20, 30, 42, 0.96);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
+  animation: toast-in 0.22s var(--ease);
+  color: var(--text-dim);
+}
+.toast.error {
+  border-color: rgba(255, 107, 107, 0.34);
+  color: #ffc9c9;
+}
+.toast b {
+  color: var(--text);
+  font-weight: 560;
+}
+.toast > span {
+  flex: 1;
+}
+.toast-action {
+  pointer-events: auto;
+  flex: none;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.toast-action:hover {
+  background: rgba(55, 214, 207, 0.14);
+  border-color: rgba(55, 214, 207, 0.45);
+}
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+/* ------------------------------- анимации -------------------------------- */
+
+.fade-up {
+  animation: fade-up 0.42s var(--ease) both;
+}
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+
+.skeleton {
+  border-radius: 12px;
+  background: linear-gradient(90deg, var(--surface) 25%, var(--surface-2) 50%, var(--surface) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.3s linear infinite;
+}
+@keyframes shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+/* ---------------------------- очередь треков ----------------------------- */
+
+.queue-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text-mute);
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    border-color 0.15s,
+    background 0.15s;
+}
+.queue-btn:hover,
+.queue-btn.open {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.26);
+  background: rgba(255, 255, 255, 0.05);
+}
+.queue-btn.open {
+  color: var(--accent);
+  border-color: var(--accent-soft);
+}
+.queue-btn-count {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 8px;
+  font-size: 9px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  background: var(--accent);
+  color: #05201d;
+}
+
+.queue-panel {
+  position: fixed;
+  right: 18px;
+  bottom: 104px;
+  width: 392px;
+  max-height: min(62vh, 560px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid var(--line-strong);
+  background: #12161d;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+  z-index: 45;
+  overflow: hidden;
+}
+.queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 12px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.queue-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  font-weight: 560;
+}
+.queue-count {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-mute);
+}
+.queue-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.queue-shuffle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: inherit;
+  font-size: 10px;
+  letter-spacing: 0.03em;
+  color: var(--text-mute);
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 4px 8px;
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    border-color 0.15s,
+    background 0.15s;
+}
+.queue-shuffle:hover {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.26);
+}
+.queue-shuffle.on {
+  color: var(--accent);
+  border-color: var(--accent-soft);
+  background: var(--accent-wash);
+}
+.queue-repeat {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--text-mute);
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    border-color 0.15s,
+    background 0.15s;
+}
+.queue-repeat:hover {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.26);
+}
+.queue-repeat.on {
+  color: var(--accent);
+  border-color: var(--accent-soft);
+  background: var(--accent-wash);
+}
+.queue-empty {
+  padding: 22px 16px;
+  font-size: 12px;
+  color: var(--text-mute);
+  text-align: center;
+}
+.queue-list {
+  overflow-y: auto;
+  padding: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+.queue-list::-webkit-scrollbar {
+  width: 8px;
+}
+.queue-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.queue-list::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.16);
+  background-clip: content-box;
+}
+.queue-list::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.28);
+}
+.queue-row {
+  display: grid;
+  grid-template-columns: 12px 32px 1fr auto 24px;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  cursor: grab;
+  transition: background 0.13s;
+  /* высота фиксирована: по ней виртуализируется список очереди (ROW_H в QueuePanel) */
+  height: 48px;
+  box-sizing: border-box;
+}
+.queue-spacer {
+  flex: none;
+}
+.queue-more {
+  padding: 8px;
+  border-radius: 9px;
+  font-size: 12px;
+  color: var(--text-mute);
+  background: rgba(255, 255, 255, 0.04);
+  transition: color 0.13s, background 0.13s;
+}
+.queue-more:hover:not(:disabled) {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+}
+.queue-more:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.queue-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+.queue-row.current {
+  background: var(--accent-wash);
+}
+.queue-row.played {
+  opacity: 0.42;
+}
+.queue-row.drop {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.queue-row:active {
+  cursor: grabbing;
+}
+.queue-grip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  opacity: 0.35;
+}
+.queue-grip i {
+  display: block;
+  width: 9px;
+  height: 1.5px;
+  border-radius: 1px;
+  background: currentColor;
+}
+.queue-cover {
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  object-fit: cover;
+  background: rgba(255, 255, 255, 0.06);
+}
+.queue-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+.queue-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.queue-row.current .queue-name {
+  color: var(--accent);
+}
+.queue-artist {
+  font-size: 11px;
+  color: var(--text-mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.queue-time {
+  font-size: 11px;
+  color: var(--text-mute);
+  font-variant-numeric: tabular-nums;
+}
+.queue-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-mute);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+.queue-row:hover .queue-remove {
+  opacity: 1;
+}
+.queue-remove:hover {
+  color: var(--danger);
+  background: rgba(255, 107, 107, 0.12);
+}
+
+/* «в очередь» в строках списков: появляется по наведению */
+.track-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.row-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-mute);
+  cursor: pointer;
+  opacity: 0.3;
+  transition:
+    opacity 0.13s,
+    color 0.13s,
+    background 0.13s;
+}
+.track:hover .row-action,
+.track:focus-within .row-action {
+  opacity: 1;
+}
+.row-action.placeholder {
+  opacity: 0;
+  pointer-events: none;
+}
+.row-action:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+}
+.eq.small {
+  height: 12px;
+  width: 10px;
+}
+
+/* кнопка «обновить подборку» в шапке главной */
+.ghost-btn {
+  align-self: flex-start;
+  margin-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    border-color 0.15s,
+    background 0.15s;
+}
+.ghost-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.05);
+}
+.ghost-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* --------------------- страница артиста / альбома ------------------------ */
+
+.browse-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.back-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 14px;
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    border-color 0.15s,
+    background 0.15s;
+}
+.back-btn:hover {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.05);
+}
+.browse-kicker {
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-mute);
+}
+.browse-head {
+  display: flex;
+  align-items: flex-end;
+  gap: 22px;
+  margin-bottom: 30px;
+}
+.browse-head.surface-hero {
+  position: relative;
+  align-items: center;
+  padding: 24px;
+  overflow: hidden;
+  isolation: isolate;
+}
+.browse-wash {
+  position: absolute;
+  top: -25%;
+  right: 0;
+  bottom: -25%;
+  left: 36%;
+  z-index: 0;
+  background-size: cover;
+  background-position: 66% 62%;
+  filter: blur(26px) saturate(1.5) brightness(1.8);
+  opacity: 0.55;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 34%, #000 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 34%, #000 100%);
+}
+.browse-head.surface-hero > .browse-cover,
+.browse-head.surface-hero > .browse-info {
+  position: relative;
+  z-index: 1;
+}
+.browse-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: linear-gradient(90deg, rgba(6, 10, 16, 0) 24%, rgba(6, 10, 16, 0.18) 55%, rgba(6, 10, 16, 0.28) 100%);
+  pointer-events: none;
+}
+.browse-genre {
+  position: absolute;
+  right: 26px;
+  bottom: 24px;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 10px 14px 11px;
+  border: 1px solid rgba(55, 214, 207, 0.18);
+  border-radius: 14px;
+  background: rgba(6, 12, 18, 0.42);
+  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.22);
+  backdrop-filter: blur(3px);
+  pointer-events: none;
+  text-align: right;
+}
+.browse-genre-name {
+  color: var(--accent);
+  font-size: clamp(24px, 2.4vw, 32px);
+  font-weight: 650;
+  letter-spacing: 0.015em;
+  line-height: 1;
+  text-transform: uppercase;
+}
+.browse-genre-more {
+  color: var(--text-mute);
+  font-size: 10.5px;
+}
+.browse-cover {
+  width: 240px;
+  height: 240px;
+  border-radius: 14px;
+  object-fit: cover;
+  background: rgba(255, 255, 255, 0.05);
+  flex: none;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+}
+.browse-info {
+  min-width: 0;
+  padding-bottom: 4px;
+}
+.browse-title {
+  font-size: 32px;
+  font-weight: 640;
+  letter-spacing: -0.02em;
+  line-height: 1.12;
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+}
+.browse-sub {
+  font-size: 12.5px;
+  color: var(--text-mute);
+  margin-bottom: 16px;
+}
+.section-more {
+  font: inherit;
+  font-size: 10.5px;
+  color: var(--text-mute);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  transition: color 0.14s;
+}
+.section-more:hover {
+  color: var(--accent);
+}
+
+/* --------------------- обратная связь по секциям ------------------------- */
+
+.head-tools {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.section-hide {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-mute);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 0.14s,
+    color 0.14s,
+    background 0.14s;
+}
+.section:hover .section-hide,
+.section-hide:focus-visible {
+  opacity: 1;
+}
+.section-hide:hover {
+  color: var(--danger);
+  background: rgba(255, 107, 107, 0.12);
+}
+/* список исполнителей: каждый — отдельная ссылка */
+.artist-line {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.artist-part {
+  white-space: pre;
+}
+.artist-line .artist-link {
+  font-size: inherit;
+}
+.artist-line.track-sub {
+  display: flex;
+}
+/* имя исполнителя в строке ведёт на его страницу */
+.artist-link {
+  font: inherit;
+  font-size: 11px;
+  color: var(--text-mute);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color 0.14s;
+}
+.artist-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+/* кнопка «радио» рядом с «Слушать всё» */
+.browse-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.radio-btn {
+  margin-top: 0;
+  align-self: center;
+}
+.now-sep {
+  opacity: 0.6;
+}
+
+/* в плеере имена и альбом — ссылки: подсказываем это пунктиром */
+.now-artist .artist-link {
+  border-bottom: 1px dotted rgba(255, 255, 255, 0.16);
+  padding-bottom: 1px;
+}
+
+/* ============================== Течение ================================== */
+
+.flow-page {
+  padding-bottom: 40px;
+}
+
+.flow-hero {
+  position: relative;
+  overflow: hidden;
+  min-height: 318px;
+  padding: 34px 36px 32px;
+  margin-bottom: 24px;
+  border-radius: 20px;
+  border: 1px solid var(--line);
+  background:
+    linear-gradient(
+      90deg,
+      rgba(55, 214, 207, 0.12) 0%,
+      rgba(55, 214, 207, 0.04) 28%,
+      rgba(111, 140, 255, 0.07) 64%,
+      rgba(111, 140, 255, 0.17) 100%
+    ),
+    linear-gradient(180deg, #0b131c, #080e15);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.35);
+}
+/* затемнение под текстом: река остаётся яркой справа и не мешает читать */
+.flow-hero::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    linear-gradient(
+      90deg,
+      rgba(7, 12, 18, 0.97) 0%,
+      rgba(7, 12, 18, 0.93) 30%,
+      rgba(7, 12, 18, 0.78) 50%,
+      rgba(7, 12, 18, 0.42) 60%,
+      rgba(7, 12, 18, 0.12) 70%,
+      transparent 84%
+    ),
+    linear-gradient(0deg, rgba(7, 12, 18, 0.5), transparent 38%);
+}
+.flow-hero-text {
+  position: relative;
+  z-index: 2;
+  max-width: 600px;
+}
+.flow-kicker {
+  font-size: 10.5px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.flow-title {
+  margin-top: 8px;
+  font-size: 42px;
+  line-height: 1;
+  font-weight: 660;
+  letter-spacing: -0.03em;
+  background: linear-gradient(100deg, #effcfb 10%, #7ceee6 55%, #93a8ff 100%);
+  background-size: 180% 100%;
+  background-position: 0% 50%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+@keyframes flowHue {
+  from {
+    background-position: 0% 50%;
+  }
+  to {
+    background-position: 100% 50%;
+  }
+}
+.flow-lead {
+  margin-top: 12px;
+  max-width: 560px;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.flow-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 18px;
+  flex-wrap: wrap;
+}
+.flow-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.flow-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 0 rgba(55, 214, 207, 0.5);
+}
+@keyframes flowPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(55, 214, 207, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 9px rgba(55, 214, 207, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(55, 214, 207, 0);
+  }
+}
+
+/* Спектральная сфера заменена полновесной рекой из света. */
+/* живые блоки: сейчас играет + очередь */
+/* Как у героя «Течения»: общая спокойная поверхность для крупных блоков. */
+.surface-hero {
+  position: relative;
+  border-radius: 20px;
+  border: 1px solid var(--line);
+  background:
+    linear-gradient(
+      90deg,
+      rgba(55, 214, 207, 0.12) 0%,
+      rgba(55, 214, 207, 0.04) 28%,
+      rgba(111, 140, 255, 0.07) 64%,
+      rgba(111, 140, 255, 0.17) 100%
+    ),
+    linear-gradient(180deg, #0b131c, #080e15);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.35);
+}
+/* компактные блоки: больше глубокой темноты, тот же ход слева направо */
+.surface-hero.surface-deep {
+  background:
+    linear-gradient(
+      90deg,
+      rgba(55, 214, 207, 0.06) 0%,
+      rgba(55, 214, 207, 0.015) 30%,
+      rgba(111, 140, 255, 0.04) 64%,
+      rgba(111, 140, 255, 0.1) 100%
+    ),
+    linear-gradient(180deg, #080f17, #060a10);
+}
+.flow-live-block {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.9fr) minmax(0, 1.4fr);
+  gap: 18px;
+  margin-bottom: 26px;
+  align-items: stretch;
+}
+.flow-now {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 16px;
+  min-width: 0;
+  overflow: hidden;
+}
+.flow-now-cover {
+  width: 100%;
+  max-width: 260px;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  flex: none;
+  align-self: center;
+  border-radius: 14px;
+  object-fit: cover;
+  background: var(--surface-2);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.4);
+}
+.flow-now-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+  margin-top: 14px;
+}
+.flow-now-label {
+  font-size: 9.5px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.flow-now-title {
+  margin-top: 5px;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.flow-now-artist {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-mute);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.flow-now-toggle {
+  flex: none;
+  align-self: flex-end;
+  margin-top: 14px;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #04211f;
+  background: linear-gradient(180deg, #4ce6df, #2ec2bb);
+  box-shadow: 0 8px 18px rgba(55, 214, 207, 0.22);
+}
+.flow-now-toggle:hover {
+  filter: brightness(1.06);
+}
+
+.flow-next {
+  padding: 14px 16px 10px;
+  overflow: hidden;
+}
+.flow-next-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--accent);
+  padding: 0 4px 8px;
+}
+.flow-next-count {
+  letter-spacing: 0;
+  text-transform: none;
+  font-size: 10.5px;
+  color: var(--text-mute);
+}
+.flow-next-row {
+  display: grid;
+  grid-template-columns: 18px 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 6px;
+  border-radius: 9px;
+  transition: background 0.13s;
+}
+.flow-next-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+.flow-next-i {
+  font-size: 10.5px;
+  color: var(--text-mute);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.flow-next-row img,
+.flow-next-img {
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  object-fit: cover;
+  background: var(--surface-2);
+  display: block;
+}
+.flow-next-names {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.3;
+}
+.flow-next-names b {
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.flow-next-names i {
+  font-style: normal;
+  font-size: 10.5px;
+  color: var(--text-mute);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.flow-next-time {
+  font-size: 10.5px;
+  color: var(--text-mute);
+  font-variant-numeric: tabular-nums;
+}
+.flow-next-empty {
+  padding: 10px 6px 14px;
+  font-size: 11.5px;
+  color: var(--text-mute);
+}
+
+/* пустое состояние */
+.flow-idle {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 18px 20px;
+  margin-bottom: 26px;
+  border-radius: 16px;
+  border: 1px dashed rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.02);
+}
+.flow-idle-art {
+  flex: none;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: var(--accent-wash);
+  box-shadow: inset 0 0 0 1px rgba(55, 214, 207, 0.22);
+}
+.flow-idle b {
+  font-size: 13px;
+  font-weight: 560;
+}
+.flow-idle p {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-mute);
+  max-width: 620px;
+}
+
+/* артисты, из которых собирается поток */
+.seed-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+  gap: 10px;
+}
+.seed-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: linear-gradient(170deg, rgba(22, 31, 43, 0.75), rgba(12, 18, 25, 0.75));
+  text-align: left;
+  transition:
+    border-color 0.15s,
+    transform 0.15s var(--ease),
+    background 0.15s;
+}
+.seed-card:hover {
+  border-color: rgba(55, 214, 207, 0.3);
+  transform: translateY(-2px);
+  background: linear-gradient(170deg, rgba(27, 40, 52, 0.85), rgba(13, 20, 28, 0.9));
+}
+.seed-card:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.seed-avatar {
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.08),
+    0 8px 18px rgba(0, 0, 0, 0.36);
+}
+.seed-name {
+  font-size: 12px;
+  font-weight: 520;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.seed-sub {
+  font-size: 10px;
+  color: var(--text-mute);
+  margin-top: -4px;
+}
+.seed-card:hover .seed-sub {
+  color: var(--accent);
+}

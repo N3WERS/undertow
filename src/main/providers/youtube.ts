@@ -14,10 +14,19 @@ import { ytFormats, ytSearch } from '../ytdlp'
 import { probeStream, registerStreamFallback } from '../audioProxy'
 import { fastAudio } from '../fastStream'
 import { log } from '../log'
-import type { ResolvedStream, Section, Track } from './types'
+import { readJson, writeJson } from '../jsonStore'
+import { LruCache, ttlFromExpire } from '../../shared/lru'
+import { dedupeBy, depthFor, paginate } from '../../shared/paginate'
+import type { ResolvedStream, Section, Track } from '../../shared/types'
 
 let clientPromise: Promise<Innertube> | null = null
-const streamCache = new Map<string, { stream: ResolvedStream; expires: number }>()
+/**
+ * 4.4: кэш ссылок ограничен LRU, а не растёт до перезапуска. Записи хранят
+ * собственный `expires` (он может быть меньше TTL: googlevideo присылает
+ * `expire=` в URL), поэтому TTL самого кэша не задаём — протухание проверяет
+ * `cacheEntry()`.
+ */
+const streamCache = new LruCache<{ stream: ResolvedStream; expires: number }>({ max: 240 })
 const CACHE_TTL = 4 * 60 * 60_000
 
 /* ---------- переживающий перезапуск кэш ссылок ---------- */
@@ -32,15 +41,19 @@ function loadStreamCache(): void {
   if (cacheLoaded) return
   cacheLoaded = true
   try {
-    const raw = fs.readFileSync(cacheFile(), 'utf8')
-    const saved = JSON.parse(raw) as Record<string, { stream: ResolvedStream; expires: number }>
+    const saved = readJson<Record<string, { stream: ResolvedStream; expires: number }>>(cacheFile(), {
+      fallback: {}
+    }).value
     const now = Date.now()
     for (const [id, item] of Object.entries(saved)) {
       if (!item?.stream?.url || typeof item.expires !== 'number' || item.expires <= now + 30_000) continue
       streamCache.set(id, item)
     }
     if (streamCache.size > 120) {
-      const sorted = [...streamCache.entries()].sort((a, b) => b[1].expires - a[1].expires).slice(0, 120)
+      const sorted = streamCache
+        .entries()
+        .sort((a, b) => b[1].expires - a[1].expires)
+        .slice(0, 120)
       streamCache.clear()
       for (const [id, item] of sorted) streamCache.set(id, item)
     }
@@ -56,14 +69,27 @@ function saveStreamCacheSoon(): void {
     try {
       const now = Date.now()
       const data: Record<string, { stream: ResolvedStream; expires: number }> = {}
-      for (const [id, item] of streamCache) {
+      for (const [id, item] of streamCache.entries()) {
         if (item.expires > now + 30_000) data[id] = item
       }
-      fs.writeFileSync(cacheFile(), JSON.stringify(data), 'utf8')
+      // атомарная запись через общий helper: обрезанный файл кэша больше не
+      // образуется, если приложение закрыть в момент сериализации
+      void writeJson(cacheFile(), data)
     } catch {
       /* кэш не критичен */
     }
   }, 800)
+}
+
+/** Живая запись кэша или null, если ссылка уже протухла. */
+function cacheEntry(trackId: string): { stream: ResolvedStream; expires: number } | null {
+  const hit = streamCache.get(trackId)
+  if (!hit) return null
+  if (hit.expires <= Date.now() + 1_000) {
+    streamCache.delete(trackId)
+    return null
+  }
+  return hit
 }
 
 
@@ -147,7 +173,7 @@ function looksOfficial(title: string, channel: string, verified: boolean): boole
   if (DERIVATIVE_TITLE.test(`${title} ${channel}`)) return false
   const name = channel.trim().toLowerCase()
   if (verified) return true
-  return /-\s*topic$/.test(name) || /vevo$/.test(name)
+  return /-\s*topic$/i.test(name) || /vevo$/i.test(name)
 }
 
 type ParserItem = Record<string, unknown>
@@ -311,25 +337,75 @@ function looksLikeChannel(id: string): boolean {
   return id.startsWith('UC') || id.startsWith('PL') || id.startsWith('RD') || id.length !== 11
 }
 
-/** Поиск. yt-dlp отдаёт аккуратные длительность/канал без лишних запросов. */
-export async function search(query: string, limit = 24): Promise<Track[]> {
-  // Фильмы и многочасовые стримы — не музыка: в поиске треков им не место.
-  const raw = await ytSearch(query, Math.min(40, limit + 8))
-  const entries = raw
+/**
+ * Поиск. yt-dlp отдаёт аккуратные длительность/канал без лишних запросов.
+ *
+ * 4.2: раньше здесь стоял жёсткий потолок `limit + 8 <= 40`, поэтому
+ * `searchMore(query, 40, 20)` (там запрашивалось `min(100, start+size+10)`)
+ * получал те же 40 записей и `slice(40, 60)` всегда был пустым. Теперь поиск
+ * «глубокий»: запрашиваем столько, сколько просят пагинаторы, но не больше
+ * SEARCH_MAX и кэшируем полный список — тогда догрузка за краем отдаётся из
+ * кэша без нового запуска yt-dlp, а order сохраняется как у источника.
+ */
+const SEARCH_MAX = 120
+const SEARCH_CACHE_TTL = 10 * 60_000
+const searchCache = new LruCache<{ depth: number; tracks: Track[] }>({
+  max: 60,
+  ttlMs: SEARCH_CACHE_TTL
+})
+
+async function searchDeep(query: string, depth: number): Promise<Track[]> {
+  // Кэш по запросу, а не по глубине: если уже лежит выдача не короче нужной,
+  // повторный yt-dlp не запускаем (иначе догрузка страницы N+1 стоила бы процесса).
+  const cached = searchCache.get(query)
+  if (cached && cached.depth >= depth) return cached.tracks
+
+  const raw = await ytSearch(query, depth)
+  const tracks = raw
     .filter((e) => !e.isLive && (e.duration == null || e.duration <= 20 * 60))
-    .slice(0, limit)
-  return entries.map((e) => ({
-    id: `yt:${e.id}`,
-    provider: 'youtube' as const,
-    title: e.title,
-    artist: e.uploader || 'YouTube',
-    durationSec: e.duration,
-    coverUrl: e.thumbnail ?? undefined,
-    kind: 'song' as const,
-    playable: !e.isLive && !looksLikeChannel(e.id),
-    verified: e.verified,
-    official: looksOfficial(e.title, e.uploader, e.verified)
-  }))
+    .map((e) => ({
+      id: `yt:${e.id}`,
+      provider: 'youtube' as const,
+      title: e.title,
+      artist: e.uploader || 'YouTube',
+      durationSec: e.duration,
+      coverUrl: e.thumbnail ?? undefined,
+      kind: 'song' as const,
+      playable: !e.isLive && !looksLikeChannel(e.id),
+      verified: e.verified,
+      official: looksOfficial(e.title, e.uploader, e.verified)
+    }))
+  searchCache.set(query, { depth, tracks })
+  return tracks
+}
+
+export async function search(query: string, limit = 24): Promise<Track[]> {
+  const want = Math.max(1, Math.floor(limit) || 1)
+  const tracks = await searchDeep(query, depthFor(0, want, want, SEARCH_MAX))
+  return tracks.slice(0, want)
+}
+
+/**
+ * Страница поиска от `offset`. Нужна `searchMore`, которая раньше резала
+ * результат по `slice(offset, offset+size)` из заведомо короткого списка.
+ * Здесь же гарантируется, что при нехватке глубины список дозапрашивается,
+ * а не молча обрезается; дубли по id выкидываются.
+ */
+export async function searchPage(
+  query: string,
+  offset: number,
+  size: number
+): Promise<{ items: Track[]; hasMore: boolean }> {
+  const start = Math.max(0, Math.floor(offset) || 0)
+  const want = Math.max(1, Math.floor(size) || 20)
+  let depth = depthFor(start, want, want, SEARCH_MAX)
+  for (;;) {
+    const all = dedupeBy(await searchDeep(query, depth), (track) => track.id)
+    const page = paginate(all, start, want, depth)
+    // Упёрлись в собственный потолок глубины и выдача не кончилась — берём глубже.
+    if (!page.hasMore || depth >= SEARCH_MAX || all.length < depth) return page
+    depth = Math.min(SEARCH_MAX, depth * 2)
+  }
 }
 
 export function videoIdOf(trackId: string): string {
@@ -353,6 +429,10 @@ let activeResolves = 0
 interface ResolveTask {
   priority: number
   run: () => Promise<void>
+  /** Ключ задачи (id трека или URL) — по нему задачу можно снять из очереди. */
+  key?: string
+  /** Отклоняет ожидающего, если задачу сняли до запуска. */
+  cancel?: () => void
 }
 const resolveQueue: ResolveTask[] = []
 
@@ -370,10 +450,11 @@ function pumpResolves(): void {
   }
 }
 
-function withResolveSlot<T>(priority: number, fn: () => Promise<T>): Promise<T> {
+function withResolveSlot<T>(priority: number, fn: () => Promise<T>, key?: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const task: ResolveTask = {
       priority,
+      key,
       run: async () => {
         try {
           resolve(await fn())
@@ -382,6 +463,7 @@ function withResolveSlot<T>(priority: number, fn: () => Promise<T>): Promise<T> 
         }
       }
     }
+    task.cancel = reject
     const at = resolveQueue.findIndex((t) => t.priority < priority)
     if (at < 0) resolveQueue.push(task)
     else resolveQueue.splice(at, 0, task)
@@ -390,26 +472,64 @@ function withResolveSlot<T>(priority: number, fn: () => Promise<T>): Promise<T> 
 }
 
 /**
+ * 4.5: снимает ещё не начатую задачу резолва. Нужно, когда трек уже играет с
+ * другого источника (Яндекс выиграл гонку) и держать слот под YouTube незачем.
+ * Уже запущенную задачу не трогаем: она наполнит кэш, и следующий запуск
+ * этого трека будет мгновенным.
+ */
+export function cancelPendingResolve(key: string): boolean {
+  const at = resolveQueue.findIndex((t) => t.key === key)
+  if (at < 0) return false
+  const [task] = resolveQueue.splice(at, 1)
+  task?.cancel?.()
+  return true
+}
+
+/**
  * Проверяет кандидатов параллельно, но не отдаёт первый случайный живой:
  * после первого успеха даём 300 мс, чтобы более качественный вариант
  * (m4a 129 вместо m4a 48) успел ответить. Кандидаты уже отсортированы.
+ *
+ * 4.5: с отменой. Раньше проигравшие probeStream продолжали висеть до своего
+ * таймаута (1,2 с × N кандидатов × каждый клиент), и обо всех дедлайнах
+ * ссылки проверялись даже тогда, когда ответ уже был. Теперь выбор сделан —
+ * живые проверки гасятся сразу.
  */
-async function pickCandidate(candidates: Awaited<ReturnType<typeof ytFormats>>): Promise<(typeof candidates)[number] | null> {
+async function pickCandidate(
+  candidates: Awaited<ReturnType<typeof ytFormats>>,
+  signal?: AbortSignal
+): Promise<(typeof candidates)[number] | null> {
   return new Promise((resolve) => {
-    const good = new Array<boolean>(candidates.length).fill(false)
+    const good: boolean[] = new Array<boolean>(candidates.length).fill(false)
     let left = candidates.length
     let done = false
     let timer: ReturnType<typeof setTimeout> | null = null
+    const local = new AbortController()
+    const cancel = (): void => {
+      local.abort()
+      signal?.removeEventListener('abort', cancel)
+    }
+    if (signal?.aborted) local.abort()
+    else signal?.addEventListener('abort', cancel, { once: true })
+    if (!candidates.length) {
+      resolve(null)
+      return
+    }
     const finish = (): void => {
       if (done) return
       done = true
       if (timer) clearTimeout(timer)
       const at = good.findIndex(Boolean)
-      resolve(at >= 0 ? candidates[at] : null)
+      const best = at >= 0 ? candidates[at] : null
+      // Всё, что ещё проверяется, больше не нужно: либо есть победитель,
+      // либо их все уже отсортировали как мёртвые.
+      cancel()
+      resolve(best)
     }
     candidates.forEach((c, i) => {
-      void probeStream(c.url)
+      void probeStream(c.url, 8 * 1024, 1200, local.signal)
         .then((ok) => {
+          if (done) return
           if (ok) {
             good[i] = true
             // Если первым ответил низкобитрейтный вариант (48 kbps), даём
@@ -427,17 +547,18 @@ async function pickCandidate(candidates: Awaited<ReturnType<typeof ytFormats>>):
   })
 }
 
-async function resolveSlow(videoId: string, trackId: string): Promise<ResolvedStream> {
+async function resolveSlow(videoId: string, trackId: string, signal?: AbortSignal): Promise<ResolvedStream> {
   // Первый клиент — обычный web. Если все его узлы мертвы, пробуем
   // альтернативные клиенты: они получают другой набор CDN-адресов.
   const clients: (string | undefined)[] = [undefined, 'web_safari', 'tv']
   for (const client of clients) {
+    if (signal?.aborted) throw new Error('resolve отменён')
     try {
       const t0 = Date.now()
       const candidates = await ytFormats(videoId, client)
       log('yt candidates', videoId, client || 'default', candidates.length, Date.now() - t0 + 'ms')
       if (!candidates.length) continue
-      const best = await pickCandidate(candidates)
+      const best = await pickCandidate(candidates, signal)
       if (!best) {
         log('yt all dead', videoId, client || 'default')
         continue
@@ -489,7 +610,7 @@ function isFastUrl(url: string): boolean {
 function startFastFallback(videoId: string, trackId: string, fastUrl: string): void {
   if (fastFallbackPending.has(trackId)) return
   fastFallbackPending.add(trackId)
-  const slow = withResolveSlot(1, () => resolveSlow(videoId, trackId))
+  const slow = withResolveSlot(1, () => resolveSlow(videoId, trackId), trackId)
   registerStreamFallback(fastUrl, slow.then((s) => s.url))
   void slow
     .catch((e) => log('fast fallback err', videoId, e instanceof Error ? e.message.slice(0, 120) : String(e)))
@@ -498,8 +619,11 @@ function startFastFallback(videoId: string, trackId: string, fastUrl: string): v
 
 export async function resolveStream(trackId: string, fresh = false, priority = 1): Promise<ResolvedStream> {
   loadStreamCache()
-  const cached = streamCache.get(trackId)
-  if (cached && cached.expires > Date.now()) {
+  // 4.5/4.11: fresh означает «ссылка протухла» (403/410) — старая запись в
+  // кэше заведомо не годится, иначе пере-резолв вернул бы ту же ссылку.
+  if (fresh) streamCache.delete(trackId)
+  const cached = cacheEntry(trackId)
+  if (cached) {
     // Старая быстрая ссылка в кэше: полный URL мог не успеть сохраниться.
     if ((cached.stream.fast || isFastUrl(cached.stream.url)) && !fresh) {
       startFastFallback(videoIdOf(trackId), trackId, cached.stream.url)
@@ -535,7 +659,7 @@ export async function resolveStream(trackId: string, fresh = false, priority = 1
     }
 
     return resolveSlow(videoId, trackId)
-  })
+  }, trackId)
   resolving.set(trackId, job)
   try {
     return await job
@@ -544,9 +668,23 @@ export async function resolveStream(trackId: string, fresh = false, priority = 1
   }
 }
 
-/** Кладёт готовую ссылку в кэш (когда она получена другим путём, без второго запуска yt-dlp). */
+/**
+ * Кладёт готовую ссылку в кэш (когда она получена другим путём, без второго запуска yt-dlp).
+ *
+ * 4.4: раньше здесь всегда выдумывались 4 часа, хотя googlevideo ограничивает
+ * ссылку параметром expire= (обычно ~6 часов, но бывает и меньше; для HLS —
+ * единицы часов). Берём минимум из 	tlMs, expire= и потолка кэша, чтобы
+ * не отдавать заведомо мёртвый URL.
+ */
 export function rememberStream(trackId: string, stream: ResolvedStream): void {
-  streamCache.set(trackId, { stream, expires: Date.now() + Math.min(stream.ttlMs || CACHE_TTL, CACHE_TTL) })
+  const declared = stream.ttlMs && stream.ttlMs > 0 ? stream.ttlMs : CACHE_TTL
+  const expire = ttlFromExpire(stream.url, CACHE_TTL)
+  const ttl = Math.min(declared, expire ?? CACHE_TTL, CACHE_TTL)
+  // Ссылка, которая истекает в ближайшие секунды, кэшировать вредно: повторный
+  // поиск всё равно нужен сразу.
+  if (ttl <= 5_000) return
+  streamCache.set(trackId, { stream, expires: Date.now() + ttl })
+  saveStreamCacheSoon()
 }
 
 /** Сбрасывает кэш ссылки (нужен, когда выбор варианта поменялся). */
@@ -575,7 +713,7 @@ const CHARTS: Record<ChartScope, { playlist: string; subtitle: string }> = {
   }
 }
 const CHART_TTL = 6 * 60 * 60_000
-const chartCache = new Map<ChartScope, { at: number; value: TopChart }>()
+const chartCache = new LruCache<TopChart>({ max: 8, ttlMs: CHART_TTL })
 
 export interface TopChart {
   title: string
@@ -645,8 +783,9 @@ function tidyChartTrack(track: Track, item: ParserItem): Track {
 
 export async function topChart(scope: ChartScope = 'ru', force = false): Promise<TopChart> {
   const chart = CHARTS[scope] ?? CHARTS.ru
-  const cached = chartCache.get(scope)
-  if (!force && cached && Date.now() - cached.at < CHART_TTL) return cached.value
+  // 4.4: LRU с лимитом и TTL вместо вечно растущего Map
+  const cached = force ? undefined : chartCache.get(scope)
+  if (cached) return cached
   const yt = await client()
   const playlist = await yt.music.getPlaylist(chart.playlist)
   const rows = (playlist.items ?? []) as unknown as ParserItem[]
@@ -666,15 +805,15 @@ export async function topChart(scope: ChartScope = 'ru', force = false): Promise
     updatedAt: Date.now(),
     items
   }
-  chartCache.set(scope, { at: Date.now(), value })
+  chartCache.set(scope, value)
   return value
 }
 
 /* ------------------ YouTube Music: артисты, альбомы, соседи --------------- */
 
 const MUSIC_TTL = 30 * 60_000
-const artistCache = new Map<string, { at: number; value: YmArtistProfile }>()
-const albumCache = new Map<string, { at: number; value: YmAlbumDetails }>()
+const artistCache = new LruCache<YmArtistProfile>({ max: 120, ttlMs: MUSIC_TTL })
+const albumCache = new LruCache<YmAlbumDetails>({ max: 80, ttlMs: MUSIC_TTL })
 
 export interface YmArtistRef {
   id: string
@@ -898,7 +1037,7 @@ export async function musicArtist(ref: { id?: string; name?: string }): Promise<
   }
 
   const cached = artistCache.get(id)
-  if (cached && Date.now() - cached.at < MUSIC_TTL) return cached.value
+  if (cached) return cached
 
   let page: { sections?: unknown[]; header?: unknown }
   try {
@@ -909,7 +1048,7 @@ export async function musicArtist(ref: { id?: string; name?: string }): Promise<
     if (!found || found.id === id) throw e
     id = found.id
     const hit = artistCache.get(id)
-    if (hit && Date.now() - hit.at < MUSIC_TTL) return hit.value
+    if (hit) return hit
     page = (await yt.music.getArtist(id)) as unknown as typeof page
   }
 
@@ -949,7 +1088,7 @@ export async function musicArtist(ref: { id?: string; name?: string }): Promise<
     albums: dedupe(albums),
     related: dedupe(related)
   }
-  artistCache.set(id, { at: Date.now(), value })
+  artistCache.set(id, value)
   return value
 }
 
@@ -1128,7 +1267,7 @@ export async function musicAlbumOfTrack(ref: {
   }
 }
 
-const yearCache = new Map<string, string | null>()
+const yearCache = new LruCache<string | null>({ max: 600 })
 
 /**
  * Год выпуска по названию альбома. У песен YouTube Music года нет — он живёт
@@ -1137,7 +1276,8 @@ const yearCache = new Map<string, string | null>()
  */
 export async function albumYear(title: string, artist?: string): Promise<string | null> {
   const key = `${title.toLowerCase()}|${(artist ?? '').toLowerCase()}`
-  if (yearCache.has(key)) return yearCache.get(key) ?? null
+  const yearHit = yearCache.get(key)
+  if (yearHit !== undefined) return yearHit
   try {
     const yt = await client()
     const query = `${title} ${artist ?? ''}`.trim()
@@ -1210,7 +1350,7 @@ export async function fillYears(tracks: Track[], maxAlbums = 8): Promise<Track[]
 export async function musicAlbum(idOrRef: string): Promise<YmAlbumDetails> {
   const key = idOrRef.replace(/^yt-album:/, '').trim()
   const cached = albumCache.get(key)
-  if (cached && Date.now() - cached.at < MUSIC_TTL) return cached.value
+  if (cached) return cached
 
   const yt = await client()
   const page = (await yt.music.getAlbum(key)) as unknown as {
@@ -1244,6 +1384,6 @@ export async function musicAlbum(idOrRef: string): Promise<YmAlbumDetails> {
     artistId: firstArtists[0]?.channel_id,
     tracks
   }
-  albumCache.set(key, { at: Date.now(), value })
+  albumCache.set(key, value)
   return value
 }

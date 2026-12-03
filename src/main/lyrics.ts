@@ -9,6 +9,7 @@
  */
 import { app } from 'electron'
 import type { Track } from './providers/types'
+import { LruCache } from '../shared/lru'
 
 export interface LyricLine {
   /** секунды от начала трека */
@@ -40,7 +41,8 @@ const TIMEOUT = 9000
 const TTL = 7 * 24 * 60 * 60 * 1000
 const MAX_CACHE = 300
 
-const cache = new Map<string, { at: number; value: Lyrics | null }>()
+// 4.4: ограниченный кэш с TTL (раньше чистился целиком при переполнении)
+const cache = new LruCache<Lyrics | null>({ max: MAX_CACHE, ttlMs: TTL })
 
 function keyOf(track: Track): string {
   return `${track.artist.toLowerCase()}|${track.title.toLowerCase()}|${track.durationSec ?? 0}`
@@ -148,7 +150,7 @@ export async function get(track: Track): Promise<Lyrics | null> {
   if (!track?.title) return null
   const key = keyOf(track)
   const hit = cache.get(key)
-  if (hit && Date.now() - hit.at < TTL) return hit.value
+  if (hit !== undefined) return hit
 
   const title = cleanTitle(track.title)
   const artist = cleanArtist(track.artist || '')
@@ -173,7 +175,6 @@ export async function get(track: Track): Promise<Lyrics | null> {
     if (best) found = toLyrics(best.item)
   }
 
-  if (cache.size >= MAX_CACHE) cache.clear()
-  cache.set(key, { at: Date.now(), value: found })
+  cache.set(key, found)
   return found
 }

@@ -7,8 +7,9 @@
  * повторный импорт не искал одно и то же заново.
  */
 import { app } from 'electron'
-import fs from 'node:fs'
 import path from 'node:path'
+import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
+import { cleanTitle, firstArtist, isMatch, type MatchOptions } from '../shared/match'
 import type { Track } from './providers/types'
 import * as youtube from './providers/youtube'
 import { mergeLikes, snapshot } from './library'
@@ -47,81 +48,51 @@ function cachePath(): string {
 
 function loadCache(): CacheFile {
   if (cache) return cache
-  try {
-    cache = JSON.parse(fs.readFileSync(cachePath(), 'utf8')) as CacheFile
-  } catch {
-    cache = {}
+  const result = readJson<Partial<CacheFile>>(cachePath(), {
+    fallback: {},
+    validate: (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+  })
+  if (result.corrupt && result.corruptRaw) quarantineCorrupt(cachePath(), result.corruptRaw)
+  cache = {}
+  if (result.value && typeof result.value === 'object') {
+    for (const [id, entry] of Object.entries(result.value)) {
+      if (entry && typeof entry === 'object' && typeof entry.at === 'number') cache[id] = entry
+    }
   }
   return cache
 }
 
 function saveCache(): void {
   if (!cache) return
-  try {
-    const file = cachePath()
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify(cache), 'utf8')
-    fs.renameSync(`${file}.tmp`, file)
-  } catch {
-    /* импорт не должен падать из-за кэша */
-  }
+  // jsonStore: очередь записей по файлу, уникальный tmp, fsync и `.bak`
+  void writeJson(cachePath(), cache)
 }
 
-function norm(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/ё/g, 'е')
-    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
-function words(s: string): Set<string> {
-  const all = norm(s).split(' ').filter(Boolean)
-  const long = all.filter((w) => w.length > 1)
-  // «П О Р Ш Е» и другие названия по буквам не должны превращаться в пустой набор
-  return new Set(long.length ? long : all)
-}
-
-function overlap(a: string, b: string): number {
-  const ta = words(a)
-  const tb = words(b)
-  if (!ta.size || !tb.size) return 0
-  let hit = 0
-  for (const w of ta) if (tb.has(w)) hit += 1
-  return hit / Math.min(ta.size, tb.size)
-}
-
-function clean(s: string): string {
-  return s
-    .replace(/\((?:feat|ft|prod|remaster|live|version)[^)]*\)/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
-function firstArtist(s: string): string {
-  return s.split(/\s*(?:,|&|feat\.|ft\.)\s*/i)[0]?.trim() || s
+/**
+ * Ворота для переноса лайков. Длительность у Яндекса и YouTube обычно совпадает,
+ * но у официальных клипов бывают вставки — допуск чуть шире, чем у матчинга
+ * для прослушивания. Неизвестная длительность требует более точного названия.
+ */
+const MATCH_OPTIONS: MatchOptions = {
+  strict: 0.75,
+  unknownDuration: 0.9,
+  toleranceSec: 20,
+  textFloor: 0.6
 }
 
 function matchScore(source: Track, candidate: Track): number {
   if (!candidate.playable || candidate.provider !== 'youtube') return -1
-  const title = overlap(clean(source.title), clean(candidate.title))
-  const artist = overlap(firstArtist(source.artist), firstArtist(candidate.artist))
-  if (title < 0.65) return -1
-  let score = title * 0.7 + artist * 0.3
-  // чужой исполнитель при точном названии — почти всегда кавер/ремикс/одноимённый трек
-  if (artist === 0) score -= 0.2
-  if (source.durationSec && candidate.durationSec) {
-    const delta = Math.abs(source.durationSec - candidate.durationSec)
-    if (delta > 30) score -= 0.25
-    else if (delta < 8) score += 0.05
-  }
-  return score
+  const { ok, score } = isMatch(
+    { title: cleanTitle(source.title), artist: firstArtist(source.artist), durationSec: source.durationSec },
+    { title: cleanTitle(candidate.title), artist: firstArtist(candidate.artist), durationSec: candidate.durationSec },
+    MATCH_OPTIONS
+  )
+  return ok ? score.total : -1
 }
 
 async function findYoutube(track: Track): Promise<Track | null> {
   const artist = firstArtist(track.artist)
-  const title = clean(track.title)
+  const title = cleanTitle(track.title)
   const queries = [
     `${artist} ${title}`,
     title,
@@ -144,14 +115,14 @@ async function findYoutube(track: Track): Promise<Track | null> {
         bestScore = score
       }
     }
-    if (bestScore >= 0.85) break
+    if (bestScore >= 0.9) break
   }
 
-  return bestScore >= 0.7 ? best : null
+  return bestScore > 0 ? best : null
 }
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out: R[] = new Array(items.length)
+  const out: R[] = Array.from<R>({ length: items.length })
   let next = 0
   await Promise.all(
     Array.from({ length: Math.min(limit, items.length) || 1 }, async () => {

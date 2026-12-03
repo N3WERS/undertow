@@ -9,9 +9,9 @@
  * уже готовые Track[].
  */
 import { app } from 'electron'
-import fs from 'node:fs'
 import path from 'node:path'
 import type { Track } from './providers/types'
+import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
 
 export interface PlaylistSummary {
   id: string
@@ -79,35 +79,34 @@ function sanitizeTrack(raw: Track): Track | null {
 
 function load(): Store {
   if (cache) return cache
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file(), 'utf8')) as Partial<Store>
-    const items: Stored[] = Array.isArray(parsed.items)
-      ? parsed.items
-          .filter((p) => p && typeof p.id === 'string' && typeof p.title === 'string')
-          .map((p) => ({
-            id: p.id,
-            title: p.title,
-            tracks: Array.isArray(p.tracks) ? p.tracks.map(sanitizeTrack).filter((t): t is Track => Boolean(t)) : [],
-            createdAt: typeof p.createdAt === 'number' ? p.createdAt : Date.now(),
-            updatedAt: typeof p.updatedAt === 'number' ? p.updatedAt : Date.now()
-          }))
-      : []
-    cache = { v: FILE_VERSION, items }
-  } catch {
-    cache = { v: FILE_VERSION, items: [] }
-  }
+  const result = readJson<Partial<Store>>(file(), {
+    fallback: { v: FILE_VERSION, items: [] },
+    validate: (value) => {
+      const parsed = value as Partial<Store> | null
+      return Boolean(parsed && typeof parsed === 'object' && Array.isArray(parsed.items))
+    }
+  })
+  if (result.corrupt && result.corruptRaw) quarantineCorrupt(file(), result.corruptRaw)
+  const parsed: Partial<Store> = result.value
+  const items: Stored[] = Array.isArray(parsed.items)
+    ? parsed.items
+        .filter((p) => p && typeof p.id === 'string' && typeof p.title === 'string')
+        .map((p) => ({
+          id: p.id,
+          title: p.title,
+          tracks: Array.isArray(p.tracks) ? p.tracks.map(sanitizeTrack).filter((t): t is Track => Boolean(t)) : [],
+          createdAt: typeof p.createdAt === 'number' ? p.createdAt : Date.now(),
+          updatedAt: typeof p.updatedAt === 'number' ? p.updatedAt : Date.now()
+        }))
+    : []
+  cache = { v: FILE_VERSION, items }
   return cache
 }
 
 function save(): void {
   if (!cache) return
-  try {
-    const target = file()
-    fs.writeFileSync(`${target}.tmp`, JSON.stringify(cache), 'utf8')
-    fs.renameSync(`${target}.tmp`, target)
-  } catch (e) {
-    console.error('[playlists] не удалось сохранить:', e instanceof Error ? e.message : e)
-  }
+  // jsonStore: очередь записей по файлу, уникальный tmp, fsync и `.bak`
+  void writeJson(file(), cache)
 }
 
 function summary(p: Stored): PlaylistSummary {

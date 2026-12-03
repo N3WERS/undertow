@@ -1,6 +1,7 @@
 import { app } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
+import { readJson, writeJson } from './jsonStore'
 import { snapshot } from './library'
 import type { Section, Track } from './providers/types'
 import * as yandex from './providers/yandex'
@@ -43,25 +44,21 @@ function cachePath(): string {
 }
 
 function readCache(): Cache | null {
-  try {
-    const raw = fs.readFileSync(cachePath(), 'utf8')
-    const parsed = JSON.parse(raw) as Cache
-    if (!parsed?.sections || !Array.isArray(parsed.sections)) return null
-    if (parsed.v !== CACHE_VERSION) return null
-    return parsed
-  } catch {
-    return null
-  }
+  const result = readJson<Partial<Cache>>(cachePath(), {
+    fallback: {},
+    validate: (value) => {
+      const parsed = value as Partial<Cache> | null
+      return Boolean(parsed && typeof parsed === 'object' && Array.isArray(parsed.sections) && parsed.v === CACHE_VERSION)
+    }
+  })
+  // другая версия формата — кэш не наш, просто соберём заново
+  if (result.value.v !== CACHE_VERSION || !Array.isArray(result.value.sections)) return null
+  return result.value as Cache
 }
 
 function writeCache(cache: Cache): void {
-  try {
-    const file = cachePath()
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify(cache), 'utf8')
-    fs.renameSync(`${file}.tmp`, file)
-  } catch {
-    /* кэш — не критично */
-  }
+  // jsonStore: очередь записей по файлу, уникальный tmp, fsync и `.bak`
+  void writeJson(cachePath(), cache)
 }
 
 /** Сбрасывает кэш (кнопка «обновить подборку» или изменения в библиотеке). */
@@ -198,7 +195,7 @@ async function mapLimit<T, R>(
   limit: number,
   fn: (item: T) => Promise<R>
 ): Promise<(R | null)[]> {
-  const out: (R | null)[] = new Array(items.length).fill(null)
+  const out: (R | null)[] = Array.from({ length: items.length }, (): R | null => null)
   let next = 0
   const workers = Array.from({ length: Math.min(limit, items.length) || 1 }, async () => {
     while (next < items.length) {

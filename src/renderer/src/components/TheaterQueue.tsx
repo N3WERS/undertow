@@ -1,5 +1,5 @@
 import { memo, useState } from 'react'
-import type { Track } from '../types'
+import type { Track } from '../../../shared/types'
 import { fmtTime } from './TrackList'
 import { IconTrash, IconWave } from './Icons'
 

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { ChartScope, Section, TopChart, Track } from '../types'
+import type { ChartScope, Section, TopChart, Track } from '../../../shared/types'
 import TrackList, { fmtTime } from './TrackList'
 import { IconClose, IconPlay, IconSpark } from './Icons'
 

@@ -1,7 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
-import { proxify } from './audioProxy'
+import { proxify, rememberStreamOwner, setStaleStreamHooks } from './audioProxy'
 import * as providers from './providers'
 import { ytWarmup } from './ytdlp'
 import type { BrowsePage, Track } from './providers/types'
@@ -34,12 +34,17 @@ export function registerIpc(): void {
     return status
   })
   ipcMain.on('log', (_e, message: unknown, data?: unknown) => {
-    log('renderer:', message, data ?? '')
+    // Строки из рендерера — недоверенный ввод: чистим переводы строк и
+    // ограничиваем длину, иначе одна запись может «съесть» весь лог.
+    const text = (typeof message === 'string' ? message : String(message ?? '')).slice(0, 2000)
+    log('renderer:', text.replace(/[\r\n]+/g, ' ⏎ '), data === undefined ? '' : String(JSON.stringify(data) ?? '').slice(0, 2000))
   })
   ipcMain.handle('log:path', async () => logPath())
   ipcMain.handle('log:open', async () => {
-    shell.showItemInFolder(logPath())
-    return logPath()
+    const file = logPath()
+    if (fs.existsSync(file)) shell.showItemInFolder(file)
+    else shell.openPath(path.dirname(file))
+    return file
   })
 
   ipcMain.handle('home', async () => providers.home())
@@ -61,6 +66,12 @@ export function registerIpc(): void {
   ipcMain.handle('search:more', async (_e, query: string, offset: number, limit?: number) =>
     providers.searchMore(String(query ?? ''), Number(offset) || 0, Number(limit) || 20)
   )
+  // 4.5: прокси должен уметь сам замечать протухшую ссылку (403/410) и один
+  // раз пере-резолвить её. Провайдеры здесь, в main, а audioProxy про них
+  // ничего не знает — связываем их хуком, чтобы не плодить циклический импорт.
+  setStaleStreamHooks({
+    reResolve: async (trackId, meta) => providers.resolveStream(trackId, true, meta)
+  })
   ipcMain.handle('resolve', async (_e, id: string, fresh: boolean, meta?: Track) => {
     const t0 = Date.now()
     try {
@@ -68,7 +79,21 @@ export function registerIpc(): void {
       log('resolve ok', String(id), 'fresh=' + Boolean(fresh), Date.now() - t0 + 'ms', stream.mime, stream.source)
       // локальная копия уже отдаётся прокси (endpoint /f) — второй раз не оборачиваем
       if (stream.source === 'local' || stream.url.startsWith('http://127.0.0.1:')) return stream
+      // 4.8: HLS-плейлист НЕЛЬЗЯ отдавать через /a. hls.js резолвит сегменты
+      // относительно URL плейлиста, а прокси плейлисты не переписывает — в
+      // итоге сегменты запрашивались бы у 127.0.0.1 и не находились (спасал
+      // только флаг `stream.hls` и детектор по URL, который по прокси-адресу
+      // не срабатывает). CSP media-src/connect-src уже разрешают https:, так
+      // что m3u8 отдаём напрямую, как есть.
+      const isHls =
+        Boolean(stream.hls) ||
+        /\.m3u8(\?|$)/i.test(stream.url) ||
+        /mpegurl/i.test(stream.mime ?? '')
+      if (isHls) return { ...stream, hls: true }
       // через локальный прокси: он добавляет CORS, без которого Web Audio молчит
+      // Метаданных может не быть (ютуб-трек резолвится по id) — тогда
+      // пере-резолв пойдёт по одному id, провайдеру этого достаточно.
+      rememberStreamOwner(meta ?? { id: String(id) } as Track, stream)
       return { ...stream, url: proxify(stream.url, stream.mime) }
     } catch (e) {
       log('resolve FAIL', String(id), 'fresh=' + Boolean(fresh), Date.now() - t0 + 'ms', e instanceof Error ? e.message : String(e))
@@ -239,31 +264,49 @@ export function registerIpc(): void {
     return providers.getState()
   })
 
-  // Диагностика только в dev: показывает, что именно отдаёт сервер про lossless
-  ipcMain.handle('debug:fileinfo', async (_e, id: string) => providers.debugFileInfo(String(id)))
-
-  // Временный пробник API: позволяет проверять эндпоинты, не вынимая токен наружу
-  ipcMain.handle('debug:ym', async (_e, method: string, path: string, body?: string) => {
-    const { getYandexToken } = await import('./store')
-    const token = getYandexToken()
-    if (!token) return { status: 0, body: 'нет токена' }
-    const res = await fetch(`https://api.music.yandex.net${path}`, {
-      method: String(method || 'GET'),
-      body: body ?? undefined,
-      headers: {
-        ...(body ? { 'Content-Type': 'application/json' } : {}),
-        Authorization: `OAuth ${token}`,
-        'X-Yandex-Music-Client': 'YandexMusicDesktopAppWindows/5.13.2',
-        Accept: 'application/json'
+  // Диагностика только в dev: в собранном приложении каналы не регистрируются
+  // вовсе, иначе XSS в рендерере получает прямой доступ к OAuth-токену Яндекса
+  // (`debug:ym` раньше принимал произвольный `path` и уводил токен на чужой хост
+  // через `new URL('https://api.music.yandex.net' + '@evil/…')`).
+  const devEnabled = Boolean(process.env['ELECTRON_RENDERER_URL']) && !app.isPackaged
+  if (devEnabled) {
+    ipcMain.handle('debug:fileinfo', async (_e, id: string) => providers.debugFileInfo(String(id)))
+    ipcMain.handle('debug:ym', async (_e, method: string, path: string, body?: string) => {
+      // Путь только относительный: никаких scheme/host/userinfo в нём.
+      const clean = String(path ?? '')
+      if (!clean.startsWith('/') || clean.startsWith('//') || /[\\\s]/.test(clean)) {
+        return { status: 0, body: 'некорректный путь' }
+      }
+      const { getYandexToken } = await import('./store')
+      const token = getYandexToken()
+      if (!token) return { status: 0, body: 'нет токена' }
+      const url = new URL(`https://api.music.yandex.net${clean}`)
+      if (url.hostname !== 'api.music.yandex.net') return { status: 0, body: 'некорректный путь' }
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 10_000)
+      try {
+        const res = await fetch(url, {
+          method: String(method || 'GET'),
+          body: body ?? undefined,
+          signal: ctrl.signal,
+          headers: {
+            ...(body ? { 'Content-Type': 'application/json' } : {}),
+            Authorization: `OAuth ${token}`,
+            'X-Yandex-Music-Client': 'YandexMusicDesktopAppWindows/5.13.2',
+            Accept: 'application/json'
+          }
+        })
+        const text = await res.text()
+        let json: unknown = null
+        try {
+          json = JSON.parse(text)
+        } catch {
+          // не JSON — вернём текст
+        }
+        return { status: res.status, len: text.length, json, body: text.slice(0, 400) }
+      } finally {
+        clearTimeout(timer)
       }
     })
-    const text = await res.text()
-    let json: unknown = null
-    try {
-      json = JSON.parse(text)
-    } catch {
-      // не JSON — вернём текст
-    }
-    return { status: res.status, len: text.length, json, body: text.slice(0, 400) }
-  })
+  }
 }

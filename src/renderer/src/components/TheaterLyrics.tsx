@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Lyrics, Track } from '../types'
+import type { Lyrics, Track } from '../../../shared/types'
 import { useProgressSlow } from '../audio/progress'
 
 interface Props {

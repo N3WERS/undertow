@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import type { DownloadsSnapshot, Track } from './types'
+import type { DownloadsSnapshot, Track } from '../../shared/types'
 
 let state: DownloadsSnapshot = { items: [], paused: false, active: 0, queued: 0, errors: 0 }
 const listeners = new Set<() => void>()

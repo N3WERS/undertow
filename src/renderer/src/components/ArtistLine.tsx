@@ -1,4 +1,4 @@
-import type { Track } from '../types'
+import type { Track } from '../../../shared/types'
 
 interface Props {
   track: Pick<Track, 'artist' | 'artistId' | 'artists'>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Track, TrackVersion } from '../types'
+import type { Track, TrackVersion } from '../../../shared/types'
 import type { RepeatMode } from '../audio/engine'
 import { fmtTime } from './TrackList'
 import { useProgress } from '../audio/progress'
@@ -776,6 +776,32 @@ export default function PlayerBar(p: Props) {
           </button>
           <div
             className="bar vol-bar"
+            role="slider"
+            tabIndex={0}
+            aria-label="Громкость"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(p.volume * 100)}
+            aria-valuetext={`${Math.round(p.volume * 100)}%`}
+            onKeyDown={(e) => {
+              // громкость с клавиатуры: стрелки по 5%, Home/End — края
+              const step = e.shiftKey ? 0.01 : 0.05
+              if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+                e.preventDefault()
+                e.stopPropagation()
+                p.onVolume(Math.min(1, p.volume + step))
+              } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+                e.preventDefault()
+                e.stopPropagation()
+                p.onVolume(Math.max(0, p.volume - step))
+              } else if (e.key === 'Home') {
+                e.preventDefault()
+                p.onVolume(0)
+              } else if (e.key === 'End') {
+                e.preventDefault()
+                p.onVolume(1)
+              }
+            }}
             onMouseDown={(e) => {
               const el = e.currentTarget
               const set = (clientX: number) => {

@@ -9,7 +9,7 @@ import LibraryView from './components/LibraryView'
 const SavedView = lazy(() => import('./components/SavedView'))
 const QueuePanel = lazy(() => import('./components/QueuePanel'))
 const BrowseView = lazy(() => import('./components/BrowseView'))
-const ReleasesView = lazy(() => import('./components/ReleasesView'))
+const ReleasesViewBase = lazy(() => import('./components/ReleasesView'))
 const PlaylistsView = lazy(() => import('./components/PlaylistsView'))
 const PlaylistPicker = lazy(() => import('./components/PlaylistPicker'))
 const LyricsPanel = lazy(() => import('./components/LyricsPanel'))
@@ -37,13 +37,14 @@ import type {
   Track,
   TrackVersion,
   UpdateState
-} from './types'
+} from '../../shared/types'
 import { APP_VERSION } from './version'
 import appIcon from './assets/app-icon.png'
 
 // лента и поиск не должны перерисовываться 10 раз в секунду из-за прогресса плеера
 const Home = memo(HomeView)
 const SearchView = memo(SearchViewBase)
+const ReleasesView = memo(ReleasesViewBase)
 
 interface Toast {
   id: number
@@ -60,7 +61,15 @@ const readNum = (key: string, fallback: number) => {
   return Number.isFinite(n) ? n : fallback
 }
 
-const EMPTY_SNAP: Snapshot = { playing: false, time: 0, duration: 0, rms: 0, gainDb: 0, trackId: null }
+const EMPTY_SNAP: Snapshot = {
+  playing: false,
+  time: 0,
+  duration: 0,
+  rms: 0,
+  gainDb: 0,
+  trackId: null,
+  buffering: false
+}
 
 export default function App() {
   const [view, setView] = useState<View>('home')
@@ -467,6 +476,22 @@ export default function App() {
   }, [loadHome, reloadLibrary])
 
   const likedIds = useMemo(() => new Set(lib.likes.map((t) => t.id)), [lib.likes])
+  const closePalette = useCallback(() => setPalette(null), [])
+  const paletteNavigate = useCallback(
+    (v: View) => {
+      closeBrowse()
+      setView(v)
+    },
+    [closeBrowse]
+  )
+  const paletteArtist = useCallback((name: string) => void openArtist({ name }), [openArtist])
+  const paletteAlbum = useCallback(
+    (album: { title: string; artist?: string }) => void openAlbum(album),
+    [openAlbum]
+  )
+  const palettePlaylist = useCallback((id: string, title: string) => void openPlaylist({ id, title }), [openPlaylist])
+  const paletteMini = useCallback(() => void window.undertow.setMini(true).then(setMini), [])
+
 
   // Первый запуск с подключённым Яндексом и пустой библиотекой: подтягиваем лайки сами
   useEffect(() => {
@@ -629,9 +654,18 @@ export default function App() {
         // в state попадают только редкие поля: время и уровень громкости идут
         // через отдельный стор, чтобы не перерисовывать списки на каждом тике
         setSnap((prev) =>
-          prev.playing === s.playing && prev.trackId === s.trackId && prev.duration === s.duration
+          prev.playing === s.playing &&
+          prev.trackId === s.trackId &&
+          prev.duration === s.duration &&
+          Boolean(prev.buffering) === Boolean(s.buffering)
             ? prev
-            : { ...prev, playing: s.playing, trackId: s.trackId, duration: s.duration }
+            : {
+                ...prev,
+                playing: s.playing,
+                trackId: s.trackId,
+                duration: s.duration,
+                buffering: Boolean(s.buffering)
+              }
         )
         if (s.duration > 0) setResolving(false)
       },
@@ -679,7 +713,12 @@ export default function App() {
         refillFlow(queue.length, index)
       },
       onRepeat: setRepeat,
-      onError: (m, retry) => toastRef.current(m, 'error', retry ? { label: 'Повторить', run: retry } : undefined),
+      onError: (m, retry) => {
+        // раньше `resolving` снимался только при успешном старте: ошибка резолва
+        // оставляла кнопку play неактивной до следующей смены трека
+        setResolving(false)
+        toastRef.current(m, 'error', retry ? { label: 'Повторить', run: retry } : undefined)
+      },
       onQuality: setQuality,
       onCopy: (sub, kind, approximate, main) => {
         setCopyLabel(sub)
@@ -699,9 +738,15 @@ export default function App() {
     })
     engine.setOptions({ volume, crossfadeSec: crossfade, normalization: normalize })
     engineRef.current = engine
-    // для диагностики из CDP (spikes/cdp.mjs)
-    ;(window as unknown as { __engine?: AudioEngine }).__engine = engine
+    // для диагностики из CDP (spikes/cdp.mjs) — только в dev, в проде
+    // window не должен давать доступ к движку и аудио-графу
+    if (__DEV__) {
+      ;(window as unknown as { __engine?: AudioEngine }).__engine = engine
+    }
     return () => {
+      if (__DEV__) {
+        delete (window as unknown as { __engine?: AudioEngine }).__engine
+      }
       engine.destroy()
       engineRef.current = null
     }
@@ -729,7 +774,8 @@ export default function App() {
           duration: track?.durationSec ?? 0,
           rms: 0,
           gainDb: 0,
-          trackId: track?.id ?? null
+          trackId: track?.id ?? null,
+          buffering: false
         })
         setResolving(false)
         setSource(track?.provider === 'yandex' ? 'yandex' : 'youtube')
@@ -1352,6 +1398,60 @@ export default function App() {
     [toast]
   )
 
+  /**
+   * «Показать ещё» в очереди: если engine обрезал хвост при переполнении,
+   * берём старые треки из истории.
+   */
+  const loadMoreQueue = useCallback(async () => {
+    try {
+      const lib = await window.undertow.library()
+      const engine = engineRef.current
+      if (!engine) return
+      const added = engine.extendQueue(lib.history)
+      setLib(lib)
+      toast(added ? `Добавил ${added} ${added === 1 ? 'трек' : added < 5 ? 'трека' : 'треков'} из истории` : 'В истории больше нет новых треков')
+    } catch (e) {
+      toast(`Не получилось загрузить историю: ${(e as Error).message}`, 'error')
+    }
+  }, [toast])
+
+  /** Единственная реализация очистки очереди: панель и театр используют её же. */
+  const clearQueue = useCallback(() => {
+    engineRef.current?.clearQueue()
+    radioRef.current = null
+    flowRef.current = false
+    setFlowActive(false)
+    setTrack(null)
+    setQuality(null)
+    setCopyLabel(null)
+    setSource(null)
+    void window.undertow.queueClear().catch(() => undefined)
+    toast('Очередь очищена')
+  }, [toast])
+
+  const reloadReleases = useCallback(() => void loadReleases(true), [loadReleases])
+
+  const openReleaseArtist = useCallback(
+    (rel: { artistId?: string; artist: string }) => openArtist({ id: rel.artistId, name: rel.artist }),
+    [openArtist]
+  )
+
+  const playReleaseProp = useCallback((rel: Parameters<typeof playRelease>[0]) => void playRelease(rel), [playRelease])
+
+  /**
+   * Стабильные обработчики для мемоизированных экранов: инлайновые лямбды
+   * в пропсах обнуляли memo(Home) и перерисовывали всю ленту на каждый тик плеера.
+   */
+  const openPageProp = useCallback(
+    (kind: 'artist' | 'album', target: { id?: string; name?: string; title: string; artist?: string }) =>
+      openPage({ kind, ...target }),
+    [openPage]
+  )
+  const hideSectionProp = useCallback((id: string) => void hideSection(id), [hideSection])
+  const restoreHiddenProp = useCallback(() => void restoreHidden(), [restoreHidden])
+  const refreshHomeProp = useCallback(() => void refreshHome(), [refreshHome])
+  const similarProp = useCallback((t: Track) => void startSimilar(t), [startSimilar])
+
   const onLocked = useCallback(
     (t: Track) =>
       toast(
@@ -1366,7 +1466,23 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
+      // Space на кнопке, ссылке или слайдере обязан нажимать их, а не переключать трек
+      const role = target?.getAttribute('role')
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.tagName === 'BUTTON' ||
+          target.tagName === 'A' ||
+          target.isContentEditable ||
+          role === 'slider' ||
+          role === 'switch' ||
+          role === 'checkbox' ||
+          role === 'radio' ||
+          role === 'tab')
+      )
+        return
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setPalette('all')
@@ -1539,7 +1655,7 @@ export default function App() {
               onFlow={startFlowFrom}
               radioLoading={radioLoading}
               onAddToPlaylist={setPickerTrack}
-              onSimilar={(t) => void startSimilar(t)}
+              onSimilar={similarProp}
               albumSaved={Boolean(savedAlbum)}
               onToggleAlbum={() => void toggleSavedAlbum()}
             />
@@ -1563,14 +1679,14 @@ export default function App() {
               onLike={toggleLike}
               onHover={hoverPrewarm}
               onAddToQueue={addToQueue}
-              onRefresh={() => void refreshHome()}
+              onRefresh={refreshHomeProp}
               refreshing={refreshing}
-              onOpenPage={(kind, target) => openPage({ kind, ...target })}
-              onHideSection={(id) => void hideSection(id)}
+              onOpenPage={openPageProp}
+              onHideSection={hideSectionProp}
               hiddenCount={hidden.length}
-              onRestoreHidden={() => void restoreHidden()}
+              onRestoreHidden={restoreHiddenProp}
               onAddToPlaylist={setPickerTrack}
-              onSimilar={(t) => void startSimilar(t)}
+              onSimilar={similarProp}
               onOpenArtist={openArtist}
               onOpenAlbum={openAlbum}
             />
@@ -1579,10 +1695,10 @@ export default function App() {
           {!browse && view === 'releases' && (
             <ReleasesView
               data={releases}
-              onRefresh={() => void loadReleases(true)}
+              onRefresh={reloadReleases}
               onOpenAlbum={openReleaseAlbum}
-              onArtist={(rel) => openArtist({ id: rel.artistId, name: rel.artist })}
-              onPlay={(rel) => void playRelease(rel)}
+              onArtist={openReleaseArtist}
+              onPlay={playReleaseProp}
             />
           )}
 
@@ -1620,7 +1736,7 @@ export default function App() {
               onOpenAlbum={openAlbum}
               onOpenPlaylist={openPlaylist}
               onAddToPlaylist={setPickerTrack}
-              onSimilar={(t) => void startSimilar(t)}
+              onSimilar={similarProp}
             />
           )}
 
@@ -1637,7 +1753,7 @@ export default function App() {
               onOpenArtist={openArtist}
               onOpenAlbum={openAlbum}
               onAddToPlaylist={setPickerTrack}
-              onSimilar={(t) => void startSimilar(t)}
+              onSimilar={similarProp}
             />
           )}
 
@@ -1653,7 +1769,7 @@ export default function App() {
               onHover={hoverPrewarm}
               onAddToQueue={addToQueue}
               onAddToPlaylist={setPickerTrack}
-              onSimilar={(t) => void startSimilar(t)}
+              onSimilar={similarProp}
               onFlow={startFlowFrom}
               onOpenArtist={openArtist}
               onOpenAlbum={openAlbum}
@@ -1703,7 +1819,7 @@ export default function App() {
               onOpenArtist={openArtist}
               onOpenAlbum={openAlbum}
               onAddToPlaylist={setPickerTrack}
-              onSimilar={(t) => void startSimilar(t)}
+              onSimilar={similarProp}
               onImport={() => void importLikes()}
               onImportYoutube={() => void importYoutube()}
               onClearHistory={() => {
@@ -1809,19 +1925,16 @@ export default function App() {
       <CommandPalette
         open={palette !== null}
         mode={palette ?? 'all'}
-        onClose={() => setPalette(null)}
-        onNavigate={(v) => {
-          closeBrowse()
-          setView(v)
-        }}
+        onClose={closePalette}
+        onNavigate={paletteNavigate}
         onPlay={playTrack}
-        onArtist={(name) => void openArtist({ name })}
-        onAlbum={(album) => void openAlbum(album)}
-        onPlaylist={(id, title) => void openPlaylist({ id, title })}
+        onArtist={paletteArtist}
+        onAlbum={paletteAlbum}
+        onPlaylist={palettePlaylist}
         onToggle={toggle}
         onNext={() => go(1)}
         onPrev={() => go(-1)}
-        onMini={() => void window.undertow.setMini(true).then(setMini)}
+        onMini={paletteMini}
       />
 
       {theaterOpen && track ? (
@@ -1854,18 +1967,7 @@ export default function App() {
           onQueueMove={(from, to) => engineRef.current?.moveInQueue(from, to)}
           onQueueRemove={(i) => engineRef.current?.removeFromQueue(i)}
           onQueueShuffle={(on) => engineRef.current?.setShuffle(on)}
-          onQueueClear={() => {
-            engineRef.current?.clearQueue()
-            radioRef.current = null
-            flowRef.current = false
-            setFlowActive(false)
-            setTrack(null)
-            setQuality(null)
-            setCopyLabel(null)
-            setSource(null)
-            void window.undertow.queueClear().catch(() => undefined)
-            toast('Очередь очищена')
-          }}
+          onQueueClear={clearQueue}
           queueOpen={queueOpen}
           onToggleQueue={() => {
             if (!queueOpen) {
@@ -1936,18 +2038,8 @@ export default function App() {
           onRemove={(i) => engineRef.current?.removeFromQueue(i)}
           onShuffle={(on) => engineRef.current?.setShuffle(on)}
           onCycleRepeat={() => engineRef.current?.cycleRepeat()}
-          onClear={() => {
-            engineRef.current?.clearQueue()
-            radioRef.current = null
-            flowRef.current = false
-            setFlowActive(false)
-            setTrack(null)
-            setQuality(null)
-            setCopyLabel(null)
-            setSource(null)
-            void window.undertow.queueClear().catch(() => undefined)
-            toast('Очередь очищена')
-          }}
+          onClear={clearQueue}
+          onMore={loadMoreQueue}
         />
       )}
 
@@ -1998,7 +2090,7 @@ export default function App() {
         />
       ) : null}
 
-      <div className="toasts">
+      <div className="toasts" role="region" aria-label="Уведомления" aria-live="polite" aria-atomic="false">
         {toasts.map((t) => (
           <div key={t.id} className={`toast${t.kind === 'error' ? ' error' : ''}`}>
             <span>{t.text}</span>

@@ -1,6 +1,50 @@
+/**
+ * Контракт preload ↔ рендерер.
+ *
+ * `UndertowApi` объявлен в `shared/types.ts` и является единственным источником
+ * правды для `window.undertow`. Здесь — исполнение контракта через `contextBridge`
+ * и проверка, что preload его не нарушает (`satisfies`).
+ *
+ * В проде каналы диагностики (`debug:*`) не регистрируются: если рендерер
+ * (скомпрометированный XSS-ом) их вызовет, main ответит «нет обработчика».
+ */
 import { contextBridge, ipcRenderer } from 'electron'
+import type { DownloadsSnapshot, OfflineProgress, PlayerCommand, UpdateState } from '../shared/types'
+import type { UndertowApi } from '../shared/types'
+
+// Раньше здесь был `process.env['ELECTRON_RENDERER_URL']`, но с `sandbox: true`
+// в предзагрузке нет полноценного `process`. Режим спрашиваем у main (см. ниже).
+
+/**
+ * Очередь ссылок `undertow://` до того, как рендерер подписался на `onLink`.
+ *
+ * main отправляет `app:link` по `did-finish-load` и сразу при втором запуске,
+ * а `App.tsx` подписывается уже в эффекте после монтирования — часть ссылок
+ * (холодный старт, перезагрузка после падения рендерера) иначе терялась.
+ * preload живёт с самого начала страницы, поэтому копит их здесь.
+ */
+const earlyLinks: string[] = []
+const EARLY_LINK_LIMIT = 16
+const linkListeners = new Set<(url: string) => void>()
+
+ipcRenderer.on('app:link', (_e, url: unknown) => {
+  if (typeof url !== 'string' || !url) return
+  if (linkListeners.size > 0) {
+    for (const listener of linkListeners) listener(url)
+    return
+  }
+  // Ссылки не бесконечны: при перезагрузке без подписки не копим мусор.
+  if (earlyLinks.length < EARLY_LINK_LIMIT) earlyLinks.push(url)
+})
+
+const debugMethods = {
+  debugFileInfo: (trackId: string) => ipcRenderer.invoke('debug:fileinfo', trackId),
+  debugYm: (method: string, path: string, body?: string) =>
+    ipcRenderer.invoke('debug:ym', method, path, body)
+}
 
 const api = {
+  ...debugMethods,
   home: () => ipcRenderer.invoke('home'),
   topChart: (scope: 'ru' | 'us' | 'world' = 'ru', force = false) =>
     ipcRenderer.invoke('chart:top', scope, force),
@@ -19,8 +63,8 @@ const api = {
   downloadsRetry: (id: string) => ipcRenderer.invoke('downloads:retry', id),
   downloadsRemove: (id: string) => ipcRenderer.invoke('downloads:remove', id),
   downloadsClearFinished: () => ipcRenderer.invoke('downloads:clear-finished'),
-  onDownloadsState: (cb: (state: unknown) => void) => {
-    const handler = (_e: unknown, state: unknown) => cb(state)
+  onDownloadsState: (cb: (state: DownloadsSnapshot) => void) => {
+    const handler = (_e: unknown, state: DownloadsSnapshot) => cb(state)
     ipcRenderer.on('downloads:state', handler)
     return () => ipcRenderer.removeListener('downloads:state', handler)
   },
@@ -84,8 +128,6 @@ const api = {
   searchMore: (query: string, offset: number, limit = 20) =>
     ipcRenderer.invoke('search:more', query, offset, limit),
   resolve: (trackId: string, fresh = false, meta?: unknown) => ipcRenderer.invoke('resolve', trackId, fresh, meta),
-  debugFileInfo: (trackId: string) => ipcRenderer.invoke('debug:fileinfo', trackId),
-  debugYm: (method: string, path: string, body?: string) => ipcRenderer.invoke('debug:ym', method, path, body),
   library: () => ipcRenderer.invoke('library'),
   like: (track: unknown, liked: boolean) => ipcRenderer.invoke('like', track, liked),
   addHistory: (track: unknown) => ipcRenderer.invoke('history:add', track),
@@ -111,8 +153,8 @@ const api = {
   updateCheck: () => ipcRenderer.invoke('update:check'),
   updateDownload: () => ipcRenderer.invoke('update:download'),
   updateInstall: () => ipcRenderer.invoke('update:install'),
-  onUpdateState: (cb: (state: unknown) => void) => {
-    const handler = (_e: unknown, state: unknown) => cb(state)
+  onUpdateState: (cb: (state: UpdateState) => void) => {
+    const handler = (_e: unknown, state: UpdateState) => cb(state)
     ipcRenderer.on('update:state', handler)
     return () => ipcRenderer.removeListener('update:state', handler)
   },
@@ -142,18 +184,21 @@ const api = {
     return () => ipcRenderer.removeListener('window:mini-changed', handler)
   },
   onLink: (cb: (url: string) => void) => {
-    const handler = (_e: unknown, url: string) => cb(url)
-    ipcRenderer.on('app:link', handler)
-    return () => ipcRenderer.removeListener('app:link', handler)
+    linkListeners.add(cb)
+    // Догоняем ссылки, пришедшие до подписки, в том же порядке.
+    for (const url of earlyLinks.splice(0)) cb(url)
+    return () => {
+      linkListeners.delete(cb)
+    }
   },
-  onPlayerCommand: (cb: (command: 'toggle' | 'next' | 'prev') => void) => {
-    const handler = (_e: unknown, command: 'toggle' | 'next' | 'prev') => cb(command)
+  onPlayerCommand: (cb: (command: PlayerCommand) => void) => {
+    const handler = (_e: unknown, command: PlayerCommand) => cb(command)
     ipcRenderer.on('player:command', handler)
     return () => ipcRenderer.removeListener('player:command', handler)
   },
   /** прогресс скачивания локальной копии */
-  onOfflineProgress: (cb: (progress: unknown) => void) => {
-    const handler = (_e: unknown, progress: unknown) => cb(progress)
+  onOfflineProgress: (cb: (progress: OfflineProgress) => void) => {
+    const handler = (_e: unknown, progress: OfflineProgress) => cb(progress)
     ipcRenderer.on('offline:progress', handler)
     return () => ipcRenderer.removeListener('offline:progress', handler)
   },
@@ -162,9 +207,21 @@ const api = {
     const handler = (_e: unknown, count: number) => cb(count)
     ipcRenderer.on('library:durations', handler)
     return () => ipcRenderer.removeListener('library:durations', handler)
-  }
+  },
+  /**
+   * Ревизия сборки (dev/prod). В sandboxed preload нет полноценного `process`,
+   * поэтому режим спрашиваем у main.
+   */
+  appEnv: async () => ipcRenderer.invoke('app:env') as Promise<{ dev: boolean; version: string }>
 }
+
+/**
+ * Компилируемая проверка контракта: если preload перестанет отдавать метод,
+ * который объявлен в `UndertowApi` (или наоборот), это ошибка `tsc`, а не
+ * рантайм-падение в рендерере.
+ */
+api satisfies UndertowApi
 
 contextBridge.exposeInMainWorld('undertow', api)
 
-export type UndertowApi = typeof api
+export type PreloadApi = typeof api

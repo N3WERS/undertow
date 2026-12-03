@@ -1,6 +1,6 @@
 import { app } from 'electron'
-import fs from 'node:fs'
 import path from 'node:path'
+import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
 
 /**
  * Что пользователь попросил не показывать на главной. Хранится отдельно от
@@ -25,28 +25,24 @@ function file(): string {
 
 function load(): Prefs {
   if (cache) return cache
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file(), 'utf8')) as Partial<Prefs>
-    cache = {
-      version: FILE_VERSION,
-      hidden: Array.isArray(parsed.hidden) ? parsed.hidden.filter((x) => typeof x === 'string') : [],
-      flowGenre: typeof parsed.flowGenre === 'string' && parsed.flowGenre ? parsed.flowGenre : undefined
-    }
-  } catch {
-    cache = { version: FILE_VERSION, hidden: [] }
+  const result = readJson<Partial<Prefs>>(file(), {
+    fallback: { version: FILE_VERSION, hidden: [] },
+    validate: (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+  })
+  if (result.corrupt && result.corruptRaw) quarantineCorrupt(file(), result.corruptRaw)
+  const parsed: Partial<Prefs> = result.value
+  cache = {
+    version: FILE_VERSION,
+    hidden: Array.isArray(parsed.hidden) ? parsed.hidden.filter((x) => typeof x === 'string') : [],
+    flowGenre: typeof parsed.flowGenre === 'string' && parsed.flowGenre ? parsed.flowGenre : undefined
   }
   return cache
 }
 
 function save(next: Prefs): void {
   cache = next
-  try {
-    const target = file()
-    fs.writeFileSync(`${target}.tmp`, JSON.stringify(next), 'utf8')
-    fs.renameSync(`${target}.tmp`, target)
-  } catch {
-    /* настройка не критична для работы плеера */
-  }
+  // jsonStore: очередь записей, уникальный tmp, fsync и `.bak`
+  void writeJson(file(), next)
 }
 
 export function hidden(): string[] {
@@ -79,7 +75,8 @@ export function hide(sectionId: string): string[] {
 
 export function unhide(sectionId: string): string[] {
   const current = load()
-  const next: Prefs = { version: FILE_VERSION, hidden: current.hidden.filter((x) => x !== String(sectionId)) }
+  // жанр течения не трогаем: правка скрытых секций не должна его сбрасывать
+  const next: Prefs = { ...current, version: FILE_VERSION, hidden: current.hidden.filter((x) => x !== String(sectionId)) }
   save(next)
   return [...next.hidden]
 }

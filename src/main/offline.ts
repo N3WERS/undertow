@@ -4,6 +4,12 @@
  * Файл качается в `%APPDATA%/Undertow/offline`, рядом лежит `offline.json`
  * с метаданными. Плеер всегда предпочитает локальную копию: она не зависит
  * от Плюса, протухших ссылок googlevideo и доступна без сети.
+ *
+ * Индекс пишется только через jsonStore (очередь записей + tmp + fsync + `.bak`):
+ * при двух одновременных загрузках устаревший снимок больше не «воскрешает»
+ * удалённую запись. `entry.file` при загрузке и при удалении проходит
+ * containment-проверку — правка offline.json не должна давать удалить файл
+ * за пределами offline-каталога.
  */
 import { app } from 'electron'
 import { execFile } from 'node:child_process'
@@ -15,6 +21,17 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ResolvedStream, Track } from './providers/types'
 import { ytDownload } from './ytdlp'
+import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
+import {
+  absoluteOffset,
+  isMasterPlaylist,
+  parseMasterPlaylist,
+  parseMediaPlaylist,
+  rangeHeader,
+  selectVariant,
+  type HlsRange,
+  type HlsSegment
+} from '../shared/hls'
 
 export interface OfflineEntry {
   track: Track
@@ -43,6 +60,9 @@ export interface OfflineProgress {
   error?: string
 }
 
+/** Потолок на скачивание одного файла по прямой ссылке (4.11). */
+const FETCH_TIMEOUT_MS = 10 * 60_000
+
 const INDEX_VERSION = 1
 let loaded = false
 let entries = new Map<string, OfflineEntry>()
@@ -63,40 +83,79 @@ function safeTrack(track: Track): Track {
   return JSON.parse(JSON.stringify(track)) as Track
 }
 
+/**
+ * Проверяет, что `file` — путь внутри offline-каталога `root`.
+ * Отсекаем абсолютные пути, `..`, пустые имена и (если файл уже есть)
+ * симлинки, ведущие наружу. Возвращает нормализованный абсолютный путь
+ * или `null`, если путь небезопасен.
+ */
+export function resolveOfflineFile(root: string, file: unknown): string | null {
+  if (typeof file !== 'string' || !file.trim()) return null
+  const raw = file.trim()
+  // внутри каталога хранятся плоские имена файлов; слеш — уже подозрительно
+  if (raw.includes('/') || raw.includes('\\') || raw.includes('..') || path.isAbsolute(raw)) return null
+  const base = path.resolve(root)
+  const full = path.resolve(base, raw)
+  if (!full.startsWith(base + path.sep)) return null
+  try {
+    // существующий симлинк может уводить за пределы каталога
+    if (fs.existsSync(full) && fs.lstatSync(full).isSymbolicLink()) {
+      const real = fs.realpathSync(full)
+      const realRoot = fs.realpathSync(base)
+      if (!real.startsWith(realRoot + path.sep)) return null
+    }
+  } catch {
+    return null
+  }
+  return full
+}
+
+/** Запись индекса валидна, если её файл лежит внутри offline-каталога. */
+export function validateOfflineEntry(entry: unknown, root: string): entry is OfflineEntry {
+  const e = entry as Partial<OfflineEntry> | null
+  if (!e || typeof e !== 'object') return false
+  if (!e.track || typeof e.track !== 'object' || !e.track.id) return false
+  return resolveOfflineFile(root, e.file) !== null
+}
+
 async function ensureDir(): Promise<void> {
   await fsp.mkdir(rootDir(), { recursive: true })
 }
 
-async function writeIndex(): Promise<void> {
+/** Сериализованное сохранение индекса: снимок строится на момент записи. */
+function writeIndex(): Promise<void> {
   const data = {
     v: INDEX_VERSION,
     items: [...entries.values()].sort((a, b) => b.savedAt - a.savedAt)
   }
-  const tmp = `${indexPath()}.tmp`
-  await fsp.writeFile(tmp, JSON.stringify(data), 'utf8')
-  await fsp.rename(tmp, indexPath())
+  return writeJson(indexPath(), data)
 }
 
 export async function init(): Promise<void> {
   if (loaded) return
   loaded = true
   await ensureDir()
-  try {
-    const raw = await fsp.readFile(indexPath(), 'utf8')
-    const json = JSON.parse(raw) as { v?: number; items?: OfflineEntry[] }
-    const next = new Map<string, OfflineEntry>()
-    for (const entry of json.items ?? []) {
-      if (!entry?.track?.id || !entry.file) continue
-      const full = path.join(rootDir(), entry.file)
-      if (!fs.existsSync(full)) continue
-      next.set(entry.track.id, entry)
+  const result = readJson<{ v?: number; items?: OfflineEntry[] }>(indexPath(), {
+    fallback: { v: INDEX_VERSION, items: [] },
+    validate: (value) => {
+      const v = value as { v?: number; items?: unknown } | null
+      return Boolean(v && typeof v === 'object' && Array.isArray(v.items))
     }
-    entries = next
-    if (next.size !== (json.items ?? []).length) await writeIndex()
-  } catch {
-    // индекса ещё нет или он битый — начинаем с пустого списка
-    entries = new Map()
+  })
+  if (result.corrupt && result.corruptRaw) {
+    // индекс испорчен — сохраняем его для разбора, но файлы на диске не трогаем
+    quarantineCorrupt(indexPath(), result.corruptRaw)
   }
+  const next = new Map<string, OfflineEntry>()
+  for (const entry of result.value.items ?? []) {
+    if (!validateOfflineEntry(entry, rootDir())) continue
+    const full = resolveOfflineFile(rootDir(), entry.file)
+    if (!full || !fs.existsSync(full)) continue
+    next.set(entry.track.id, entry)
+  }
+  entries = next
+  // в файле были записи, которых больше нет на диске (или они небезопасны)
+  if (next.size !== (result.value.items ?? []).length) await writeIndex()
 }
 
 export async function list(): Promise<OfflineSnapshot> {
@@ -113,7 +172,8 @@ export async function entryFor(id: string): Promise<OfflineEntry | null> {
   await init()
   const entry = entries.get(id)
   if (!entry) return null
-  if (!fs.existsSync(path.join(rootDir(), entry.file))) return null
+  const full = resolveOfflineFile(rootDir(), entry.file)
+  if (!full || !fs.existsSync(full)) return null
   return entry
 }
 
@@ -121,13 +181,15 @@ export async function entryFor(id: string): Promise<OfflineEntry | null> {
 export async function localStream(id: string): Promise<(ResolvedStream & { filePath: string }) | null> {
   const entry = await entryFor(id)
   if (!entry) return null
+  const full = resolveOfflineFile(rootDir(), entry.file)
+  if (!full) return null
   return {
     url: '',
     mime: entry.mime,
     bitrateKbps: entry.bitrateKbps,
     ttlMs: Number.MAX_SAFE_INTEGER,
     source: 'local',
-    filePath: path.join(rootDir(), entry.file)
+    filePath: full
   }
 }
 
@@ -149,7 +211,7 @@ function mimeOf(ext: string): string {
   return 'audio/webm'
 }
 
-function runCurl(url: string, timeoutMs: number): Promise<Buffer> {
+function runCurl(url: string, timeoutMs: number, range?: string): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     execFile(
       'curl.exe',
@@ -159,6 +221,8 @@ function runCurl(url: string, timeoutMs: number): Promise<Buffer> {
         '--compressed',
         '--max-time',
         String(Math.max(5, Math.round(timeoutMs / 1000))),
+        // 4.8: кусок большого ресурса по #EXT-X-BYTERANGE
+        ...(range ? ['-H', `Range: bytes=${range}`] : []),
         '-A',
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Undertow/1.0',
         url
@@ -178,40 +242,53 @@ function runCurl(url: string, timeoutMs: number): Promise<Buffer> {
 /**
  * SoundCloud отдаёт только HLS: fMP4-плейлист из init-сегмента и кусочков.
  * Скачиваем их по порядку и склеиваем в один m4a — это валидный MP4.
+ *
+ * 4.8: две дыры, которые были здесь раньше:
+ *  - URL мог указывать на MASTER-плейлист (`#EXT-X-STREAM-INF`) — тогда
+ *    «сегментами» становились сами варианты, и файл получался битым;
+ *  - `#EXT-X-BYTERANGE` игнорировался, а SoundCloud режет fMP4 именно так —
+ *    каждый кусок скачивался целиком, и склейка была мусором.
  */
 async function downloadHls(
   url: string,
   target: string,
   bitrateKbps: number | undefined,
-  report: (received: number, total: number, status: OfflineProgress['status']) => void
+  report: (received: number, total: number, status: OfflineProgress['status']) => void,
+  signal?: AbortSignal
 ): Promise<{ bytes: number; total: number }> {
-  const playlist = (await runCurl(url, 30_000)).toString('utf8')
-  if (!playlist.includes('#EXTM3U')) throw new Error('SoundCloud вернул не HLS-плейлист')
-  if (/#EXT-X-KEY/i.test(playlist)) throw new Error('HLS-поток зашифрован — сохранение не поддерживается')
+  const first = (await runCurl(url, 30_000)).toString('utf8')
+  if (!first.includes('#EXTM3U')) throw new Error('SoundCloud вернул не HLS-плейлист')
 
-  const base = new URL(url)
-  const resolve = (value: string): string => new URL(value, base).toString()
-  const lines = playlist.replace(/\r/g, '').split(/\n/)
-  let init: string | null = null
-  let duration = 0
-  const segments: string[] = []
-  for (const line of lines) {
-    const map = /^#EXT-X-MAP:URI="([^"]+)"/.exec(line)
-    if (map?.[1]) init = resolve(map[1])
-    const inf = /^#EXTINF:([\d.]+)/.exec(line)
-    if (inf?.[1]) duration += Number(inf[1]) || 0
-    if (line && !line.startsWith('#')) segments.push(resolve(line.trim()))
+  // master → выбираем вариант по битрейту, с которым трек пришёл из резолва
+  let playlist = first
+  if (isMasterPlaylist(first)) {
+    const variant = selectVariant(parseMasterPlaylist(first, url), bitrateKbps ? bitrateKbps * 1000 : null)
+    if (!variant) throw new Error('В HLS master-плейлисте нет вариантов')
+    playlist = (await runCurl(variant.url, 30_000)).toString('utf8')
   }
-  if (!segments.length) throw new Error('В HLS-плейлисте нет сегментов')
+  const media = parseMediaPlaylist(playlist, url)
+  if (media.encrypted) throw new Error('HLS-поток зашифрован — сохранение не поддерживается')
+  if (!media.segments.length) throw new Error('В HLS-плейлисте нет сегментов')
 
   const expected = bitrateKbps
-    ? Math.round((duration * bitrateKbps * 1000) / 8)
-    : segments.length * 180_000
+    ? Math.round((media.durationSec * bitrateKbps * 1000) / 8)
+    : media.segments.length * 180_000
   let received = 0
   report(0, expected, 'downloading')
 
-  if (init) {
-    const head = await runCurl(init, 30_000)
+  // #EXT-X-BYTERANGE: реальное смещение считается по цепочке, а не по одному
+  // тегу — у SoundCloud продолжения идут вообще без `@offset`.
+  let prevRange: HlsRange | null = null
+  const fetchPart = async (part: HlsSegment, timeout = 45_000): Promise<Buffer> => {
+    if (signal?.aborted) throw new Error('сохранение отменено')
+    const offset = part.range ? absoluteOffset(prevRange, part.range) : null
+    if (part.range) prevRange = { length: part.range.length, offset }
+    return part.range ? runCurl(part.url, timeout, rangeHeader(offset, part.range.length)) : runCurl(part.url, timeout)
+  }
+
+  prevRange = null
+  if (media.init) {
+    const head = await fetchPart(media.init, 30_000)
     await fsp.writeFile(target, head)
     received += head.length
     report(received, expected, 'downloading')
@@ -219,14 +296,23 @@ async function downloadHls(
     await fsp.writeFile(target, Buffer.alloc(0))
   }
 
-  for (const segment of segments) {
-    const chunk = await runCurl(segment, 45_000)
+  prevRange = media.init?.range ? { length: media.init.range.length, offset: media.init.range.offset } : null
+  for (const segment of media.segments) {
+    const chunk = await fetchPart(segment)
     await fsp.appendFile(target, chunk)
     received += chunk.length
     report(received, expected, 'downloading')
   }
   if (received < 20_000) throw new Error('Файл получился слишком маленьким')
   return { bytes: received, total: Math.max(expected, received) }
+}
+
+/** Удаляет файл копии, только если путь прошёл containment-проверку. */
+async function removeFile(file: string): Promise<boolean> {
+  const full = resolveOfflineFile(rootDir(), file)
+  if (!full) return false
+  await fsp.rm(full, { force: true }).catch(() => undefined)
+  return true
 }
 
 /** Удаляет локальную копию трека. */
@@ -236,7 +322,7 @@ export async function remove(id: string): Promise<boolean> {
   if (!entry) return false
   entries.delete(id)
   await writeIndex()
-  await fsp.rm(path.join(rootDir(), entry.file), { force: true }).catch(() => undefined)
+  await removeFile(entry.file)
   return true
 }
 
@@ -246,7 +332,7 @@ export async function clearAll(): Promise<number> {
   const items = [...entries.values()]
   entries = new Map()
   await writeIndex()
-  await Promise.all(items.map((e) => fsp.rm(path.join(rootDir(), e.file), { force: true }).catch(() => undefined)))
+  await Promise.all(items.map((e) => removeFile(e.file)))
   return items.length
 }
 
@@ -257,7 +343,8 @@ export async function clearAll(): Promise<number> {
 export async function save(
   track: Track,
   stream: ResolvedStream,
-  onProgress?: (progress: OfflineProgress) => void
+  onProgress?: (progress: OfflineProgress) => void,
+  signal?: AbortSignal
 ): Promise<OfflineEntry> {
   await init()
   const existing = await entryFor(track.id)
@@ -284,13 +371,17 @@ export async function save(
   const fetchToFile = async (): Promise<{ bytes: number; total: number }> => {
     let bytes = 0
     let size = 0
+    // 4.11: и отмена, и таймаут. Без таймаута подвисший CDN держал слот
+    // навсегда; без signal отмена скачивания не останавливала поток.
+    const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS)
     const res = await fetch(stream.url, {
       headers: {
         // googlevideo не любит пустой User-Agent, а Яндекс спокойно отдаёт файл
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Undertow/1.0',
         Accept: '*/*'
       },
-      redirect: 'follow'
+      redirect: 'follow',
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout
     })
     if (!res.ok || !res.body) throw new Error(`Сервер отдал ${res.status}`)
     size = Number(res.headers.get('content-length') ?? 0) || 0
@@ -316,7 +407,7 @@ export async function save(
         received = bytes
         total = size
         report(bytes, size, status)
-      })
+      }, signal)
       received = got.bytes
       total = got.total
       await fsp.rename(tmp, target)
@@ -325,7 +416,7 @@ export async function save(
       // кусками, а если он недоступен, откатываемся на прямую ссылку
       try {
         const base = `${hash}.dl`
-        const got = await ytDownload(stream.videoId, rootDir(), base, (pct) => report(pct, 100, 'downloading'))
+        const got = await ytDownload(stream.videoId, rootDir(), base, (pct) => report(pct, 100, 'downloading'), undefined, undefined, undefined, signal)
         const gotExt = path.extname(got.file).slice(1).toLowerCase() || ext
         file = `${hash}.${gotExt}`
         target = path.join(rootDir(), file)

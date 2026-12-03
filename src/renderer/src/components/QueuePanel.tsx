@@ -1,10 +1,15 @@
-import { useRef, useState } from 'react'
-import type { Track } from '../types'
+import { useEffect, useRef, useState } from 'react'
+import type { Track } from '../../../shared/types'
 import { coverAt } from '../covers'
 import type { RepeatMode } from '../audio/engine'
 import { fmtTime } from './TrackList'
 import { IconClose, IconRepeat, IconShuffle, IconTrash, IconWave } from './Icons'
 import { usePanelOrigin } from './usePanelOrigin'
+
+/** Высота строки очереди в CSS (`--queue-row` не задан, row ≈ 48px): окно виртуализации. */
+const ROW_H = 48
+/** Сколько строк рисуем сверх окна, чтобы прокрутка не показывала пустоту. */
+const OVERSCAN = 6
 
 interface Props {
   queue: Track[]
@@ -19,12 +24,17 @@ interface Props {
   onShuffle: (on: boolean) => void
   onCycleRepeat: () => void
   onClear: () => void
+  /** «Показать ещё»: подгрузить старые треки из истории (когда очередь обрезана) */
+  onMore?: () => Promise<void> | void
 }
 
 /**
  * Очередь воспроизведения: можно переставлять перетаскиванием, убирать
  * треки и включать перемешивание. Сыгранное показываем приглушённо,
  * чтобы не терять контекст, но не даём его двигать.
+ *
+ * Список виртуализирован по окну прокрутки: радио дозаправляет очередь
+ * бесконечно, и рисовать сотни невидимых строк на каждый тик — дорого.
  */
 export default function QueuePanel({
   queue,
@@ -38,12 +48,46 @@ export default function QueuePanel({
   onRemove,
   onShuffle,
   onCycleRepeat,
-  onClear
+  onClear,
+  onMore
 }: Props) {
   const [dragFrom, setDragFrom] = useState<number | null>(null)
   const [overAt, setOverAt] = useState<number | null>(null)
+  const [window, setWindow] = useState({ start: 0, end: 40 })
+  const [moreBusy, setMoreBusy] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
   usePanelOrigin(panelRef, '.queue-btn')
+
+  const total = queue.length
+  // текущий трек всегда в окне: при переключении автопрокрутка не нужна
+  useEffect(() => {
+    const el = listRef.current
+    if (!el || !total) return
+    const update = (): void => {
+      const h = el.clientHeight || 400
+      const first = Math.max(0, Math.floor(el.scrollTop / ROW_H) - OVERSCAN)
+      const last = Math.min(total, first + Math.ceil(h / ROW_H) + OVERSCAN * 2)
+      setWindow({ start: first, end: last })
+    }
+    update()
+    el.addEventListener('scroll', update, { passive: true })
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => {
+      el.removeEventListener('scroll', update)
+      ro.disconnect()
+    }
+  }, [total])
+
+  useEffect(() => {
+    // держим играющий трек в окне при смене
+    const el = listRef.current
+    if (!el || index < 0) return
+    const top = index * ROW_H
+    if (top < el.scrollTop) el.scrollTop = top
+    else if (top + ROW_H > el.scrollTop + el.clientHeight) el.scrollTop = top + ROW_H - el.clientHeight
+  }, [index])
 
   const remaining = Math.max(0, queue.length - index - 1)
   const current = index >= 0 ? queue[index] : null
@@ -115,8 +159,10 @@ export default function QueuePanel({
       {queue.length === 0 ? (
         <div className="queue-empty">Очередь пуста — запусти трек из библиотеки или поиска</div>
       ) : (
-        <div className="queue-list">
-          {queue.map((t, i) => {
+        <div className="queue-list" ref={listRef}>
+          <div className="queue-spacer" style={{ height: window.start * ROW_H }} aria-hidden="true" />
+          {queue.slice(window.start, window.end).map((t, offset) => {
+            const i = window.start + offset
             const current = i === index
             const played = index >= 0 && i < index
             return (
@@ -178,8 +224,25 @@ export default function QueuePanel({
               </div>
             )
           })}
+          <div
+            className="queue-spacer"
+            style={{ height: Math.max(0, total - window.end) * ROW_H }}
+            aria-hidden="true"
+          />
         </div>
       )}
+      {onMore ? (
+        <button
+          className="queue-more"
+          disabled={moreBusy}
+          onClick={() => {
+            setMoreBusy(true)
+            void Promise.resolve(onMore()).finally(() => setMoreBusy(false))
+          }}
+        >
+          {moreBusy ? 'Загружаю…' : 'Показать ещё из истории'}
+        </button>
+      ) : null}
     </div>
   )
 }

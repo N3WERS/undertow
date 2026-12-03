@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { Playlist, PlaylistSummary, Track } from '../types'
+import type { Playlist, PlaylistSummary, Track } from '../../../shared/types'
 import TrackList from './TrackList'
 import { IconDownload, IconPlay, IconWave, IconX } from './Icons'
 import { enqueueDownloads } from '../downloads'

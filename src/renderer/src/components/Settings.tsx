@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { DpiStatus, ProviderState, UpdateState } from '../types'
+import type { DpiStatus, ProviderState, UpdateState } from '../../../shared/types'
 import { APP_AUTHOR, APP_VERSION } from '../version'
 import {
   bandLabel,

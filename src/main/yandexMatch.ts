@@ -1,14 +1,15 @@
 /**
- * Поиск того же трека в Яндексе по метаданным YouTube Music.
+ * РџРѕРёСЃРє С‚РѕРіРѕ Р¶Рµ С‚СЂРµРєР° РІ РЇРЅРґРµРєСЃРµ РїРѕ РјРµС‚Р°РґР°РЅРЅС‹Рј YouTube Music.
  *
- * Нужен для правила «метаданные и каталог — YouTube Music, звук — Яндекс,
- * если есть Плюс». Первый запуск трека стоит один поиск в Яндексе, дальше
- * пара лежит в `ym-map.json`. Отрицательный результат тоже кэшируется, чтобы
- * не искать заново треки, которых в Яндексе нет.
+ * РќСѓР¶РµРЅ РґР»СЏ РїСЂР°РІРёР»Р° В«РјРµС‚Р°РґР°РЅРЅС‹Рµ Рё РєР°С‚Р°Р»РѕРі вЂ” YouTube Music, Р·РІСѓРє вЂ” РЇРЅРґРµРєСЃ,
+ * РµСЃР»Рё РµСЃС‚СЊ РџР»СЋСЃВ». РџРµСЂРІС‹Р№ Р·Р°РїСѓСЃРє С‚СЂРµРєР° СЃС‚РѕРёС‚ РѕРґРёРЅ РїРѕРёСЃРє РІ РЇРЅРґРµРєСЃРµ, РґР°Р»СЊС€Рµ
+ * РїР°СЂР° Р»РµР¶РёС‚ РІ `ym-map.json`. РћС‚СЂРёС†Р°С‚РµР»СЊРЅС‹Р№ СЂРµР·СѓР»СЊС‚Р°С‚ С‚РѕР¶Рµ РєСЌС€РёСЂСѓРµС‚СЃСЏ, С‡С‚РѕР±С‹
+ * РЅРµ РёСЃРєР°С‚СЊ Р·Р°РЅРѕРІРѕ С‚СЂРµРєРё, РєРѕС‚РѕСЂС‹С… РІ РЇРЅРґРµРєСЃРµ РЅРµС‚.
  */
 import { app } from 'electron'
-import fs from 'node:fs'
 import path from 'node:path'
+import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
+import { cleanTitle, firstArtist, isMatch, type MatchOptions } from '../shared/match'
 import * as yandex from './providers/yandex'
 import type { Track } from './providers/types'
 
@@ -34,7 +35,7 @@ const MAX_ENTRIES = 4000
 const MAX_DELTA = 8
 
 const BAD_VERSION =
-  /(remix|slowed|sped ?up|nightcore|8d|reverb|cover|acoustic|piano|instrumental|karaoke|tribute|минус|\blive\b|\bextended\b|rework|bootleg|mashup)/i
+  /(remix|slowed|sped ?up|nightcore|8d|reverb|cover|acoustic|piano|instrumental|karaoke|tribute|РјРёРЅСѓСЃ|\blive\b|\bextended\b|rework|bootleg|mashup)/i
 
 let cache: MapFile | null = null
 
@@ -44,51 +45,27 @@ function filePath(): string {
 
 function load(): MapFile {
   if (cache) return cache
-  try {
-    cache = JSON.parse(fs.readFileSync(filePath(), 'utf8')) as MapFile
-  } catch {
-    cache = {}
+  const result = readJson<Partial<MapFile>>(filePath(), {
+    fallback: {},
+    validate: (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+  })
+  if (result.corrupt && result.corruptRaw) quarantineCorrupt(filePath(), result.corruptRaw)
+  cache = {}
+  if (result.value && typeof result.value === 'object') {
+    for (const [id, entry] of Object.entries(result.value)) {
+      if (entry && typeof entry === 'object' && typeof entry.at === 'number') cache[id] = entry
+    }
   }
   return cache
 }
 
 function save(): void {
   if (!cache) return
-  try {
-    fs.writeFileSync(`${filePath()}.tmp`, JSON.stringify(cache), 'utf8')
-    fs.renameSync(`${filePath()}.tmp`, filePath())
-  } catch (e) {
-    console.error('[yandex-match] не сохранил карту:', e instanceof Error ? e.message : e)
-  }
+  // jsonStore: РѕС‡РµСЂРµРґСЊ Р·Р°РїРёСЃРµР№ РїРѕ С„Р°Р№Р»Сѓ, СѓРЅРёРєР°Р»СЊРЅС‹Р№ tmp, fsync Рё `.bak`
+  void writeJson(filePath(), cache)
 }
 
-function norm(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
-function overlap(a: string, b: string): number {
-  const ta = new Set(norm(a).split(' ').filter((w) => w.length > 1))
-  const tb = new Set(norm(b).split(' ').filter((w) => w.length > 1))
-  if (!ta.size || !tb.size) return 0
-  let hit = 0
-  for (const w of ta) if (tb.has(w)) hit += 1
-  return hit / Math.max(ta.size, tb.size)
-}
-
-function clean(s: string): string {
-  return s.replace(/\((?:feat|ft|prod|remaster|live|version)[^)]*\)/gi, ' ').replace(/\s+/g, ' ').trim()
-}
-
-function firstArtist(artist: string): string {
-  return artist.split(/\s*(?:,|&|feat\.|ft\.)\s*/i)[0]?.trim() || artist
-}
-
-/** Готовая пара из кэша: её можно включить без ожидания поиска. */
+/** Р“РѕС‚РѕРІР°СЏ РїР°СЂР° РёР· РєСЌС€Р°: РµС‘ РјРѕР¶РЅРѕ РІРєР»СЋС‡РёС‚СЊ Р±РµР· РѕР¶РёРґР°РЅРёСЏ РїРѕРёСЃРєР°. */
 export function cached(track: Track): string | null {
   const saved = load()[track.id]
   if (!saved || 'miss' in saved) return null
@@ -105,7 +82,7 @@ export async function toYandex(token: string, track: Track): Promise<string | nu
     }
   }
 
-  const query = `${firstArtist(track.artist)} ${clean(track.title)}`.replace(/\s+/g, ' ').trim()
+  const query = `${firstArtist(track.artist)} ${cleanTitle(track.title)}`.replace(/\s+/g, ' ').trim()
   if (!query) return null
 
   let found: Scored | null = null
@@ -113,7 +90,7 @@ export async function toYandex(token: string, track: Track): Promise<string | nu
     const candidates = await yandex.search(token, query, 12)
     found = pick(track, candidates)
   } catch {
-    // сеть или Яндекс икнули: не кэшируем промах, попробуем в следующий раз
+    // СЃРµС‚СЊ РёР»Рё РЇРЅРґРµРєСЃ РёРєРЅСѓР»Рё: РЅРµ РєСЌС€РёСЂСѓРµРј РїСЂРѕРјР°С…, РїРѕРїСЂРѕР±СѓРµРј РІ СЃР»РµРґСѓСЋС‰РёР№ СЂР°Р·
     return null
   }
 
@@ -132,39 +109,51 @@ export async function toYandex(token: string, track: Track): Promise<string | nu
   return found.id
 }
 
+/**
+ * РџРѕСЂРѕРі РґР»СЏ РїР°СЂС‹ В«С‚СЂРµРє YouTube в†” С‚СЂРµРє РЇРЅРґРµРєСЃР°В».
+ *
+ * Р”Р»РёС‚РµР»СЊРЅРѕСЃС‚Рё Сѓ РЇРЅРґРµРєСЃР° Рё YouTube РѕР±С‹С‡РЅРѕ СЃРѕРІРїР°РґР°СЋС‚ СЃРµРєСѓРЅРґР°-РІ-СЃРµРєСѓРЅРґСѓ, РїРѕСЌС‚РѕРјСѓ
+ * РґРѕРїСѓСЃРє РјР°Р»РµРЅСЊРєРёР№, Р° С‚РµРєСЃС‚РѕРІС‹Рµ РІРѕСЂРѕС‚Р° СЃС‚СЂРѕРіРёРµ: РїР°СЂР° РєСЌС€РёСЂСѓРµС‚СЃСЏ РЅР° 90 РґРЅРµР№ Рё
+ * РѕРїСЂРµРґРµР»СЏРµС‚, С‡С‚Рѕ РёРјРµРЅРЅРѕ Р±СѓРґРµС‚ РёРіСЂР°С‚СЊ, вЂ” РѕС€РёР±РєР° Р·РґРµСЃСЊ РґРѕСЂРѕР¶Рµ Р»РёС€РЅРµРіРѕ РїРѕРёСЃРєР°.
+ */
+const MATCH_OPTIONS: MatchOptions = {
+  strict: 0.88,
+  unknownDuration: 0.93,
+  toleranceSec: MAX_DELTA,
+  textFloor: 0.6,
+  titleWeight: 0.7
+}
+/** РСЃРїРѕР»РЅРёС‚РµР»СЊ РґРѕР»Р¶РµРЅ РїРѕРґС‚РІРµСЂРґРёС‚СЊСЃСЏ С…РѕС‚СЏ Р±С‹ С‡Р°СЃС‚РёС‡РЅРѕ (Р±С‹Р»Рѕ `artistHit >= 0.33`). */
+const MIN_ARTIST = 0.33
+
 interface Scored extends Track {
   delta: number
   score: number
 }
 
 function pick(want: Track, list: Track[]): Scored | null {
-  const wantTitle = norm(want.title)
-  const wantArtist = firstArtist(want.artist)
   const wantHasBad = BAD_VERSION.test(want.title)
   let best: Scored | null = null
 
   for (const c of list) {
     if (!c.playable || !c.id.startsWith('ym:')) continue
-    const gotTitle = norm(c.title)
-    if (!gotTitle) continue
-    const titleHit =
-      gotTitle === wantTitle
-        ? 1
-        : gotTitle.includes(wantTitle) || wantTitle.includes(gotTitle)
-          ? 0.78
-          : overlap(want.title, c.title)
-    const artistHit = Math.max(overlap(wantArtist, c.artist), overlap(want.artist, c.artist))
-    if (titleHit < 0.6 || artistHit < 0.33) continue
     if (!wantHasBad && BAD_VERSION.test(c.title)) continue
 
-    const delta =
-      want.durationSec && c.durationSec ? Math.abs(want.durationSec - c.durationSec) : 0
-    if (want.durationSec && c.durationSec && delta > MAX_DELTA) continue
+    const { ok, score } = isMatch(
+      { title: want.title, artist: firstArtist(want.artist), durationSec: want.durationSec },
+      { title: c.title, artist: c.artist, durationSec: c.durationSec },
+      MATCH_OPTIONS
+    )
+    if (!ok) continue
+    // РСЃРїРѕР»РЅРёС‚РµР»СЊ СЃСЂР°РІРЅРёРІР°РµРј РѕС‚РґРµР»СЊРЅРѕ: isMatch СЃРјРѕС‚СЂРёС‚ РЅР° РЅР°Р·РІР°РЅРёРµ Рё СЃСѓРјРјСѓ,
+    // Р° В«С‚Рѕ Р¶Рµ РЅР°Р·РІР°РЅРёРµ Сѓ С‡СѓР¶РѕРіРѕ РёСЃРїРѕР»РЅРёС‚РµР»СЏВ» вЂ” С‚РёРїРёС‡РЅР°СЏ РїРѕРґРјРµРЅР°.
+    if (score.artist < MIN_ARTIST) continue
 
-    const score = titleHit + artistHit * 0.5 - delta / 60
-    if (!best || score > best.score) best = { ...c, delta: Math.round(delta), score }
+    const delta =
+      want.durationSec && c.durationSec ? Math.round(Math.abs(want.durationSec - c.durationSec)) : 0
+    if (!best || score.total > best.score) best = { ...c, delta, score: score.total }
   }
-  return best && best.score >= 0.95 ? best : null
+  return best
 }
 
 function store(key: string, value: Hit | Miss): void {

@@ -1,4 +1,5 @@
 import type { Track } from './providers/types'
+import { LruCache } from '../shared/lru'
 import * as youtube from './providers/youtube'
 import * as yandex from './providers/yandex'
 
@@ -46,7 +47,71 @@ interface Session {
   ring: number
 }
 
-const sessions = new Map<string, Session>()
+/**
+ * 4.9: сессии больше не живут вечно. Раньше каждый открытый артист оставлял
+ * в памяти пулы треков и кэши — по сотне прослушанных артистов это десятки
+ * мегабайт. Теперь у сессии есть время последнего касания и жёсткий лимит.
+ */
+interface SessionEntry {
+  session: Session
+  /** ключи, под которыми жива та же сессия (aliases) */
+  keys: Set<string>
+  touchedAt: number
+}
+
+const SESSION_TTL_MS = 30 * 60_000
+const MAX_SESSIONS = 12
+
+const sessions = new Map<string, SessionEntry>()
+
+/** Убирает протухшие сессии; вызывается на каждом обращении. */
+function sweepSessions(now = Date.now()): void {
+  for (const [key, entry] of sessions) {
+    if (now - entry.touchedAt > SESSION_TTL_MS) {
+      for (const alias of entry.keys) sessions.delete(alias)
+    }
+  }
+  if (sessions.size <= MAX_SESSIONS) return
+  // Всё ещё много — выкидываем самые старые сессии (по одной).
+  const ordered = [...sessions.entries()].sort((a, b) => a[1].touchedAt - b[1].touchedAt)
+  for (const [key, entry] of ordered) {
+    if (sessions.size <= MAX_SESSIONS) break
+    for (const alias of entry.keys) sessions.delete(alias)
+      void key
+  }
+}
+
+function registerSession(key: string, session: Session, extraKeys: string[] = []): void {
+  sweepSessions()
+  const keys = new Set<string>([key, ...extraKeys])
+  for (const k of keys) sessions.set(k, { session, keys, touchedAt: Date.now() })
+}
+
+function sessionFor(...keys: string[]): Session | null {
+  sweepSessions()
+  for (const key of keys) {
+    const entry = sessions.get(key)
+    if (!entry) continue
+    entry.touchedAt = Date.now()
+    return entry.session
+  }
+  return null
+}
+
+function unregisterSession(ref: Ref): void {
+  const id = normalizeId(ref.id)
+  const keys = new Set<string>()
+  if (id) {
+    keys.add(yandexKey(id))
+    keys.add(localKey(id))
+  }
+  if (ref.name) keys.add(localKey(ref.name))
+  for (const key of keys) {
+    const entry = sessions.get(key)
+    if (!entry) continue
+    for (const alias of entry.keys) sessions.delete(alias)
+  }
+}
 
 const normalizeId = (id?: string): string =>
   (id ?? '').replace(/^yt-artist:/, '').replace(/^ym-artist:/, '').trim()
@@ -84,7 +149,7 @@ function shuffle<T>(list: T[]): T[] {
  * верх списка (24), перемешиваем и следим, чтобы первый трек не совпал
  * с прошлым запуском этого же артиста.
  */
-const lastFirst = new Map<string, string>()
+const lastFirst = new LruCache<string>({ max: 200 })
 
 function variedSeed(tracks: Track[], key: string, count: number): Track[] {
   const pool = tracks.filter((t) => t.playable)
@@ -170,12 +235,18 @@ export async function similar(
   if (out.length < 18) {
     const ref = { id: track.artistId, name: track.artist }
     try {
+      // 4.9: start()/startLocal() регистрируют сессию, которую этот вызов
+      // никогда не читает (similar() возвращает копию треков). Раньше такие
+      // сессии копились в памяти после каждого «похожего». Теперь забираем
+      // треки и сразу снимаем сессию с учёта.
       const artistRadio =
         track.provider === 'yandex' && token && track.artistId
           ? await start(token, track.artistId)
           : await startLocal(ref)
       add(artistRadio.tracks.slice(0, 40))
+      unregisterSession(ref)
     } catch {
+      unregisterSession(ref)
       /* без радио артиста останутся только точечные похожие */
     }
   }
@@ -211,7 +282,7 @@ export async function start(token: string, artistId: string): Promise<{ title: s
     session.used,
     Math.floor(Math.random() * Math.max(1, pages.length))
   )
-  sessions.set(yandexKey(id), session)
+  registerSession(yandexKey(id), session)
 
   return { title: `Радио ${name}`, tracks: [...seed, ...mixed] }
 }
@@ -221,12 +292,18 @@ async function fillYandex(token: string, session: Session): Promise<void> {
     const active = session.similar.filter((a) => (session.cursor.get(a.id) ?? 0) < MAX_PAGES)
     if (!active.length) return
 
+    // 4.9: курсор сдвигаем ТОЛЬКО после успешного ответа. Раньше он уезжал
+    // вперёд до запроса, и один сетевой сбой молча съедал страницу артиста.
     const pages = await Promise.all(
-      active.map((a) => {
-        const page = session.cursor.get(a.id) ?? 0
-        session.cursor.set(a.id, page + 1)
-        return yandex.artistTracks(token, a.id, PAGE_SIZE, page).catch(() => [] as Track[])
-      })
+      active.map((a) =>
+        yandex
+          .artistTracks(token, a.id, PAGE_SIZE, session.cursor.get(a.id) ?? 0)
+          .then((list) => {
+            session.cursor.set(a.id, (session.cursor.get(a.id) ?? 0) + 1)
+            return list
+          })
+          .catch(() => [] as Track[])
+      )
     )
 
     const fresh: Track[] = []
@@ -319,8 +396,7 @@ export async function startLocal(ref: { id?: string; name?: string }): Promise<{
   for (const n of neighbours) session.known.add(n.id)
   session.ring = 1
 
-  sessions.set(localKey(profile.id), session)
-  if (ref.name) sessions.set(localKey(ref.name), session)
+  registerSession(localKey(profile.id), session, ref.name ? [localKey(ref.name)] : [])
 
   draw(session, FIRST_FILL - seed.length)
   const rest = takeFromPending(session, FIRST_FILL - seed.length)
@@ -348,7 +424,10 @@ export async function more(token: string | null, ref: Ref): Promise<Track[]> {
   const id = normalizeId(ref.id)
   const name = (ref.name ?? '').trim()
 
-  const session = (id ? sessions.get(yandexKey(id)) : undefined) ?? (id ? sessions.get(localKey(id)) : undefined) ?? (name ? sessions.get(localKey(name)) : undefined)
+  const keys: string[] = []
+  if (id) keys.push(yandexKey(id), localKey(id))
+  if (name) keys.push(localKey(name))
+  const session = sessionFor(...keys)
 
   if (!session) {
     // сессию потеряли (перезапуск): начинаем заново, лишнее отфильтрует очередь
@@ -367,17 +446,19 @@ export async function more(token: string | null, ref: Ref): Promise<Track[]> {
 }
 
 export function stop(ref: Ref): void {
-  const id = normalizeId(ref.id)
-  if (id) {
-    sessions.delete(yandexKey(id))
-    sessions.delete(localKey(id))
-  }
-  if (ref.name) sessions.delete(localKey(ref.name))
+  unregisterSession(ref)
 }
 
 export function isActive(ref: Ref): boolean {
   const id = normalizeId(ref.id)
-  if (id && (sessions.has(yandexKey(id)) || sessions.has(localKey(id)))) return true
-  if (ref.name && sessions.has(localKey(ref.name))) return true
-  return false
+  const keys: string[] = []
+  if (id) keys.push(yandexKey(id), localKey(id))
+  if (ref.name) keys.push(localKey(ref.name))
+  sweepSessions()
+  return keys.some((key) => sessions.has(key))
+}
+
+/** Сколько сессий сейчас в памяти — для диагностики утечек (4.9). */
+export function sessionCount(): number {
+  return sessions.size
 }

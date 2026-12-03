@@ -13,8 +13,9 @@ import {
   IconWave,
   IconX
 } from './Icons'
-import type { PlaylistSummary, Section, Track } from '../types'
+import type { PlaylistSummary, Section, Track } from '../../../shared/types'
 import type { View } from './Sidebar'
+import { useFocusTrap } from '../useFocusTrap'
 
 type Kind = 'track' | 'artist' | 'album' | 'playlist' | 'action'
 
@@ -87,6 +88,8 @@ export default function CommandPalette({
 }: Props) {
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
+  useFocusTrap(dialogRef, open)
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
   const [tracks, setTracks] = useState<Track[]>([])
@@ -382,6 +385,7 @@ export default function CommandPalette({
   return (
     <div className="palette-backdrop" onMouseDown={onClose}>
       <div
+        ref={dialogRef}
         className="palette"
         onMouseDown={(event) => event.stopPropagation()}
         role="dialog"

@@ -8,7 +8,7 @@
  *
  * Бонус: здесь же позже появится расшифровка lossless (transport: encraw).
  */
-import { randomBytes } from 'node:crypto'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { pipeline } from 'node:stream'
@@ -16,6 +16,101 @@ import { request as httpsRequest } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { log } from './log'
+import { LruCache } from '../shared/lru'
+
+/**
+ * 4.5: ре-резолв по 403.
+ *
+ * googlevideo подписывает ссылку под конкретный набор параметров и IP; спустя
+ * время (или после смены сети) она начинает отвечать 403/410. Хуже того,
+ * протухшая ссылка кэшируется, и повторный resolve отдаёт её же, поэтому
+esolve отдаёт её же, поэтому
+ * ретрай в UI упирался в ту же стену.
+ *
+ * Здесь main сам замечает «ссылка протухла»: удаляет её из кэша, один раз
+ * пере-резолвит трек той же свежей ссылкой (никогда не повторяет мёртвую) и
+ * заодно чистит кэш при возврате 403 при probe-запросе. UI-ретрай тогда
+ * получает живой URL с первой попытки.
+ */
+const STALE_CODES = new Set([403, 410, 404])
+const pendingReresolve = new Map<string, Promise<ResolvedStream | null>>()
+/** Не долбим один и тот же трек бесконечно, если у источника протухли все ссылки. */
+const reResolveBudget = new LruCache<number>({ max: 500, ttlMs: 2 * 60_000 })
+
+type ResolvedStream = import('../shared/types').ResolvedStream
+type Track = import('../shared/types').Track
+
+let holder: StaleStreamHooks | null = null
+
+/** Подключается из ipc.ts: у прокси не должно быть циклического импорта провайдеров. */
+export interface StaleStreamHooks {
+  /** Чистый ре-резолв из живых источников (мимо кэша протухшей ссылки). */
+  reResolve: (trackId: string, meta?: Track) => Promise<ResolvedStream>
+}
+
+export function setStaleStreamHooks(hooks: StaleStreamHooks | null): void {
+  holder = hooks
+}
+
+/** Запоминаем, какая ссылка какому треку принадлежит, чтобы найти его заново. */
+const ownerOf = new LruCache<{ track: Track; stream: ResolvedStream }>({ max: 500 })
+/** Уже отданные «мёртвые» URL: по ним больше не ходим, ждём пере-резолва. */
+const deadUrls = new LruCache<true>({ max: 500, ttlMs: 10 * 60_000 })
+
+/** Запоминает трек за прямой ссылкой на его поток (вызывается при resolve). */
+export function rememberStreamOwner(track: Track, stream: ResolvedStream): void {
+  if (stream.source === 'local' || !/^https?:/i.test(stream.url)) return
+  if (stream.url.startsWith('http://127.0.0.1:')) return
+  ownerOf.set(stream.url, { track, stream })
+}
+
+/**
+ * Один автоматический пере-резолв протухшей ссылки (4.5).
+ * Возвращает свежий прямой URL или null, если пере-резолв не удался/не положен.
+ */
+export async function reResolveStale(url: string): Promise<string | null> {
+  const own = ownerOf.get(url)
+  if (!own || !holder) return null
+  const track = own.track
+  // Не чаще раза в две минуты на трек: иначе битая пара «трек ↔ источник»
+  // превратится в бесконечный цикл resolve → 403 → resolve.
+  if ((reResolveBudget.get(track.id) ?? 0) > 0) return null
+  reResolveBudget.set(track.id, 1)
+
+  const pending = pendingReresolve.get(track.id)
+  if (pending) {
+    const st = await pending
+    return st && st.url !== url ? st.url : null
+  }
+  const job = holder
+    .reResolve(track.id, track)
+    .then((st) => {
+      ownerOf.set(st.url, { track, stream: st })
+      return st
+    })
+    .catch((e) => {
+      log('reresolve err', track.id, e instanceof Error ? e.message.slice(0, 120) : String(e))
+      return null
+    })
+    .finally(() => pendingReresolve.delete(track.id))
+  pendingReresolve.set(track.id, job)
+  const st = await job
+  if (!st) return null
+  // Старую ссылку больше не отдаём: иначе следующий resolve из UI-ретрая
+  // снова возьмёт её из кэша.
+  if (st.url === url) return null
+  return st.url
+}
+
+function isStaleStatus(code: number): boolean {
+  return STALE_CODES.has(code)
+}
+
+/** Записывает в кэш «эта ссылка мёртвая» — по ней больше не ходим. */
+function markDead(url: string): void {
+  ownerOf.delete(url)
+  deadUrls.set(url, true)
+}
 
 const ALLOWED_HOSTS = [
   '.googlevideo.com',
@@ -27,6 +122,38 @@ const ALLOWED_HOSTS = [
   '.soundcloud.cloud',
   '.sndcdn.com'
 ]
+
+/**
+ * MIME, которые прокси имеет право отдать браузеру.
+ *
+ * Раньше `ct` из query подставлялся как есть: подсунув `text/html`, можно было
+ * заставить Chromium интерпретировать звуковой поток как документ с активным
+ * содержимым — это прямой путь к XSS из чужого ответа.
+ */
+const ALLOWED_MIME = new Set([
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/aac',
+  'audio/ogg',
+  'audio/opus',
+  'audio/webm',
+  'audio/flac',
+  'audio/wav',
+  'audio/x-flac',
+  'audio/x-m4a',
+  'audio/x-wav',
+  'video/mp4',
+  'video/webm',
+  'application/octet-stream'
+])
+
+const FALLBACK_MIME = 'application/octet-stream'
+
+function sanitizeMime(value: string | null): string | null {
+  if (!value) return null
+  const base = value.split(';')[0]!.trim().toLowerCase()
+  return ALLOWED_MIME.has(base) ? base : null
+}
 
 /** первые 1 МиБ быстрой ссылки; дальше подставляем полный yt-dlp-URL */
 const FAST_CHUNK = 1024 * 1024
@@ -43,15 +170,61 @@ function hostAllowed(hostname: string): boolean {
   return ALLOWED_HOSTS.some((suffix) => (suffix.startsWith('.') ? h.endsWith(suffix) : h === suffix))
 }
 
-function setCors(res: ServerResponse): void {
-  res.setHeader('Access-Control-Allow-Origin', '*')
+/** Сравнение секрета без короткого замыкания — чтобы не утекала длина префикса. */
+function secretMatches(value: string | null): boolean {
+  if (!value || !secret) return false
+  const a = Buffer.from(value)
+  const b = Buffer.from(secret)
+  if (a.length !== b.length) return false
+  return timingSafeEqual(a, b)
+}
+
+function setCors(res: ServerResponse, origin: string | undefined): void {
+  // `*` ослаблял границу: любой сайт в браузере мог дёрнуть локальный прокси
+  // и прочитать ответ. Приложение живёт на `file://` (Origin: null) или на
+  // dev-сервере, поэтому отражаем только эти два случая.
+  const allow = originToken(origin)
+  if (allow) res.setHeader('Access-Control-Allow-Origin', allow)
+  res.setHeader('Vary', 'Origin')
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'range, content-type')
   res.setHeader('Access-Control-Expose-Headers', 'content-range, content-length, accept-ranges, content-type')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  // Отдаваемый поток не должен ничего исполнять и не должен видеть нас как referrer.
+  res.setHeader('Content-Security-Policy', "default-src 'none'; media-src 'none'")
+  res.setHeader('Referrer-Policy', 'no-referrer')
+}
+
+const devOrigin = process.env['ELECTRON_RENDERER_URL']
+  ? (() => {
+      try {
+        return new URL(process.env['ELECTRON_RENDERER_URL'] as string).origin
+      } catch {
+        return null
+      }
+    })()
+  : null
+
+/**
+ * `null` для `file://` (Chromium присылает `Origin: null`) и origin dev-сервера.
+ * Всё остальное (обычные сайты) получает пустой CORS — браузер не отдаст им ответ.
+ */
+function originToken(origin: string | undefined): string | null {
+  if (!origin) return null
+  if (origin === 'null') return 'null'
+  if (devOrigin && origin === devOrigin) return origin
+  return null
+}
+
+function isTrustedOrigin(origin: string | undefined): boolean {
+  // Запросы без Origin (медиаэлемент, curl) не считаем чужими: секрет всё равно
+  // проверяется отдельно, а `Origin` у медиа-тега Chromium не выставляет.
+  if (!origin) return true
+  return originToken(origin) !== null
 }
 
 async function serveLocal(req: IncomingMessage, res: ServerResponse, parsed: URL): Promise<void> {
-  if (parsed.searchParams.get('s') !== secret) {
+  if (!secretMatches(parsed.searchParams.get('s'))) {
     res.writeHead(403).end()
     return
   }
@@ -62,12 +235,19 @@ async function serveLocal(req: IncomingMessage, res: ServerResponse, parsed: URL
     res.writeHead(400).end()
     return
   }
-  const root = path.resolve(localRoot)
-  // никаких выходов из папки сохранённых треков
-  if (!localRoot || (file !== root && !file.startsWith(root + path.sep))) {
+  if (!localRoot) {
     res.writeHead(403).end()
     return
   }
+  // никаких выходов из папки сохранённых треков, в том числе через симлинки:
+  // сравниваем уже развёрнутые пути (`realpath`), а не строки как есть.
+  const root = await fs.promises.realpath(localRoot).catch(() => path.resolve(localRoot))
+  const resolved = await fs.promises.realpath(file).catch(() => file)
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+    res.writeHead(403).end()
+    return
+  }
+  file = resolved
 
   let stat: fs.Stats
   try {
@@ -81,7 +261,7 @@ async function serveLocal(req: IncomingMessage, res: ServerResponse, parsed: URL
     return
   }
 
-  const ct = parsed.searchParams.get('ct') || 'application/octet-stream'
+  const ct = sanitizeMime(parsed.searchParams.get('ct')) ?? FALLBACK_MIME
   res.setHeader('Content-Type', ct)
   res.setHeader('Accept-Ranges', 'bytes')
   const range = req.headers.range
@@ -98,7 +278,7 @@ async function serveLocal(req: IncomingMessage, res: ServerResponse, parsed: URL
           res.end()
           return
         }
-        fs.createReadStream(file, { start, end }).pipe(res)
+        streamFile(file, { start, end }, res)
         return
       }
     }
@@ -109,8 +289,30 @@ async function serveLocal(req: IncomingMessage, res: ServerResponse, parsed: URL
     res.end()
     return
   }
-  fs.createReadStream(file).pipe(res)
+  streamFile(file, {}, res)
 }
+
+/**
+ * Отдаёт файл через `pipeline`.
+ *
+ * Было: `fs.createReadStream(file).pipe(res)` без обработчика ошибок.
+ * Удаление/блокировка файла во время воспроизведения или выход за границу
+ * давали `error` без слушателя — uncaughtException и падение main-процесса.
+ */
+function streamFile(
+  file: string,
+  options: { start?: number; end?: number },
+  res: ServerResponse
+): void {
+  const stream = fs.createReadStream(file, options)
+  pipeline(stream, res, (error) => {
+    if (error && !res.destroyed) {
+      log('proxy local stream error', path.basename(file), error.message.slice(0, 120))
+      res.destroy(error)
+    }
+  })
+}
+
 
 /**
  * googlevideo для некоторых клиентов (например, IOS/VISIONOS) отдаёт 403 на
@@ -182,9 +384,15 @@ function boundOpenRange(range: string | undefined, upstream: URL): string | unde
 }
 
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  setCors(res)
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined
+  setCors(res, origin)
   if (req.method === 'OPTIONS') {
     res.writeHead(204).end()
+    return
+  }
+  // Запрос из чужой вкладки браузера не обслуживаем даже при валидном по форме URL.
+  if (!isTrustedOrigin(origin)) {
+    res.writeHead(403).end()
     return
   }
 
@@ -197,7 +405,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     res.writeHead(404).end()
     return
   }
-  if (parsed.searchParams.get('s') !== secret) {
+  if (!secretMatches(parsed.searchParams.get('s'))) {
     res.writeHead(403).end()
     return
   }
@@ -227,6 +435,21 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     up?.destroy()
   })
 
+  // 4.5: ссылка уже признана мёртвой — не ходим по ней ещё раз, сразу
+  // достаём свежую. Так UI-ретрай после 403 получает живой URL с первого шага.
+  if (deadUrls.peek(upstream.href)) {
+    const freshUrl = await reResolveStale(upstream.href)
+    if (freshUrl) {
+      try {
+        upstream = new URL(freshUrl)
+      } catch {
+        res.writeHead(502).end()
+        return
+      }
+      deadUrls.delete(upstream.href)
+    }
+  }
+
   try {
     const rangeHeader = req.headers.range
     let range = boundOpenRange(rangeHeader, upstream)
@@ -252,7 +475,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
             )
           })
           log('proxy fallback', upstream.hostname, start)
-          upstream = new URL(full)
+          const fullUrl = new URL(full)
+          // Полный URL приходит от yt-dlp: проверяем его так же строго, как и
+          // быструю ссылку, иначе подмена здесь обходит белый список хостов.
+          if (fullUrl.protocol !== 'https:' || !hostAllowed(fullUrl.hostname)) {
+            throw new Error('fallback на неразрешённый хост')
+          }
+          upstream = fullUrl
           range = rangeHeader
         } catch (e) {
           log('proxy fallback miss', upstream.hostname, e instanceof Error ? e.message : String(e))
@@ -273,18 +502,47 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       up = await openUpstream(upstream, range, ctrl.signal, 0)
     }
 
-    const source = up
+    let source = up
     if (!source) throw new Error('upstream не открылся')
+    // 4.5: 403/410/404 от CDN — почти всегда протухшая подпись, а не битый
+    // трек. Запоминаем URL мёртвым и один раз пере-резолвим, отдавая клиенту
+    // свежую ссылку. Если не вышло — честно возвращаем код апстрима, чтобы
+    // движок показал свой ретрай.
+    if (isStaleStatus(source.statusCode ?? 0)) {
+      source.resume()
+      const code = source.statusCode ?? 0
+      log('proxy stale', upstream.hostname, 'status=' + code)
+      const freshUrl = await reResolveStale(upstream.href)
+      if (!freshUrl) {
+        if (!res.headersSent) res.writeHead(code).end()
+        return
+      }
+      markDead(upstream.href)
+      try {
+        upstream = new URL(freshUrl)
+        up = await openUpstream(upstream, range, ctrl.signal, 0)
+        source = up
+      } catch (e) {
+        log('proxy fresh open err', e instanceof Error ? e.message.slice(0, 120) : String(e))
+        if (!res.headersSent) res.writeHead(502).end()
+        return
+      }
+    }
     for (const h of ['content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified']) {
       const v = source.headers[h]
       if (typeof v === 'string') res.setHeader(h, v)
     }
     const upstreamCt = source.headers['content-type']
-    const knownCt = parsed.searchParams.get('ct')
+    // В `ct` верим только как подсказке для известного набора типов; значение
+    // из URL никогда не уходит клиенту сырым (см. ALLOWED_MIME).
+    const knownCt = sanitizeMime(parsed.searchParams.get('ct'))
+    const upstreamSafe = sanitizeMime(upstreamCt ?? null)
     // Яндекс отдаёт mp3 как application/octet-stream — подменяем на известный тип,
     // иначе браузерный декодер может отказаться от потока
     const ct =
-      knownCt && (!upstreamCt || upstreamCt.startsWith('application/octet-stream')) ? knownCt : upstreamCt || 'application/octet-stream'
+      knownCt && (!upstreamSafe || upstreamSafe === 'application/octet-stream')
+        ? knownCt
+        : upstreamSafe ?? FALLBACK_MIME
     res.setHeader('Content-Type', ct)
     res.writeHead(source.statusCode ?? 502)
 
@@ -298,8 +556,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       log('proxy stall', upstream.hostname)
       source.destroy(new Error('upstream stalled'))
     })
-    pipeline(source, res, () => {
-      /* закрытие клиента/апстрима уже обработано выше */
+    pipeline(source, res, (error) => {
+      // Ошибка апстрима (обрыв CDN) — обычная ситуация, но раньше она
+      // оставалась без обработчика и валила процесс.
+      if (error && !res.destroyed) {
+        log('proxy stream error', upstream.hostname, error.message.slice(0, 120))
+        res.destroy(error)
+      }
     })
   } catch (e) {
     if (res.destroyed) return
@@ -395,7 +658,13 @@ function openUpstream(
  * чего сбрасывают поток. Ждём всего 1,2 с и 8 КБ — хороший узел успевает
  * прислать больше, мёртвый отсекается почти сразу.
  */
-export async function probeStream(url: string, bytes = 8 * 1024, timeout = 1200): Promise<boolean> {
+export async function probeStream(
+  url: string,
+  bytes = 8 * 1024,
+  timeout = 1200,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (signal?.aborted) return false
   const started = Date.now()
   let host = ''
   try {
@@ -405,6 +674,11 @@ export async function probeStream(url: string, bytes = 8 * 1024, timeout = 1200)
   }
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeout)
+  // Внешняя отмена (проигравший кандидат, ушедший трек) гасит проверку сразу,
+  // а не ждёт таймаута: иначе при быстром переключении треков копятся
+  // десятки параллельных запросов к заведомо ненужным ссылкам.
+  const onAbort = (): void => ctrl.abort()
+  signal?.addEventListener('abort', onAbort, { once: true })
   let status = 0
   let got = 0
   let error = ''
@@ -413,6 +687,7 @@ export async function probeStream(url: string, bytes = 8 * 1024, timeout = 1200)
     status = up.statusCode ?? 0
     if (!status || status >= 400) {
       up.resume()
+
       log('probe dead', host, 'status=' + (status || 'none'), '0B', Date.now() - started + 'ms')
       return false
     }
@@ -442,6 +717,13 @@ export async function probeStream(url: string, bytes = 8 * 1024, timeout = 1200)
       })
     })
     const ok = got >= 1024
+    // 4.5: 403/410 при проверке означает «подпись ссылки протухла», а не
+    // «узел медленный». Помечаем её мёртвой, чтобы следующий resolve не взял
+    // её из кэша и сразу достал свежую.
+    if (!ok && isStaleStatus(status)) {
+      log('probe stale', host, 'status=' + status)
+      markDead(url)
+    }
     if (!ok) log('probe dead', host, 'status=' + status, got + 'B', Date.now() - started + 'ms', error)
     return ok
   } catch (e) {
@@ -450,6 +732,7 @@ export async function probeStream(url: string, bytes = 8 * 1024, timeout = 1200)
     return false
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
   }
 }
 

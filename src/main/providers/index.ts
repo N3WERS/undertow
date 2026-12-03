@@ -25,7 +25,9 @@ import * as playlists from '../playlists'
 import * as yandexMatch from '../yandexMatch'
 import * as youtubeImport from '../youtubeImport'
 import * as lyrics from '../lyrics'
-import type { BrowsePage, ResolvedStream, Section, Track } from './types'
+import { log } from '../log'
+import { ErrorCodes, isProviderError } from '../errors'
+import type { BrowsePage, ResolvedStream, Section, Track } from '../../shared/types'
 
 export interface ProviderState {
   youtube: {
@@ -112,12 +114,18 @@ export async function saveYandexToken(token: string): Promise<ProviderState> {
   if (!trimmed) throw new Error('Пустой токен')
 
   const account = await yandex.accountStatus(trimmed)
-  setYandexToken(trimmed)
+  // Если DPAPI недоступен, токен не сохраняем, но сессия текущего запуска
+  // работает: пользователь получает предупреждение, а не «сохранилось, а
+  // после перезапуска потерялось».
+  const persisted = setYandexToken(trimmed)
   yandexValid = true
   yandexLogin = account.login
   yandexUid = account.uid
   yandexPlus = account.hasPlus
   yandexError = account.hasPlus ? null : 'Плюс не активен — Яндекс отключён, работает только YouTube'
+  if (!persisted) {
+    log('yandex: токен не сохранён на диск — шифрование недоступно')
+  }
   checkedAt = Date.now()
   return getState()
 }
@@ -574,14 +582,23 @@ export async function soundcloudSearch(query: string, limit = 20, offset = 0): P
   )
 }
 
-/** Догрузка следующей порции поиска: те же треки, но глубже выдачи. */
+/**
+ * Догрузка следующей порции поиска: те же треки, но глубже выдачи.
+ *
+ * 4.2: раньше здесь было `youtube.search(term, min(100, start+size+10))` и
+ * `slice(start, start+size)`. Но `youtube.search` внутри всё равно запрашивал
+ * не больше 40 записей (`min(40, limit+8)`), поэтому при `start >= 40` срез
+ * всегда был пустым и «догрузить ещё» не работало. Теперь пагинация честная:
+ * `youtube.searchPage` запрашивает глубину под нужный offset и режет
+ * закэшированный полный список, а не короткий.
+ */
 export async function searchMore(query: string, offset: number, limit = 20): Promise<Track[]> {
   const term = String(query ?? '').trim()
   const start = Math.max(0, Math.floor(offset) || 0)
   const size = Math.max(1, Math.min(20, Math.floor(limit) || 20))
   if (!term) return []
-  const all = await youtube.search(term, Math.min(100, start + size + 10))
-  return all.slice(start, start + size)
+  const page = await youtube.searchPage(term, start, size)
+  return page.items
 }
 
 
@@ -893,7 +910,7 @@ export async function resolveStream(trackId: string, fresh = false, meta?: Track
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e)
         // Превью вместо трека = Плюс перестал действовать: гасим Яндекс до перепроверки
-        if (message.includes('превью')) {
+        if (isProviderError(e, ErrorCodes.YANDEX_PREVIEW)) {
           yandexPlus = false
           yandexError = 'Яндекс вернул превью вместо трека — Плюс не активен, переключаюсь на YouTube'
         }
@@ -936,7 +953,7 @@ export async function resolveStream(trackId: string, fresh = false, meta?: Track
           return { ...st, source: 'yandex' }
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e)
-          if (message.includes('превью')) {
+          if (isProviderError(e, ErrorCodes.YANDEX_PREVIEW)) {
             yandexPlus = false
             yandexError = 'Яндекс вернул превью вместо трека — Плюс не активен, играю с YouTube'
           }
@@ -955,11 +972,27 @@ export async function resolveStream(trackId: string, fresh = false, meta?: Track
       // переключения уже выглядит как зависший плеер.
       const yt = youtube.resolveStream(trackId, fresh, priority)
       void yt.catch(() => null)
-      const fast = await Promise.race([
+      const fromYandexTimed = Promise.race([
         fromYandex(),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000))
       ])
-      if (fast) return fast
+      const race = await Promise.race([
+        fromYandexTimed,
+        yt.then((s) => ({ yt: s }) as const).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000))
+      ])
+      // 4.5: выигравший источник отменяет проигравшего. Раньше при победе
+      // Яндекса YouTube-резолв оставался в очереди и занимал слот (MAX_RESOLVES
+      // = 3) ради ссылки, которая уже никому не нужна.
+      if (race && 'yt' in race) {
+        if (race.yt) return race.yt
+      }
+      const fast = await fromYandexTimed
+      if (fast) {
+        // Яндекс выиграл: если YouTube ещё стоит в очереди — снимаем его.
+        youtube.cancelPendingResolve(trackId)
+        return fast
+      }
       return await yt
     }
   }

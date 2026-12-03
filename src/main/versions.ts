@@ -10,6 +10,7 @@
  */
 import type { Track } from './providers/types'
 import * as youtube from './providers/youtube'
+import { LruCache } from '../shared/lru'
 
 export interface TrackVersion {
   /** готовый трек для очереди (`yt:<videoId>`) */
@@ -26,7 +27,8 @@ export interface TrackVersion {
 const CACHE_TTL = 15 * 60 * 1000
 const MAX_RESULTS = 24
 
-const cache = new Map<string, { at: number; value: TrackVersion[] }>()
+// 4.4: ограниченный кэш с TTL, а не растущий без предела Map
+const cache = new LruCache<TrackVersion[]>({ max: 100, ttlMs: CACHE_TTL })
 
 interface LabelRule {
   re: RegExp
@@ -98,12 +100,7 @@ function videoIdOf(track: Track): string {
 
 function cached(key: string): TrackVersion[] | null {
   const hit = cache.get(key)
-  if (!hit) return null
-  if (Date.now() - hit.at > CACHE_TTL) {
-    cache.delete(key)
-    return null
-  }
-  return hit.value
+  return hit ?? null
 }
 
 /** Параллельные поиски с ограничением: yt-dlp — отдельный процесс на запрос. */
@@ -217,6 +214,6 @@ export async function listVersions(track: Track): Promise<TrackVersion[]> {
   }
   const value = [...primary, ...rest].slice(0, MAX_RESULTS).map((x) => x.v)
 
-  cache.set(key, { at: Date.now(), value })
+  cache.set(key, value)
   return value
 }

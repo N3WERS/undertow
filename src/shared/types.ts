@@ -78,6 +78,8 @@ export interface ResolvedStream {
   /** id YouTube-видео, если звук пришёл с YouTube */
   videoId?: string
   hls?: boolean
+  /** первые 1 МиБ с быстрой ссылки, дальше — fallback на полный URL */
+  fast?: boolean
 }
 
 export type UpdateStatus =
@@ -461,6 +463,9 @@ export interface UndertowApi {
   soundcloudSearch(query: string, limit?: number, offset?: number): Promise<Track[]>
   searchMore(query: string, offset: number, limit?: number): Promise<Track[]>
   resolve(trackId: string, fresh?: boolean, meta?: Track): Promise<ResolvedStream>
+  /** только dev-сборки: в проде каналы не регистрируются */
+  debugFileInfo?(trackId: string): Promise<unknown>
+  debugYm?(method: string, path: string, body?: string): Promise<unknown>
   state(): Promise<ProviderState>
   setYandexToken(token: string): Promise<ProviderState>
   clearYandexToken(): Promise<ProviderState>
@@ -493,6 +498,8 @@ export interface UndertowApi {
   onMiniChange(cb: (on: boolean) => void): () => void
   onPlayerCommand(cb: (command: PlayerCommand) => void): () => void
   onDurations(cb: (count: number) => void): () => void
+  /** dev-ли это сборка; читается до появления `debug*`-методов */
+  appEnv(): Promise<{ dev: boolean; version: string }>
 }
 
 declare global {

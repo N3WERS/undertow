@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   main: {
     plugins: [externalizeDepsPlugin()],
     resolve: { conditions: ['node', 'import', 'module', 'default'] },
@@ -23,7 +23,11 @@ export default defineConfig({
   },
   renderer: {
     plugins: [react()],
-    define: { __APP_VERSION__: JSON.stringify(pkg.version) },
+    define: {
+      __APP_VERSION__: JSON.stringify(pkg.version),
+      // в проде вырезается статически: доступ к движку из window остаётся только в dev
+      __DEV__: JSON.stringify(mode !== 'production')
+    },
     build: {
       rollupOptions: {
         output: {
@@ -36,4 +40,4 @@ export default defineConfig({
       }
     }
   }
-})
+}))

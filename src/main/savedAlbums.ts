@@ -3,12 +3,15 @@
  *
  * Это закладки, а не скачанные файлы: храним ссылку и снимок треков, чтобы
  * альбом открывался и играл даже если каталог потом ответит иначе.
+ *
+ * Запись идёт через jsonStore: уникальный tmp, fsync, `.bak` и очередь
+ * записей по файлу — параллельные save/remove больше не теряют друг друга.
  */
 import { app } from 'electron'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { sanitizeTrack } from './library'
 import type { BrowsePage, Track } from './providers/types'
+import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
 
 export interface SavedAlbum {
   id: string
@@ -34,18 +37,44 @@ function filePath(): string {
   return join(app.getPath('userData'), 'albums.json')
 }
 
+function empty(): AlbumsFile {
+  return { version: FILE_VERSION, items: [] }
+}
+
+/** Разбор файла альбомов без Electron — для тестов и повторного использования. */
+export function parseAlbumsFile(text: string): AlbumsFile | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const raw = parsed as Partial<AlbumsFile>
+  if (!Array.isArray(raw.items)) return null
+  return {
+    version: FILE_VERSION,
+    items: (raw.items as SavedAlbum[]).filter(
+      (a) => Boolean(a) && typeof a.id === 'string' && Boolean(a.title) && Array.isArray(a.tracks)
+    )
+  }
+}
+
 function load(): AlbumsFile {
   if (cache) return cache
-  try {
-    const parsed = JSON.parse(readFileSync(filePath(), 'utf8')) as Partial<AlbumsFile>
-    cache = {
-      version: FILE_VERSION,
-      items: Array.isArray(parsed.items)
-        ? (parsed.items as SavedAlbum[]).filter((a) => a?.id && a?.title && Array.isArray(a.tracks))
-        : []
+  const result = readJson<AlbumsFile>(filePath(), {
+    fallback: empty(),
+    validate: (value) => {
+      const file = value as Partial<AlbumsFile> | null
+      return Boolean(file && typeof file === 'object' && Array.isArray(file.items))
     }
-  } catch {
-    cache = { version: FILE_VERSION, items: [] }
+  })
+  if (result.corrupt && result.corruptRaw) quarantineCorrupt(filePath(), result.corruptRaw)
+  cache = {
+    version: FILE_VERSION,
+    items: Array.isArray(result.value.items)
+      ? result.value.items.filter((a) => a?.id && a?.title && Array.isArray(a.tracks))
+      : []
   }
   return cache
 }
@@ -53,16 +82,8 @@ function load(): AlbumsFile {
 function flush(next?: AlbumsFile): void {
   const data = next ?? load()
   if (next) cache = next
-  const file = filePath()
-  try {
-    const dir = dirname(file)
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-    const tmp = `${file}.tmp`
-    writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8' })
-    renameSync(tmp, file)
-  } catch (e) {
-    console.error('[albums] не удалось сохранить:', e instanceof Error ? e.message : e)
-  }
+  // jsonStore сам сериализует записи по файлу и держит `.bak` прошлой ревизии
+  void writeJson(filePath(), data, true)
 }
 
 function pagesTracks(tracks: Track[]): Track[] {

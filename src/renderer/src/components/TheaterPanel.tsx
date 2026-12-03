@@ -1,4 +1,4 @@
-import type { Track, TrackVersion } from '../types'
+import type { Track, TrackVersion } from '../../../shared/types'
 import { IconClose, IconShuffle, IconTrash } from './Icons'
 import TheaterLyrics from './TheaterLyrics'
 import TheaterVersions from './TheaterVersions'

@@ -23,14 +23,56 @@ jobs:
       - name: Установить зависимости
         run: npm ci
 
-      - name: Проверить типы
-        run: npx tsc --noEmit -p tsconfig.json
+      # tsconfig.json — только references: --noEmit по нему ничего не проверяет,
+      # поэтому типы проверяются проектным tsc -b (той же командой, что в npm run build).
+      - name: Проверить типы, линт и тесты
+        run: npm run check
+
+      - name: Проверить, что манифест бинарей zapret совпадает с файлами
+        run: |
+          npm run zapret:manifest
+          git diff --exit-code -- resources/zapret/manifest.json
+
+      # Подпись включается секретами CSC_LINK (base64/путь к .pfx) и CSC_KEY_PASSWORD.
+      # Без сертификата сборка проходит, но автообновление у подписанных установок
+      # отклонит неподписанный установщик (fail-closed), поэтому релиз без подписи
+      # не публикуется — см. docs/code-signing.md.
+      - name: Проверить наличие сертификата подписи
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          if (-not $env:CSC_LINK -or -not $env:CSC_KEY_PASSWORD) {
+            Write-Error "Нет CSC_LINK/CSC_KEY_PASSWORD: подписанный релиз собрать нельзя. Добавь секреты репозитория (см. docs/code-signing.md)."
+            exit 1
+          }
+          Write-Host "Сертификат подписи найден."
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
 
       - name: Собрать установщик
         run: npm run dist
         env:
-          # сертификата нет, поэтому не ищем его в системе
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          # сертификат берём только из секретов, а не из хранилища раннера
           CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      - name: Проверить, что фид обновлений подписан по publisherName
+        shell: pwsh
+        run: |
+          $yml = Get-ChildItem release -Recurse -Filter app-update.yml | Select-Object -First 1
+          if (-not $yml) { Write-Error "app-update.yml не найден — обновления сломаны"; exit 1 }
+          $text = Get-Content $yml.FullName -Raw
+          # publisherName в схеме electron-builder — массив, поэтому в YAML это
+          # либо `publisherName: N3WERS`, либо блок-список `publisherName:` + `- N3WERS`.
+          $flat = $text -replace '\s+', ' '
+          if ($flat -notmatch 'publisherName: (- )?(\[ ?)?N3WERS') {
+            Write-Error "В app-update.yml нет publisherName: N3WERS — проверка подписи апдейта не сработает"
+            exit 1
+          }
+          Write-Host "app-update.yml: $($yml.FullName)"
+          Write-Host $text
 
       - name: Показать, что собралось
         run: dir release

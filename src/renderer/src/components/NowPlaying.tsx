@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import type { Track, TrackVersion } from '../types'
+import type { Track, TrackVersion } from '../../../shared/types'
 import { fmtTime } from './TrackList'
 import { useProgress } from '../audio/progress'
 import ArtistLine from './ArtistLine'
@@ -79,13 +79,53 @@ function sourceShort(source: Props['source']): string {
   return 'YT'
 }
 
+
+/**
+ * Прогресс театра живёт в отдельном компоненте: подписка на 10 Гц не должна
+ * перерисовывать весь оверлей (обложку, очередь, панели) ради полосы.
+ */
+function Scrubbar(props: {
+  resolving?: boolean
+  fallbackDuration: number
+  scrubRef: React.RefObject<HTMLDivElement | null>
+  seekAt: (clientX: number) => void
+}): React.JSX.Element {
+  const live = useProgress()
+  const progress = live.time
+  const duration = live.duration || props.fallbackDuration
+  const pct = duration > 0 ? Math.min(100, (progress / duration) * 100) : 0
+  return (
+    <div className="theater-scrub">
+      <span>{fmtTime(progress)}</span>
+      <div
+        className={`bar${props.resolving ? ' loading' : ''}`}
+        ref={props.scrubRef}
+        onMouseDown={(e) => {
+          props.seekAt(e.clientX)
+          const move = (ev: MouseEvent) => props.seekAt(ev.clientX)
+          const up = () => {
+            window.removeEventListener('mousemove', move)
+            window.removeEventListener('mouseup', up)
+          }
+          window.addEventListener('mousemove', move)
+          window.addEventListener('mouseup', up)
+        }}
+      >
+        <div className="bar-track">
+          <div
+            className="bar-fill progress-fill"
+            style={props.resolving ? undefined : { transform: `scaleX(${pct / 100})` }}
+          />
+        </div>
+      </div>
+      <span>{fmtTime(duration)}</span>
+    </div>
+  )
+}
+
 /** Полноэкранный «сейчас играет»: крупный трек, нижняя панель и док действий. */
 export default function NowPlaying(p: Props) {
-  const live = useProgress()
   const offline = useOffline()
-  const progress = live.time
-  const duration = live.duration || p.duration
-  const pct = duration > 0 ? Math.min(100, (progress / duration) * 100) : 0
   const saveProgress = offline.progress[p.track.id]
   const savedLocal = offline.ids.has(p.track.id)
   const scrubRef = useRef<HTMLDivElement>(null)
@@ -112,6 +152,9 @@ export default function NowPlaying(p: Props) {
 
   const seekAt = (clientX: number) => {
     const el = scrubRef.current
+    // длительность читаем из снапшота плейлиста: в корне оверлея больше нет
+    // подписки на 10-герцовый прогресс
+    const duration = p.duration
     if (!el || duration <= 0) return
     const r = el.getBoundingClientRect()
     const ratio = Math.min(1, Math.max(0, (clientX - r.left) / r.width))
@@ -185,32 +228,12 @@ export default function NowPlaying(p: Props) {
             ) : null}
             {p.copyLabel ? <div className="theater-copy">{p.copyLabel}</div> : null}
 
-            <div className="theater-scrub">
-              <span>{fmtTime(progress)}</span>
-              <div
-                className={`bar${p.resolving ? ' loading' : ''}`}
-                ref={scrubRef}
-                onMouseDown={(e) => {
-                  seekAt(e.clientX)
-                  const move = (ev: MouseEvent) => seekAt(ev.clientX)
-                  const up = () => {
-                    window.removeEventListener('mousemove', move)
-                    window.removeEventListener('mouseup', up)
-                  }
-                  window.addEventListener('mousemove', move)
-                  window.addEventListener('mouseup', up)
-                }}
-              >
-                <div className="bar-track">
-                  <div
-                    className="bar-fill progress-fill"
-                    style={p.resolving ? undefined : { transform: `scaleX(${pct / 100})` }}
-                  />
-                </div>
-              </div>
-              <span>{fmtTime(duration)}</span>
-            </div>
-
+            <Scrubbar
+              resolving={p.resolving}
+              fallbackDuration={p.duration}
+              scrubRef={scrubRef}
+              seekAt={seekAt}
+            />
             <div className="theater-transport">
               <button className="theater-step" onClick={p.onPrev} title="Предыдущий">
                 <IconPrev width={22} height={22} />

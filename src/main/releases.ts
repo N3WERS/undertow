@@ -14,8 +14,8 @@
  * 14 поисков yt-dlp, то есть несколько секунд.
  */
 import { app } from 'electron'
-import fs from 'node:fs'
 import path from 'node:path'
+import { readJson, writeJson } from './jsonStore'
 import { artistWeights } from './browse'
 import { ytSearch } from './ytdlp'
 import * as youtube from './providers/youtube'
@@ -63,23 +63,21 @@ function cachePath(): string {
 }
 
 function readCache(): Cache | null {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(cachePath(), 'utf8')) as Cache
-    if (!parsed || parsed.v !== CACHE_VERSION || !Array.isArray(parsed.items)) return null
-    return parsed
-  } catch {
-    return null
-  }
+  const result = readJson<Partial<Cache>>(cachePath(), {
+    fallback: {},
+    validate: (value) => {
+      const parsed = value as Partial<Cache> | null
+      return Boolean(parsed && typeof parsed === 'object' && parsed.v === CACHE_VERSION && Array.isArray(parsed.items))
+    }
+  })
+  // другая версия формата — кэш устарел, собираем заново
+  if (result.value.v !== CACHE_VERSION || !Array.isArray(result.value.items)) return null
+  return result.value as Cache
 }
 
 function writeCache(cache: Cache): void {
-  try {
-    const file = cachePath()
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify(cache), 'utf8')
-    fs.renameSync(`${file}.tmp`, file)
-  } catch {
-    /* кэш не критичен */
-  }
+  // jsonStore: очередь записей по файлу, уникальный tmp, fsync и `.bak`
+  void writeJson(cachePath(), cache)
 }
 
 interface ItunesAlbum {
@@ -189,7 +187,7 @@ async function playsOf(artist: string, title: string): Promise<number | null> {
 }
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<(R | null)[]> {
-  const out: (R | null)[] = new Array(items.length).fill(null)
+  const out: (R | null)[] = Array.from({ length: items.length }, (): R | null => null)
   let next = 0
   const workers = Array.from({ length: Math.min(limit, items.length) || 1 }, async () => {
     while (next < items.length) {

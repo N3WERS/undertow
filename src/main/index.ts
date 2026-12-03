@@ -1,4 +1,16 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, screen, shell, Tray } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  screen,
+  session,
+  shell,
+  Tray
+} from 'electron'
 import type { Rectangle } from 'electron'
 import { join } from 'node:path'
 import { startAudioProxy, setLocalRoot } from './audioProxy'
@@ -8,12 +20,24 @@ import * as presence from './presence'
 import { warmFastClient } from './fastStream'
 import * as offline from './offline'
 import * as providers from './providers'
-import { log, logPath } from './log'
+import { flushLog, log, logPath } from './log'
+import { flushJsonWrites } from './jsonStore'
 
 const BG = '#070a0e'
 const MINI_BG = '#0b0d12'
 const MINI_W = 460
 const MINI_H = 300
+
+/** Тот же идентификатор, что `build.appId`: Windows связывает ярлык и уведомления по нему. */
+const APP_ID = 'ai.n3wers.undertow'
+
+/**
+ * Схемы, которые разрешено открывать во внешнем браузере.
+ * Без списка `file:`/`ms-msdt:`/`search-ms:` из подсунутой ссылки уходят напрямую
+ * в `shell.openExternal` — это готовый вектор запуска локального обработчика.
+ */
+const EXTERNAL_PROTOCOLS = new Set(['https:', 'http:', 'mailto:'])
+
 
 type PlayerCommand = 'toggle' | 'next' | 'prev'
 
@@ -33,6 +57,9 @@ let normalBounds: Rectangle | null = null
 let wasMaximized = false
 let player: PlayerReport = { playing: false, title: null, artist: null, source: null }
 let closePrompt = false
+/** таймер, который сам снимает «висит диалог закрытия», если рендерер молчит */
+let closePromptTimer: ReturnType<typeof setTimeout> | null = null
+let quitFlushed = false
 let pendingLink: string | null = protocolFrom(process.argv)
 const startHidden = process.argv.includes('--hidden')
 
@@ -165,12 +192,25 @@ function showWindow(): void {
 
 function hideWindow(): void {
   if (!win || win.isDestroyed()) return
-  if (closePrompt) {
-    closePrompt = false
-    win.webContents.send('window:close-dismiss')
-  }
+  if (closePrompt) dismissClosePrompt()
   win.hide()
   refreshTray()
+}
+
+/**
+ * Снимает «ожидание ответа» у диалога закрытия.
+ *
+ * Без таймаута неудачный клик по крестику оставлял `closePrompt = true`
+ * навсегда: окно переставало реагировать на закрытие до перезапуска
+ * (в том числе если рендерер уже умер и ответить не может).
+ */
+function dismissClosePrompt(): void {
+  closePrompt = false
+  if (closePromptTimer) {
+    clearTimeout(closePromptTimer)
+    closePromptTimer = null
+  }
+  if (win && !win.isDestroyed()) win.webContents.send('window:close-dismiss')
 }
 
 function refreshTray(): void {
@@ -289,6 +329,7 @@ function loginSettings(): { path?: string; args: string[] } {
 }
 
 function registerWindowIpc(): void {
+  ipcMain.handle('app:env', () => ({ dev: !app.isPackaged, version: app.getVersion() }))
   ipcMain.handle('window:mini-state', () => isMini)
   ipcMain.handle('presence:get', () => presence.getConfig())
   ipcMain.handle('presence:set', async (_e, next: unknown) =>
@@ -311,9 +352,8 @@ function registerWindowIpc(): void {
       app.quit()
       return
     }
-    closePrompt = false
+    dismissClosePrompt()
     if (action === 'tray') hideWindow()
-    else if (win && !win.isDestroyed()) win.webContents.send('window:close-dismiss')
   })
   ipcMain.on('player:state', (_e, report: Partial<PlayerReport> | null) => {
     player = {
@@ -364,6 +404,112 @@ function placeOnSecondDisplay(window: BrowserWindow): void {
   }
 }
 
+/**
+ * Запрещает приложению уходить на чужой origin.
+ *
+ * Ссылки из поиска/описаний приходят от чужих сервисов. Без этих guard-ов
+ * клик по внешней ссылке уводил бы главное окно на произвольный сайт, где
+ * уже нет нашего CSP и где можно попытаться дотянуться до preload.
+ */
+function isAppUrl(target: string): boolean {
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  if (devUrl && target.startsWith(devUrl)) return true
+  return target.startsWith('file://')
+}
+
+function openExternalSafe(raw: string): boolean {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return false
+  }
+  if (!EXTERNAL_PROTOCOLS.has(url.protocol)) {
+    log('blocked external protocol', url.protocol)
+    return false
+  }
+  void shell.openExternal(url.href)
+  return true
+}
+
+function guardWindow(target: BrowserWindow): void {
+  const wc = target.webContents
+
+  // Клик по ссылке с target=_blank: только в браузер, только http(s)/mailto.
+  wc.setWindowOpenHandler(({ url }) => {
+    openExternalSafe(url)
+    return { action: 'deny' }
+  })
+
+  // Навигация внутри окна: приложение живёт только на своём origin.
+  wc.on('will-navigate', (event, url) => {
+    if (isAppUrl(url)) return
+    event.preventDefault()
+    openExternalSafe(url)
+  })
+  wc.on('will-redirect', (event, url) => {
+    if (isAppUrl(url)) return
+    event.preventDefault()
+    openExternalSafe(url)
+  })
+
+  // Вложенные webview не нужны: ни один экран их не создаёт.
+  wc.on('will-attach-webview', (event) => event.preventDefault())
+
+  // Рендерер умер (OOM, падение GPU-процесса): окно не должно остаться серым.
+  wc.on('render-process-gone', (_event, details) => {
+    log('renderer gone', details.reason, details.exitCode)
+    if (!win || win.isDestroyed()) return
+    if (details.reason === 'clean-exit') return
+    win.webContents.reload()
+  })
+}
+
+/**
+ * CSP — вторая линия защиты после контракта preload.
+ *
+ * Приложение грузит только свои скрипты и медиа с 127.0.0.1; картинки —
+ * с CDN провайдеров. `connect-src` сужен: рендерер общается с main через IPC,
+ * напрямую в сеть ходит только аудио-прокси (и тот через `media-src`).
+ */
+function applyCsp(): void {
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  const dev = devUrl ? new URL(devUrl).origin : null
+  // Аудио идёт через прокси на 127.0.0.1; если прокси не поднялся, движок
+  // играет прямые https-URL, поэтому https разрешён и здесь.
+  const media = ["'self'", 'http://127.0.0.1:*', 'https:', 'blob:', 'data:']
+  if (dev) media.push(dev.replace('http://', 'ws://'), dev)
+  const policy = [
+    "default-src 'self'",
+    // React в dev подгружает HMR-клиент и eval'ит source maps
+    dev ? `script-src 'self' 'unsafe-inline' ${dev}` : "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: https:",
+    `media-src ${media.join(' ')}`,
+    // Прокси живёт на случайном порту 127.0.0.1, а hls.js ходит и в сеть
+    // апстрима: без этого `connect-src` заблокировал бы аудио целиком.
+    dev
+      ? `connect-src 'self' http://127.0.0.1:* https: ws://127.0.0.1:* ${dev.replace('http://', 'ws://')} ${dev}`
+      : "connect-src 'self' http://127.0.0.1:* https:",
+    "font-src 'self' data:",
+    // hls.js по умолчанию собирает свой worker из inline-бандла (blob:)
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "frame-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'"
+  ].join('; ')
+
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [policy]
+      }
+    })
+  })
+}
+
 function createWindow(): void {
   win = new BrowserWindow({
     width: 1320,
@@ -380,7 +526,9 @@ function createWindow(): void {
     webPreferences: {
       preload: join(import.meta.dirname, '../preload/index.cjs'),
       contextIsolation: true,
-      sandbox: false,
+      // sandbox: preload не получает Node-окружение и не может утянуть
+      // библиотеки main-процесса, если рендерер скомпрометирован.
+      sandbox: true,
       nodeIntegration: false,
       spellcheck: false,
       // в фоне визуал и таймеры должны засыпать; звук и медиа-события
@@ -403,6 +551,16 @@ function createWindow(): void {
     if (closePrompt) return
     closePrompt = true
     win?.webContents.send('window:close-request')
+    // Рендерер может не ответить (упал, завис, диалог не отрисовался).
+    // Через 6 секунд считаем, что ответа не будет, иначе приложение
+    // навсегда остаётся «незакрываемым».
+    closePromptTimer = setTimeout(() => {
+      if (!closePrompt) return
+      closePrompt = false
+      closePromptTimer = null
+      log('close prompt timeout: closing to tray')
+      if (win && !win.isDestroyed()) hideWindow()
+    }, 6000)
   })
   // Кнопка «свернуть» тоже убирает окно в трей, а не оставляет его на панели задач.
   win.on('minimize', () => {
@@ -428,10 +586,7 @@ function createWindow(): void {
     }
   })
 
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
-    return { action: 'deny' }
-  })
+  guardWindow(win)
 
   const devUrl = process.env['ELECTRON_RENDERER_URL']
   if (devUrl) {
@@ -440,6 +595,38 @@ function createWindow(): void {
     void win.loadFile(join(import.meta.dirname, '../renderer/index.html'))
   }
 }
+
+/**
+ * Процесс не должен умирать молча.
+ *
+ * Раньше любая необработанная ошибка (например, `EADDRINUSE` у аудио-прокси)
+ * валила main до создания окна: пользователь видел «запустилось и закрылось»
+ * без единого сообщения. Теперь — запись в лог и, если окна ещё нет, понятный
+ * диалог вместо тихого выхода.
+ */
+let fatalReported = false
+
+function reportFatal(kind: string, error: unknown): void {
+  const message = error instanceof Error ? (error.stack ?? error.message) : String(error)
+  log(`${kind}:`, message)
+  if (fatalReported) return
+  fatalReported = true
+  try {
+    dialog.showErrorBox(
+      'Undertow',
+      `Произошла ошибка:\n${error instanceof Error ? error.message : String(error)}\n\nПодробности в логе:\n${logPath()}`
+    )
+  } catch {
+    // диалог недоступен (слишком ранний старт) — остаётся лог
+  }
+}
+
+process.on('uncaughtException', (error) => reportFatal('uncaughtException', error))
+process.on('unhandledRejection', (reason) => reportFatal('unhandledRejection', reason))
+
+app.on('child-process-gone', (_event, details) => {
+  log('child process gone', details.type, details.reason, String(details.exitCode))
+})
 
 // В dev открываем CDP (127.0.0.1:9222), чтобы можно было проверять состояние плеера
 if (!app.isPackaged) app.commandLine.appendSwitch('remote-debugging-port', '9222')
@@ -456,45 +643,69 @@ if (!singleInstance) {
     else showWindow()
   })
 
-  app.whenReady().then(async () => {
-    app.setAppUserModelId('co.undertow.app')
-    setupProtocol()
-    setupJumpList()
-    setupMediaKeys()
-    log('--- app start', app.getVersion(), '---', 'log:', logPath())
-    // аудио-прокси нужен до первого resolve, иначе плеер получит прямые URL без CORS
-    await startAudioProxy()
-    setLocalRoot(offline.localRoot())
-    registerIpc()
-    registerWindowIpc()
-    createWindow()
-    createTray()
-    initUpdater()
-    void presence.init()
-
-    // Быстрый InnerTube-клиент греем в фоне: первый resolve не должен
-    // платить за создание сессии, но и запуск окна задерживать нельзя.
-    setTimeout(() => warmFastClient(), 2500)
-
-    // Старые записи истории сохранились без длительности — подтягиваем её
-    // в фоне, чтобы не задерживать запуск. Рендерер по событию перечитает
-    // главную и библиотеку.
-    setTimeout(() => {
-      void providers.backfillDurations().then((n) => {
-        if (n > 0 && win && !win.isDestroyed()) win.webContents.send('library:durations', n)
-      })
-    }, 2500)
-
-    app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow()
-      else showWindow()
-    })
+  app.on('render-process-gone', (_event, webContents, details) => {
+    log('render-process-gone', webContents.id, details.reason, String(details.exitCode))
   })
+
+  void app
+    .whenReady()
+    .then(async () => {
+      app.setAppUserModelId(APP_ID)
+      setupProtocol()
+      setupJumpList()
+      setupMediaKeys()
+      applyCsp()
+      log('--- app start', app.getVersion(), '---', 'log:', logPath())
+
+      // Аудио-прокси нужен до первого resolve, но его недоступность не должна
+      // мешать запуску: без прокси часть треков не заиграет, приложение — должно.
+      try {
+        await startAudioProxy()
+      } catch (e) {
+        log('audioProxy start failed:', e instanceof Error ? e.message : String(e))
+      }
+      setLocalRoot(offline.localRoot())
+      registerIpc()
+      registerWindowIpc()
+      createWindow()
+      createTray()
+      initUpdater()
+      void presence.init()
+
+      // Быстрый InnerTube-клиент греем в фоне: первый resolve не должен
+      // платить за создание сессии, но и запуск окна задерживать нельзя.
+      setTimeout(() => warmFastClient(), 2500)
+
+      // Старые записи истории сохранились без длительности — подтягиваем её
+      // в фоне, чтобы не задерживать запуск. Рендерер по событию перечитает
+      // главную и библиотеку.
+      setTimeout(() => {
+        void providers.backfillDurations().then((n) => {
+          if (n > 0 && win && !win.isDestroyed()) win.webContents.send('library:durations', n)
+        })
+      }, 2500)
+
+      app.on('activate', () => {
+        if (BrowserWindow.getAllWindows().length === 0) createWindow()
+        else showWindow()
+      })
+    })
+    .catch((e: unknown) => reportFatal('whenReady', e))
 }
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
   isQuitting = true
   globalShortcut.unregisterAll()
+  if (tray) {
+    tray.destroy()
+    tray = null
+  }
+  // Не теряем последние записи: дожидаемся очередей JSON-хранилищ и буфера лога.
+  if (!quitFlushed) {
+    event.preventDefault()
+    quitFlushed = true
+    void Promise.allSettled([flushJsonWrites(), flushLog()]).finally(() => app.exit(0))
+  }
 })
 
 app.on('window-all-closed', () => {

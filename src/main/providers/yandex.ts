@@ -6,7 +6,9 @@
  * оркестратор в providers/index.ts.
  */
 import { createHash, createHmac } from 'node:crypto'
-import type { BrowsePage, ResolvedStream, Section, Track } from './types'
+import type { BrowsePage, ResolvedStream, Section, Track } from '../../shared/types'
+import { ErrorCodes, ProviderError } from '../errors'
+import { LruCache } from '../../shared/lru'
 
 const API = 'https://api.music.yandex.net'
 /** Публичная «соль» клиента — из неё считается подпись прямой ссылки */
@@ -24,24 +26,38 @@ function headers(token: string): Record<string, string> {
   }
 }
 
-async function call<T = unknown>(path: string, token: string, timeoutMs = 15000): Promise<T> {
-  const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+/** 4.6: единый внятный текст для таймаута, иначе fetch отдаёт голый AbortError. */
+function withTimeout(error: unknown, path: string): Error {
+  if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+    return new Error(`Яндекс API не ответил за 15 с (${path})`)
+  }
+  return error instanceof Error ? error : new Error(String(error))
+}
+
+/** 4.6: единый потолок на запрос; каждый fetch получает свой таймаут. */
+const API_TIMEOUT_MS = 15_000
+
+async function call<T = unknown>(path: string, token: string, timeoutMs = API_TIMEOUT_MS): Promise<T> {
   try {
-    const res = await fetch(`${API}${path}`, { headers: headers(token), signal: ctrl.signal })
+    const res = await fetch(`${API}${path}`, {
+      headers: headers(token),
+      signal: AbortSignal.timeout(timeoutMs)
+    })
     if (res.status === 401) throw new Error('Токен Яндекса не принят (401) — проверь, что скопирован целиком')
-    if (!res.ok) throw new Error(`Яндекс API ${res.status} на ${path}`)
+    if (!res.ok) throw new Error(`Яндекс API  на `)
     return (await res.json()) as T
-  } finally {
-    clearTimeout(timer)
+  } catch (e) {
+    throw withTimeout(e, path)
   }
 }
 
-async function post<T = unknown>(path: string, token: string, timeoutMs = 15000): Promise<T> {
-  const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+async function post<T = unknown>(path: string, token: string, timeoutMs = API_TIMEOUT_MS): Promise<T> {
   try {
-    const res = await fetch(`${API}${path}`, { method: 'POST', headers: headers(token), signal: ctrl.signal })
+    const res = await fetch(`${API}${path}`, {
+      method: 'POST',
+      headers: headers(token),
+      signal: AbortSignal.timeout(timeoutMs)
+    })
     if (res.status === 401) throw new Error('Токен Яндекса не принят (401)')
     if (!res.ok) {
       // сервер охотно объясняет, что не так — вытаскиваем message
@@ -52,11 +68,11 @@ async function post<T = unknown>(path: string, token: string, timeoutMs = 15000)
       } catch {
         // тело не JSON
       }
-      throw new Error(`Яндекс API ${res.status} на ${path}${detail ? `: ${detail}` : ''}`)
+      throw new Error(`Яндекс API  на ` + (detail ? `: ` : ''))
     }
     return (await res.json()) as T
-  } finally {
-    clearTimeout(timer)
+  } catch (e) {
+    throw withTimeout(e, path)
   }
 }
 
@@ -357,11 +373,22 @@ async function tryLossless(token: string, trackId: string): Promise<ResolvedStre
     losslessMisses += 1
     if (losslessMisses >= 3) losslessStatus = 'unavailable'
     return null
-  } catch {
-    losslessMisses += 1
-    if (losslessMisses >= 3) losslessStatus = 'unavailable'
+  } catch (error) {
+    // 4.6: сеть/таймаут — это НЕ «у аккаунта нет lossless». Раньше после трёх
+    // сетевых ошибок статус навсегда становился unavailable и приложение
+    // больше не пробовало FLAC до перезапуска.
+    logYandex('lossless: сетевая ошибка, статус не меняю', trackId, describeError(error))
     return null
   }
+}
+
+function logYandex(...parts: unknown[]): void {
+  console.log('[yandex]', ...parts.map((p) => (typeof p === 'string' ? p : String(p))))
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) return `${error.name}: ${error.message}`
+  return String(error)
 }
 
 /* ------------------------------ поток ------------------------------------ */
@@ -379,51 +406,118 @@ function xmlField(xml: string, tag: string): string {
   return m?.[1] ?? ''
 }
 
-const streamCache = new Map<string, { stream: ResolvedStream; expires: number }>()
+const streamCache = new LruCache<ResolvedStream>({ max: 400 })
 const CACHE_TTL = 50_000
+/** url → в полёте, чтобы два плеера не подписывали один трек дважды. */
+const resolving = new Map<string, Promise<ResolvedStream>>()
+
+/** Протухшая подпись download-info: лечится повторным запросом списка (4.6). */
+class StaleLinkError extends Error {
+  readonly status: number
+
+  constructor(status: number) {
+    super(`download-info ${status}`)
+    this.name = 'StaleLinkError'
+    this.status = status
+  }
+}
+
+function isStaleStatus(code: number): boolean {
+  return code === 403 || code === 410 || code === 404
+}
+
+/** XML download-info с таймаутом: без него зависший CDN вешал resolve навсегда. */
+async function downloadInfoXml(url: string): Promise<string> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(15_000) })
+  if (isStaleStatus(res.status)) throw new StaleLinkError(res.status)
+  if (!res.ok) throw new Error(`download-info ${res.status}`)
+  return res.text()
+}
+
+interface SignedInfo {
+  host: string
+  path: string
+  ts: string
+  s: string
+  codec?: string
+  bitrateKbps?: number
+}
+
+/**
+ * Выбирает лучший вариант и подписывает его. На 403/410 один раз заново
+ * запрашивает download-info: подпись к нему живёт около минуты, и если она
+ * успела протухнуть между запросами, второй заход получит свежую ссылку, а не
+ * ошибку для пользователя (4.6).
+ */
+async function signedDownloadInfo(token: string, trackId: string): Promise<SignedInfo> {
+  let lastError: unknown = null
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const list = await downloadInfoList(token, trackId)
+    const usable = list.filter((d) => !d.preview && d.downloadInfoUrl)
+    if (!usable.length) {
+      throw new ProviderError(ErrorCodes.YANDEX_PREVIEW, 'Яндекс отдал только превью — похоже, Плюс не активен')
+    }
+    const best = usable.sort((a, b) => (b.bitrateInKbps ?? 0) - (a.bitrateInKbps ?? 0))[0]
+    const url = best.downloadInfoUrl as string
+    try {
+      let xml = await downloadInfoXml(url)
+      let host = xmlField(xml, 'host')
+      let path = xmlField(xml, 'path')
+      let ts = xmlField(xml, 'ts')
+      let s = xmlField(xml, 's')
+      if (!host || !path || !ts || !s) {
+        // Раз-два XML приходит неполным — один честный пере-запрос.
+        xml = await downloadInfoXml(url)
+        host = xmlField(xml, 'host')
+        path = xmlField(xml, 'path')
+        ts = xmlField(xml, 'ts')
+        s = xmlField(xml, 's')
+      }
+      if (!host || !path || !ts || !s) throw new Error('Не разобрал download-info от Яндекса')
+      return { host, path, ts, s, codec: best.codec, bitrateKbps: best.bitrateInKbps }
+    } catch (error) {
+      lastError = error
+      if (!(error instanceof StaleLinkError)) throw error
+      logYandex('download-info протух, пере-запрашиваю список', trackId, error.status)
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Не удалось подписать download-info от Яндекса')
+}
+
+async function resolveStreamInner(token: string, trackId: string): Promise<ResolvedStream> {
+  const lossless = await tryLossless(token, trackId)
+  if (lossless) {
+    streamCache.set(trackId, lossless, CACHE_TTL)
+    return lossless
+  }
+
+  const info = await signedDownloadInfo(token, trackId)
+  const sign = createHash('md5').update(SIGN_SALT + info.path.slice(1) + info.s).digest('hex')
+  const stream: ResolvedStream = {
+    url: `https://${info.host}/get-mp3/${sign}/${info.ts}${info.path}`,
+    mime: info.codec === 'flac' ? 'audio/flac' : 'audio/mpeg',
+    bitrateKbps: info.bitrateKbps,
+    ttlMs: CACHE_TTL
+  }
+  streamCache.set(trackId, stream, CACHE_TTL)
+  return stream
+}
+
+export async function resolveStream(token: string, trackId: string): Promise<ResolvedStream> {
+  const cached = streamCache.get(trackId)
+  if (cached) return cached
+  const pending = resolving.get(trackId)
+  if (pending) return pending
+  const job = resolveStreamInner(token, trackId).finally(() => resolving.delete(trackId))
+  resolving.set(trackId, job)
+  return job
+}
 
 /**
  * Прямая ссылка считается из XML download-info:
  *   sign = md5(SALT + path[1:] + s), url = https://host/get-mp3/sign/ts+path
  * Живёт около минуты, поэтому кэш короткий и есть повтор при 403.
  */
-export async function resolveStream(token: string, trackId: string): Promise<ResolvedStream> {
-  const cached = streamCache.get(trackId)
-  if (cached && cached.expires > Date.now()) return cached.stream
-
-  const lossless = await tryLossless(token, trackId)
-  if (lossless) {
-    streamCache.set(trackId, { stream: lossless, expires: Date.now() + CACHE_TTL })
-    return lossless
-  }
-
-  const list = await downloadInfoList(token, trackId)
-  const usable = list.filter((d) => !d.preview && d.downloadInfoUrl)
-  if (!usable.length) {
-    throw new Error('Яндекс отдал только превью — похоже, Плюс не активен')
-  }
-  const best = usable.sort((a, b) => (b.bitrateInKbps ?? 0) - (a.bitrateInKbps ?? 0))[0]
-
-  const res = await fetch(best.downloadInfoUrl as string)
-  if (!res.ok) throw new Error(`download-info ${res.status}`)
-  const xml = await res.text()
-
-  const host = xmlField(xml, 'host')
-  const path = xmlField(xml, 'path')
-  const ts = xmlField(xml, 'ts')
-  const s = xmlField(xml, 's')
-  if (!host || !path || !ts || !s) throw new Error('Не разобрал download-info от Яндекса')
-
-  const sign = createHash('md5').update(SIGN_SALT + path.slice(1) + s).digest('hex')
-  const stream: ResolvedStream = {
-    url: `https://${host}/get-mp3/${sign}/${ts}${path}`,
-    mime: best.codec === 'flac' ? 'audio/flac' : 'audio/mpeg',
-    bitrateKbps: best.bitrateInKbps,
-    ttlMs: CACHE_TTL
-  }
-  streamCache.set(trackId, { stream, expires: Date.now() + CACHE_TTL })
-  return stream
-}
 
 export function dropStreamCache(trackId?: string): void {
   if (trackId) streamCache.delete(trackId)

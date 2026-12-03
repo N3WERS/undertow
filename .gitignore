@@ -11,3 +11,7 @@ it.json
 docs/
 
 resources/undertowdpi/*.old
+
+# локальный dev-профиль для npm run dev:safe
+.devdata/
+.probe/

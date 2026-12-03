@@ -10,9 +10,10 @@
  */
 import { execFile } from 'node:child_process'
 import { app } from 'electron'
+import { LruCache } from '../../shared/lru'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { ResolvedStream, Track } from './types'
+import type { ResolvedStream, Track } from '../../shared/types'
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -48,7 +49,7 @@ function writeClientFile(id: string, at: number): void {
     /* не критично: обновим со страницы в следующий раз */
   }
 }
-const streamCache = new Map<string, { stream: ResolvedStream; expires: number }>()
+const streamCache = new LruCache<ResolvedStream>({ max: 300 })
 
 interface ScUser {
   username?: string
@@ -117,7 +118,21 @@ async function requestText(url: string, timeout = 20_000): Promise<{ status: num
   })
 }
 
+let clientIdJob: Promise<string> | null = null
+
 async function getClientId(force = false): Promise<string> {
+  if (!force) {
+    const job = clientIdJob
+    if (job) return job
+  }
+  const job = fetchClientId(force).finally(() => {
+    if (clientIdJob === job) clientIdJob = null
+  })
+  clientIdJob = job
+  return job
+}
+
+async function fetchClientId(force: boolean): Promise<string> {
   if (!clientLoaded) {
     const disk = readClientFile()
     if (disk) {
@@ -126,8 +141,11 @@ async function getClientId(force = false): Promise<string> {
     }
     clientLoaded = true
   }
-  // Пока API не ответил 401, страницу не дёргаем: она часто закрыта, а id живёт долго.
-  if (!force && clientIdCache) return clientIdCache
+  // 4.7: пока id свежий, страницу не дёргаем; по истечении CLIENT_TTL
+  // перезапрашиваем — раньше clientIdAt писался, но никогда не читался, и
+  // протухший id жил в кэше до перезапуска приложения.
+  const aged = !clientIdAt || Date.now() - clientIdAt > CLIENT_TTL
+  if (!force && clientIdCache && !aged) return clientIdCache
   try {
     const res = await requestText('https://soundcloud.com/', 8_000)
     if (res.status < 200 || res.status >= 300) throw new Error(`главная страница ${res.status}`)
@@ -147,7 +165,7 @@ async function getClientId(force = false): Promise<string> {
       }
     }
     throw new Error('страница не отдала client_id')
-  } catch (e) {
+  } catch {
     if (clientIdCache) return clientIdCache
     // первый запуск без кэша: пробуем известный публичный id
     clientIdCache = FALLBACK_CLIENT_ID
@@ -159,6 +177,7 @@ async function getClientId(force = false): Promise<string> {
 
 async function api<T>(path: string, params: Record<string, string | number> = {}): Promise<T> {
   const request = async (force: boolean): Promise<{ status: number; body: string }> => {
+    // после 401 просим id заново, предварительно обнулив отметку времени
     const id = await getClientId(force)
     const url = new URL(`https://api-v2.soundcloud.com${path}`)
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value))
@@ -166,9 +185,20 @@ async function api<T>(path: string, params: Record<string, string | number> = {}
     return requestText(url.toString())
   }
   let res = await request(false)
-  if (res.status === 401) res = await request(true)
+  if (res.status === 401) {
+    // 4.7: id мог протухнуть раньше TTL — принудительно перезапрашиваем.
+    clientIdCache = null
+    clientIdAt = 0
+    writeClientFile('', 0)
+    res = await request(true)
+  }
   if (res.status < 200 || res.status >= 300) throw new Error(`SoundCloud API ${res.status}`)
-  return JSON.parse(res.body) as T
+  // 4.7: вместо ответа может прийти HTML-страница-заглушка — не роняем процесс.
+  try {
+    return JSON.parse(res.body) as T
+  } catch {
+    throw new Error('SoundCloud вернул не JSON (вероятно, страница-заглушка)')
+  }
 }
 
 
@@ -206,13 +236,22 @@ export async function search(query: string, limit = 20, offset = 0): Promise<Tra
   return (data.collection ?? []).map(toTrack).filter((t): t is Track => Boolean(t))
 }
 
+const resolving = new Map<string, Promise<ResolvedStream>>()
+
 export async function resolve(trackId: string, fresh = false): Promise<ResolvedStream> {
   const id = trackId.replace(/^sc:/, '')
   if (!/^\d+$/.test(id)) throw new Error('Некорректный SoundCloud-трек')
   if (fresh) streamCache.delete(id)
   const cached = streamCache.get(id)
-  if (cached && cached.expires > Date.now()) return cached.stream
+  if (cached) return cached
+  const pending = resolving.get(id)
+  if (pending) return pending
+  const job = resolveInner(id, fresh).finally(() => resolving.delete(id))
+  resolving.set(id, job)
+  return job
+}
 
+async function resolveInner(id: string, fresh: boolean): Promise<ResolvedStream> {
   const track = await api<ScTrack>(`/tracks/${id}`)
   const list = (track.media?.transcodings ?? []).filter((t) => Boolean(t.url))
   const usable = list.filter((t) => {
@@ -232,7 +271,13 @@ export async function resolve(trackId: string, fresh = false): Promise<ResolvedS
     `${chosen.url}?client_id=${encodeURIComponent(await getClientId())}`
   )
   if (res.status < 200 || res.status >= 300) throw new Error(`SoundCloud stream ${res.status}`)
-  const data = JSON.parse(res.body) as { url?: string }
+  // 4.7: тело потока тоже может быть HTML — парсим под try/catch
+  let data: { url?: string }
+  try {
+    data = JSON.parse(res.body) as { url?: string }
+  } catch {
+    throw new Error('SoundCloud не отдал ссылку на поток (ответ не JSON)')
+  }
   if (!data.url) throw new Error('SoundCloud вернул пустую ссылку')
   const hls = chosen.format?.protocol === 'hls'
   const bitrateKbps = chosen.preset?.includes('160') ? 160 : chosen.preset?.includes('96') ? 96 : undefined
@@ -246,6 +291,6 @@ export async function resolve(trackId: string, fresh = false): Promise<ResolvedS
     ttlMs: 45 * 60_000,
     source: 'soundcloud'
   }
-  streamCache.set(id, { stream, expires: Date.now() + 45 * 60_000 })
+  streamCache.set(id, stream, 45 * 60_000)
   return stream
 }

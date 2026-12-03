@@ -1,5 +1,5 @@
 import { IconDownload, IconHome, IconLibrary, IconList, IconSearch, IconSettings, IconSpark, IconWave } from './Icons'
-import type { ProviderState } from '../types'
+import type { ProviderState } from '../../../shared/types'
 
 export type View = 'home' | 'releases' | 'flow' | 'search' | 'library' | 'saved' | 'playlists' | 'settings'
 

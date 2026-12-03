@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
-import type { PlaylistSummary, Track } from '../types'
+import { useEffect, useRef, useState } from 'react'
+import type { PlaylistSummary, Track } from '../../../shared/types'
 import { IconListPlus, IconPlay, IconX } from './Icons'
 import { coverAt } from '../covers'
+import { useFocusTrap } from '../useFocusTrap'
 
 interface Props {
   track: Track | null
@@ -16,6 +17,8 @@ export default function PlaylistPicker({ track, onClose, onAdded, onToast }: Pro
   const [items, setItems] = useState<PlaylistSummary[] | null>(null)
   const [title, setTitle] = useState('')
   const [busy, setBusy] = useState(false)
+  const cardRef = useRef<HTMLDivElement>(null)
+  useFocusTrap(cardRef, Boolean(track))
 
   useEffect(() => {
     if (!track) return
@@ -78,7 +81,14 @@ export default function PlaylistPicker({ track, onClose, onAdded, onToast }: Pro
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="playlist-picker" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Добавить в плейлист">
+      <div
+        ref={cardRef}
+        className="playlist-picker"
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Добавить в плейлист"
+      >
         <div className="picker-head">
           <div className="picker-title">
             <IconListPlus width={16} height={16} />

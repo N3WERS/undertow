@@ -6,11 +6,12 @@
  * недокачанные элементы снова встают в очередь.
  */
 import { app } from 'electron'
-import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
 import * as offline from './offline'
 import * as providers from './providers'
-import type { Track } from './providers/types'
+import type { ResolvedStream, Track } from './providers/types'
+import type { OfflineEntry } from './offline'
 
 export type DownloadStatus = 'queued' | 'downloading' | 'done' | 'error' | 'canceled'
 
@@ -41,9 +42,17 @@ let loaded = false
 let items: DownloadItem[] = []
 let paused = false
 const running = new Set<string>()
+/** Активные AbortController по id — для отмены идущего скачивания (4.11). */
+const cancels = new Map<string, AbortController>()
+
+/** Просит идущее скачивание остановиться: процесс yt-dlp/curl убивается. */
+export function cancelRunning(id: string): boolean {
+  const ctrl = cancels.get(id)
+  if (!ctrl) return false
+  ctrl.abort()
+  return true
+}
 const listeners = new Set<(snapshot: DownloadsSnapshot) => void>()
-let writing: Promise<void> | null = null
-let writeQueued = false
 let persistTimer: ReturnType<typeof setTimeout> | null = null
 
 function indexFile(): string {
@@ -76,28 +85,11 @@ function emit(): void {
   }, 300)
 }
 
-async function persist(): Promise<void> {
-  if (writing) {
-    writeQueued = true
-    return writing
-  }
-  writing = (async () => {
-    do {
-      writeQueued = false
-      const data = { v: INDEX_VERSION, paused, items }
-      const tmp = `${indexFile()}.tmp`
-      try {
-        await fsp.writeFile(tmp, JSON.stringify(data), 'utf8')
-        await fsp.rename(tmp, indexFile())
-      } catch {
-        /* очередь не критична для воспроизведения */
-      }
-    } while (writeQueued)
-  })().finally(() => {
-    writing = null
-  })
-  return writing
+/** Снимок на момент записи: jsonStore сам сериализует записи по файлу. */
+function persist(): Promise<void> {
+  return writeJson(indexFile(), { v: INDEX_VERSION, paused, items })
 }
+
 
 export function onChange(listener: (snapshot: DownloadsSnapshot) => void): () => void {
   listeners.add(listener)
@@ -107,24 +99,27 @@ export function onChange(listener: (snapshot: DownloadsSnapshot) => void): () =>
 export async function init(): Promise<void> {
   if (loaded) return
   loaded = true
-  try {
-    const raw = await fsp.readFile(indexFile(), 'utf8')
-    const json = JSON.parse(raw) as { paused?: boolean; items?: DownloadItem[] }
-    paused = Boolean(json.paused)
-    items = (json.items ?? [])
-      .filter((item) => item?.track?.id)
-      .map((item) => ({
-        ...item,
-        status:
-          item.status === 'downloading'
-            ? 'queued'
-            : item.status === 'done' && (item.bytes ?? 0) > 0
-              ? 'done'
-              : item.status
-      }))
-  } catch {
-    items = []
-  }
+  const result = readJson<{ v?: number; paused?: boolean; items?: DownloadItem[] }>(indexFile(), {
+    fallback: { v: INDEX_VERSION, paused: false, items: [] },
+    validate: (value) => {
+      const json = value as { items?: unknown } | null
+      return Boolean(json && typeof json === 'object' && (!json.items || Array.isArray(json.items)))
+    }
+  })
+  if (result.corrupt && result.corruptRaw) quarantineCorrupt(indexFile(), result.corruptRaw)
+  const json = result.value
+  paused = Boolean(json.paused)
+  items = (Array.isArray(json.items) ? json.items : [])
+    .filter((item) => item?.track?.id)
+    .map((item) => ({
+      ...item,
+      status:
+        item.status === 'downloading'
+          ? 'queued'
+          : item.status === 'done' && (item.bytes ?? 0) > 0
+            ? 'done'
+            : item.status
+    }))
   pump()
 }
 
@@ -191,9 +186,11 @@ export async function remove(id: string): Promise<DownloadsSnapshot> {
   await init()
   const item = items.find((entry) => entry.id === id)
   if (item?.status === 'downloading') {
-    // отменить уже идущий yt-dlp/curl нельзя, но результат не попадёт в очередь
     item.status = 'canceled'
     delete item.error
+    // 4.11: отмена должна реально останавливать процесс, а не просто
+    // помечать элемент — иначе yt-dlp/curl продолжал качать в никуда.
+    cancelRunning(id)
     emit()
     return snapshot()
   }
@@ -226,13 +223,17 @@ function pump(): void {
 }
 
 async function run(item: DownloadItem): Promise<void> {
+  const ctrl = new AbortController()
+  cancels.set(item.id, ctrl)
   try {
     const existing = await offline.entryFor(item.id)
     if (existing) {
       finish(item, existing.bytes)
       return
     }
-    const stream = await providers.resolveStream(item.track.id, false, item.track)
+    // 4.11: 403/410 от подписанной ссылки — не ошибка, а протухшая подпись.
+    // Один честный пере-резолв и повторное скачивание.
+    let stream = await providers.resolveStream(item.track.id, false, item.track)
     if (stream.source === 'local') {
       const local = await offline.entryFor(item.id)
       if (local) {
@@ -240,20 +241,41 @@ async function run(item: DownloadItem): Promise<void> {
         return
       }
     }
-    const entry = await offline.save(item.track, stream, (progress) => {
+    const download = async (target: ResolvedStream): Promise<OfflineEntry> =>
+      offline.save(
+        item.track,
+        target,
+        (progress) => {
+          const current = items.find((entryItem) => entryItem.id === item.id)
+          if (!current || current.status !== 'downloading') return
+          current.received = progress.received
+          current.total = progress.total
+          current.percent = progress.percent
+          current.error = progress.error
+          emit()
+        },
+        ctrl.signal
+      )
+    let entry: OfflineEntry
+    try {
+      entry = await download(stream)
+    } catch (error) {
+      if (!isStaleStreamError(error) || ctrl.signal.aborted) throw error
       const current = items.find((entryItem) => entryItem.id === item.id)
-      if (!current || current.status !== 'downloading') return
-      current.received = progress.received
-      current.total = progress.total
-      current.percent = progress.percent
-      current.error = progress.error
-      emit()
-    })
+      if (current) {
+        current.received = 0
+        current.percent = null
+        delete current.error
+        emit()
+      }
+      stream = await providers.resolveStream(item.track.id, true, item.track)
+      entry = await download(stream)
+    }
     finish(item, entry.bytes)
   } catch (error) {
     const current = items.find((entry) => entry.id === item.id)
     if (current) {
-      if (current.status === 'canceled') {
+      if (current.status === 'canceled' || ctrl.signal.aborted) {
         // отмена во время загрузки: файл не попал в индекс, элемент убираем
         items = items.filter((entry) => entry.id !== item.id)
       } else {
@@ -263,9 +285,16 @@ async function run(item: DownloadItem): Promise<void> {
       emit()
     }
   } finally {
+    cancels.delete(item.id)
     running.delete(item.id)
     pump()
   }
+}
+
+/** 403/410/404 — подпись ссылки протухла; лечится пере-резолвом (4.5/4.11). */
+function isStaleStreamError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error)
+  return /\b(403|410|404)\b/.test(text) || /протух|stale|expired/i.test(text)
 }
 
 function finish(item: DownloadItem, bytes: number): void {

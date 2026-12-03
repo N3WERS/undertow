@@ -1,11 +1,11 @@
 import { app } from 'electron'
-import fs from 'node:fs'
-import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { Track } from './providers/types'
+import { readJson, writeJson } from './jsonStore'
 import { snapshot } from './library'
 import { artistWeights } from './browse'
 import * as youtube from './providers/youtube'
+import { LruCache } from '../shared/lru'
 
 /**
  * «Течение» — бесконечный поток рекомендаций по библиотеке.
@@ -230,7 +230,7 @@ let session: Session | null = null
 let sessionQueue: Track[] = []
 let sessionIndex = 0
 /** кэш Up next по video id */
-const relatedCache = new Map<string, { at: number; tracks: Track[] }>()
+const relatedCache = new LruCache<Track[]>({ max: 240, ttlMs: RELATED_TTL })
 /** первый артист прошлой сборки — новую начинаем с другого */
 let lastOpenedArtist = ''
 
@@ -253,7 +253,6 @@ function flowStorePath(name: string): string {
 }
 
 const SESSION_FILE = 'flow-session.json'
-let sessionWrite: Promise<void> = Promise.resolve()
 
 interface PersistedFlow {
   v: 1
@@ -329,7 +328,7 @@ function serializeSession(s: Session): PersistedFlow {
 }
 
 function restoreSession(data: Record<string, unknown>): Session {
-  const d = data as Record<string, any>
+  const d = data as Partial<Session> & Record<string, unknown>
   return {
     seeds: d.seeds ?? [],
     anchors: d.anchors ?? [],
@@ -393,20 +392,12 @@ function restoreSession(data: Record<string, unknown>): Session {
 function saveSession(): void {
   if (!session) return
   trimSession(session)
-  const file = flowStorePath(SESSION_FILE)
   const data = serializeSession(session)
   data.queue = sessionQueue
   data.index = sessionIndex
-  const payload = JSON.stringify(data)
-  // Не блокируем main на каждом пропуске/пополнении: записи идут по очереди.
-  sessionWrite = sessionWrite
-    .then(async () => {
-      await fsp.writeFile(`${file}.tmp`, payload, 'utf8')
-      await fsp.rename(`${file}.tmp`, file)
-    })
-    .catch(() => {
-      /* память потока не должна ломать воспроизведение */
-    })
+  // Не блокируем main на каждом пропуске/пополнении: jsonStore сериализует
+  // записи по файлу, пишет уникальный tmp, делает fsync и держит `.bak`.
+  void writeJson(flowStorePath(SESSION_FILE), data)
 }
 
 export interface LastFlowInfo {
@@ -415,36 +406,41 @@ export interface LastFlowInfo {
   savedAt: number
 }
 
+function readSession(): PersistedFlow | null {
+  const result = readJson<Partial<PersistedFlow>>(flowStorePath(SESSION_FILE), {
+    fallback: {},
+    validate: (value) => {
+      const parsed = value as Partial<PersistedFlow> | null
+      return Boolean(parsed && parsed.v === 1 && parsed.s && typeof parsed.s === 'object')
+    }
+  })
+  if (result.value.v !== 1 || !result.value.s) return null
+  return result.value as PersistedFlow
+}
+
 export function lastFlow(): LastFlowInfo {
   if (session) {
     return { available: session.stream.length > 0, tracks: session.stream.length, savedAt: Date.now() }
   }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(flowStorePath(SESSION_FILE), 'utf8')) as PersistedFlow
-    if (parsed?.v !== 1 || !Array.isArray(parsed.s?.stream)) {
-      return { available: false, tracks: 0, savedAt: 0 }
-    }
-    return {
-      available: parsed.s.stream.length > 0,
-      tracks: parsed.s.stream.length,
-      savedAt: parsed.at
-    }
-  } catch {
+  const parsed = readSession()
+  const stream = parsed?.s.stream
+  if (!parsed || !Array.isArray(stream)) {
     return { available: false, tracks: 0, savedAt: 0 }
+  }
+  return {
+    available: stream.length > 0,
+    tracks: stream.length,
+    savedAt: parsed.at
   }
 }
 
 export function resume(): { tracks: Track[]; info: FlowInfo; queue: Track[]; index: number } {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(flowStorePath(SESSION_FILE), 'utf8')) as PersistedFlow
-    if (parsed?.v !== 1 || !parsed.s) throw new Error('bad session')
-    session = restoreSession(parsed.s)
-    sessionQueue = Array.isArray(parsed.queue) ? parsed.queue : []
-    sessionIndex = Math.max(0, Math.min(sessionQueue.length - 1, Number(parsed.index) || 0))
-    return { tracks: session.stream, info: info(), queue: sessionQueue, index: sessionIndex }
-  } catch {
-    throw new Error('Прошлое течение не найдено')
-  }
+  const parsed = readSession()
+  if (!parsed) throw new Error('Прошлое течение не найдено')
+  session = restoreSession(parsed.s)
+  sessionQueue = Array.isArray(parsed.queue) ? parsed.queue : []
+  sessionIndex = Math.max(0, Math.min(sessionQueue.length - 1, Number(parsed.index) || 0))
+  return { tracks: session.stream, info: info(), queue: sessionQueue, index: sessionIndex }
 }
 
 /** Очередь, которую сейчас показывает плеер, — для точного продолжения. */
@@ -457,40 +453,36 @@ export function setQueue(queue: Track[], index: number): void {
 function loadFlowStores(): void {
   if (storeLoaded) return
   storeLoaded = true
-  try {
-    const blocked = JSON.parse(fs.readFileSync(flowStorePath('flow-blocked.json'), 'utf8')) as string[]
-    if (Array.isArray(blocked)) blockedArtists = new Set(blocked.map(flat).filter(Boolean))
-  } catch {
-    blockedArtists = new Set()
+  const blocked = readJson<unknown>(flowStorePath('flow-blocked.json'), { fallback: [] })
+  blockedArtists = Array.isArray(blocked.value)
+    ? new Set(blocked.value.map((x) => flat(String(x))).filter(Boolean))
+    : new Set()
+  const list = readJson<unknown>(flowStorePath('flow-discoveries.json'), { fallback: [] })
+  discoveriesMap = new Map()
+  if (Array.isArray(list.value)) {
+    for (const item of list.value as Discovery[]) {
+      if (item?.name) discoveriesMap.set(flat(item.name), item)
+    }
   }
-  try {
-    const list = JSON.parse(fs.readFileSync(flowStorePath('flow-discoveries.json'), 'utf8')) as Discovery[]
-    if (Array.isArray(list)) {
-      for (const item of list) {
-        if (item?.name) discoveriesMap.set(flat(item.name), item)
-      }
-    }
-  } catch {
-    discoveriesMap = new Map()
+  const taste = readJson<{ tracks?: Record<string, number>; artists?: Record<string, number> }>(
+    flowStorePath('flow-taste.json'),
+    { fallback: {} }
+  )
+  skippedTracks = new Map()
+  artistTaste = new Map()
+  for (const [id, count] of Object.entries(taste.value?.tracks ?? {})) {
+    if (typeof count === 'number' && count > 0) skippedTracks.set(id, count)
   }
-  try {
-    const taste = JSON.parse(fs.readFileSync(flowStorePath('flow-taste.json'), 'utf8')) as {
-      tracks?: Record<string, number>
-      artists?: Record<string, number>
-    }
-    for (const [id, count] of Object.entries(taste?.tracks ?? {})) {
-      if (typeof count === 'number' && count > 0) skippedTracks.set(id, count)
-    }
-    for (const [name, score] of Object.entries(taste?.artists ?? {})) {
-      if (typeof score === 'number' && Math.abs(score) > 0.01) artistTaste.set(flat(name), score)
-    }
-  } catch {
-    skippedTracks = new Map()
-    artistTaste = new Map()
+  for (const [name, score] of Object.entries(taste.value?.artists ?? {})) {
+    if (typeof score === 'number' && Math.abs(score) > 0.01) artistTaste.set(flat(name), score)
   }
 }
 
 function saveTaste(): void {
+  // 4.4: файл вкуса не должен расти бесконечно — обрезаем перед записью.
+  dropNeutral(artistTaste)
+  capStore(artistTaste, ARTIST_LIMIT)
+  capStore(skippedTracks, SKIP_LIMIT)
   saveFlowStore('flow-taste.json', {
     tracks: Object.fromEntries(skippedTracks),
     artists: Object.fromEntries(artistTaste)
@@ -509,12 +501,8 @@ function isArtistTasteBlocked(name: string): boolean {
 }
 
 function saveFlowStore(name: string, data: unknown): void {
-  const file = flowStorePath(name)
-  const tmp = `${file}.tmp`
-  void fsp
-    .writeFile(tmp, JSON.stringify(data), 'utf8')
-    .then(() => fsp.rename(tmp, file))
-    .catch(() => undefined)
+  // jsonStore: записи по файлу сериализуются, tmp уникальный, есть fsync и `.bak`
+  void writeJson(flowStorePath(name), data)
 }
 
 function isBlocked(name: string): boolean {
@@ -532,7 +520,7 @@ function rememberDiscovery(name: string, coverUrl?: string): void {
 
 /** Параллельные запросы с ограничением: страницы артистов тяжёлые. */
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<(R | null)[]> {
-  const out: (R | null)[] = new Array(items.length).fill(null)
+  const out: (R | null)[] = Array.from({ length: items.length }, (): R | null => null)
   let next = 0
   const workers = Array.from({ length: Math.min(limit, items.length) || 1 }, async () => {
     while (next < items.length) {
@@ -1003,7 +991,7 @@ function chooseFromPool(
     return null
   }
   if (tier === 'deep' && deepBlocked(s)) return null
-  for (const t of [...pool.buckets[tier]]) {
+  for (const t of pool.buckets[tier]) {
     if (trackAllowed(s, pool, t, lastArtist, lastAlbum)) return t
   }
   return null
@@ -1184,19 +1172,13 @@ async function trackPoolsFor(
     const key = `${a.track.id}:${ANCHOR_RELATED}`
     const hit = relatedCache.get(key)
     let list: Track[]
-    if (hit && Date.now() - hit.at < RELATED_TTL) {
-      list = hit.tracks
+    if (hit) {
+      list = hit
     } else {
       list = await youtube
         .relatedTracks(a.track.id.slice(3), ANCHOR_RELATED)
         .catch(() => [] as Track[])
-      if (list.length) {
-        relatedCache.set(key, { at: Date.now(), tracks: list })
-        if (relatedCache.size > 240) {
-          const oldest = relatedCache.keys().next().value
-          if (oldest) relatedCache.delete(oldest)
-        }
-      }
+      if (list.length) relatedCache.set(key, list)
     }
     return { anchor: a.track, tracks: list.filter((t) => t.id !== a.track.id) }
   })
@@ -1328,13 +1310,24 @@ export async function start(
     })
   }
 
+  // 4.3: второй круг (expand()) ищет соседей по s.artists, а он был пуст —
+  // расширение никогда не срабатывало. Заполняем его артистами семян.
+  const seededArtists: { id: string; name: string }[] = []
+  const seededIds = new Set<string>()
+  for (const seed of anchorSeeds) {
+    const id = seed.id ? String(seed.id) : ''
+    if (!id || seededIds.has(id)) continue
+    seededIds.add(id)
+    seededArtists.push({ id, name: seed.name })
+  }
+
   const sess: Session = {
     seeds: anchorSeeds,
     anchors,
     used,
     keys,
     pools: [],
-    artists: [],
+    artists: seededArtists,
     known: new Set<string>(),
     libraryIds,
     libraryArtists,
@@ -1632,6 +1625,52 @@ export function route(trackId: string): FlowRoute | null {
   return session?.routes.get(trackId) ?? null
 }
 
+/** Пропуски за последние секунды: ручной skip приходит из двух мест сразу. */
+const recentSkips = new Map<string, number>()
+
+/**
+ * 4.3: один пропуск = один инкремент.
+ *
+ * Ручной пропуск в UI вызывает и listen('skipped'), и feedback('less') — раньше
+ * счётчик, вкус артиста и «блокировка после 2 пропусков» получали двойной удар,
+ * то есть трек блокировался уже после ОДНОГО пропуска. Гасим дубль по времени.
+ */
+/** 4.4: capped-хранилища вкусов, чтобы файл и память не росли бесконечно. */
+const SKIP_LIMIT = 5000
+const ARTIST_LIMIT = 2000
+
+function capStore<V>(map: Map<string, V>, limit: number): void {
+  if (map.size <= limit) return
+  for (const key of map.keys()) {
+    map.delete(key)
+    if (map.size <= limit) break
+  }
+}
+
+/** Убираем записи с «нулевым» счётом: они ничего не значат, но занимают место. */
+function dropNeutral(map: Map<string, number>): void {
+  for (const [key, value] of map) if (!value) map.delete(key)
+}
+
+function countSkip(s: Session, track: Track): boolean {
+  const now = Date.now()
+  const last = recentSkips.get(track.id) ?? 0
+  if (now - last < 5_000) return false
+  recentSkips.set(track.id, now)
+  if (recentSkips.size > 500) {
+    for (const [id, at] of recentSkips) if (now - at > 60_000) recentSkips.delete(id)
+  }
+  countSkipTotal(s, track)
+  return true
+}
+
+/** 4.4: применяет пропуск к счётчикам вкуса с ограничением размера. */
+function countSkipTotal(s: Session, track: Track): void {
+  s.stats.skipped += 1
+  skippedTracks.set(track.id, (skippedTracks.get(track.id) ?? 0) + 1)
+  capStore(skippedTracks, SKIP_LIMIT)
+}
+
 /** Учитывает фактически начатый трек: треки, минуты, новые артисты. */
 export function notePlayed(track: Track): void {
   const s = session
@@ -1662,8 +1701,8 @@ export function listen(
     if (artistKey) artistTaste.set(artistKey, Math.min(30, (artistTaste.get(artistKey) ?? 0) + 0.35))
     saveTaste()
   } else {
-    s.stats.skipped += 1
-    skippedTracks.set(track.id, (skippedTracks.get(track.id) ?? 0) + 1)
+    // 4.3: ручной пропуск приходит и сюда, и в feedback('less') — считаем один раз.
+    countSkip(s, track)
     if (anchorId) s.anchorScore.set(anchorId, (s.anchorScore.get(anchorId) ?? 0) - 2)
     if (artistKey) artistTaste.set(artistKey, Math.max(-30, (artistTaste.get(artistKey) ?? 0) - 0.6))
     saveTaste()
@@ -1777,8 +1816,8 @@ export async function feedback(
   }
 
   if (action === 'less') {
-    s.stats.skipped += 1
-    skippedTracks.set(track.id, (skippedTracks.get(track.id) ?? 0) + 1)
+    // 4.3: этот же пропуск уже мог прийти через listen('skipped').
+    countSkip(s, track)
     const anchorId = s.routes.get(track.id)?.anchorId
     if (anchorId) s.anchorScore.set(anchorId, (s.anchorScore.get(anchorId) ?? 0) - 2)
     bumpTaste(-1)

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { AlbumRef, ArtistRef, PlaylistRef, Track } from '../types'
+import type { AlbumRef, ArtistRef, PlaylistRef, Track } from '../../../shared/types'
 import TrackList from './TrackList'
 import { IconPause, IconPlay, IconQueue, IconSearch, IconX } from './Icons'
 

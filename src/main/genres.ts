@@ -17,8 +17,8 @@
  * верхние 48 артистов по весу — этого хватает и для чипов, и для семян.
  */
 import { app } from 'electron'
-import fs from 'node:fs'
 import path from 'node:path'
+import { readJson, writeJson } from './jsonStore'
 import { snapshot } from './library'
 import { artistWeights } from './browse'
 import { getYandexToken } from './store'
@@ -156,28 +156,26 @@ function bucketOf(label: string): string | null {
 function loadFile(): void {
   if (cache) return
   cache = new Map()
-  try {
-    const parsed = JSON.parse(fs.readFileSync(cachePath(), 'utf8')) as CacheFile
-    if (parsed?.v !== CACHE_VERSION || !parsed.artists) return
-    for (const [name, entry] of Object.entries(parsed.artists)) {
-      if (entry && Array.isArray(entry.genres)) cache.set(name, entry)
+  const result = readJson<Partial<CacheFile>>(cachePath(), {
+    fallback: { v: CACHE_VERSION, artists: {} },
+    validate: (value) => {
+      const parsed = value as Partial<CacheFile> | null
+      return Boolean(parsed && typeof parsed === 'object' && parsed.artists && typeof parsed.artists === 'object')
     }
-  } catch {
-    /* первый запуск — кэша нет */
+  })
+  // другая версия формата — просто начинаем кэш заново, файл не трогаем
+  if (result.value.v !== CACHE_VERSION || !result.value.artists) return
+  for (const [name, entry] of Object.entries(result.value.artists)) {
+    if (entry && Array.isArray(entry.genres)) cache.set(name, entry)
   }
 }
 
 function saveFile(): void {
   if (!cache || !dirty) return
-  try {
-    const file = cachePath()
-    const data: CacheFile = { v: CACHE_VERSION, artists: Object.fromEntries(cache) }
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify(data), 'utf8')
-    fs.renameSync(`${file}.tmp`, file)
-    dirty = false
-  } catch {
-    /* кэш не критичен */
-  }
+  dirty = false
+  const data: CacheFile = { v: CACHE_VERSION, artists: Object.fromEntries(cache) }
+  // jsonStore: очередь записей по файлу, уникальный tmp, fsync и `.bak`
+  void writeJson(cachePath(), data)
 }
 
 function fresh(entry: Entry | undefined): boolean {
