@@ -82,10 +82,7 @@
         "provider": "github",
         "owner": "N3WERS",
         "repo": "undertow",
-        "releaseType": "release",
-        "publisherName": [
-          "N3WERS"
-        ]
+        "releaseType": "release"
       }
     ],
     "asar": true,

@@ -34,18 +34,20 @@ jobs:
           git diff --exit-code -- resources/zapret/manifest.json
 
       # Подпись включается секретами CSC_LINK (base64/путь к .pfx) и CSC_KEY_PASSWORD.
-      # Без сертификата сборка проходит, но автообновление у подписанных установок
-      # отклонит неподписанный установщик (fail-closed), поэтому релиз без подписи
-      # не публикуется — см. docs/code-signing.md.
-      - name: Проверить наличие сертификата подписи
-        if: startsWith(github.ref, 'refs/tags/')
+      # Пока сертификата нет, релиз собирается неподписанным и об этом пишется
+      # предупреждение в лог: публикация не блокируется. Когда сертификат появится,
+      # шаги ниже сами включат подпись и строгую проверку фида обновлений.
+      - name: Определить, будет ли сборка подписана
+        id: sign
         shell: pwsh
         run: |
-          if (-not $env:CSC_LINK -or -not $env:CSC_KEY_PASSWORD) {
-            Write-Error "Нет CSC_LINK/CSC_KEY_PASSWORD: подписанный релиз собрать нельзя. Добавь секреты репозитория (см. docs/code-signing.md)."
-            exit 1
+          if ($env:CSC_LINK -and $env:CSC_KEY_PASSWORD) {
+            Write-Host "Сертификат подписи найден — релиз будет подписан."
+            "signed=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "::warning::Нет CSC_LINK/CSC_KEY_PASSWORD — релиз соберётся НЕПОДПИСАННЫМ. Windows покажет предупреждение SmartScreen, а проверка подписи автообновлений у этих установок не включится."
+            "signed=false" >> $env:GITHUB_OUTPUT
           }
-          Write-Host "Сертификат подписи найден."
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
@@ -58,7 +60,11 @@ jobs:
           # сертификат берём только из секретов, а не из хранилища раннера
           CSC_IDENTITY_AUTO_DISCOVERY: false
 
+      # Если подпись включена, фид обновлений обязан её требовать: иначе
+      # electron-updater молча перестанет проверять подпись скачанного установщика.
+      # Без сертификата publisherName в конфиге нет — проверку пропускаем.
       - name: Проверить, что фид обновлений подписан по publisherName
+        if: steps.sign.outputs.signed == 'true'
         shell: pwsh
         run: |
           $yml = Get-ChildItem release -Recurse -Filter app-update.yml | Select-Object -First 1

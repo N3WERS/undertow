@@ -8,6 +8,6 @@
     "bin/quic_initial_www_google_com.bin": "f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a",
     "bin/tls_clienthello_www_google_com.bin": "936c2bee4cfb80aa3c426b2dcbcc834b3fbcd1adb17172959dc569c73a14275c",
     "bin/winws.exe": "affb4f69d2ea302a7abccd5325d81826e140ddae014f1e070bc4a6c0dd555188",
-    "UndertowDpiService.exe": "59274578587e7f04189c9e6afeb52fcea23b9a24d5d8beb9cac5f6c39aca7952"
+    "UndertowDpiService.exe": "9bdd68ef6aeecffdc5fb9df4a38debd70a24da135be569d242cec172cfc15640"
   }
 }
