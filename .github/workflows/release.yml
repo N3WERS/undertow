@@ -207,33 +207,3 @@ jobs:
             release/latest.yml
             release/*.blockmap
           generate_release_notes: true
-
-  # Старые установки 0.7.9 и ниже ищут обновления в undertow-releases. Одно
-  # зеркало нужно, чтобы они получили версию с новым app-update.yml и дальше
-  # перешли на основной репозиторий. Для новых версий это не нужно.
-  #
-  # Отдельный job с continue-on-error (F19): падение зеркала (протух токен и т.п.)
-  # не должно красить весь релиз, потому что основной канал уже опубликован.
-  mirror:
-    name: Зеркало для старых версий (не критично)
-    needs: publish
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: undertow-windows
-          path: release
-
-      - name: Зеркало фида для старых версий
-        uses: softprops/action-gh-release@v2
-        with:
-          repository: N3WERS/undertow-releases
-          token: ${{ secrets.RELEASES_TOKEN }}
-          files: |
-            release/Undertow-Setup-*.exe
-            release/latest.yml
-            release/*.blockmap
-          generate_release_notes: true
