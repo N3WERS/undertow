@@ -4,43 +4,106 @@ import path from 'node:path'
 import { proxify, rememberStreamOwner, setStaleStreamHooks } from './audioProxy'
 import * as providers from './providers'
 import { ytWarmup } from './ytdlp'
-import type { BrowsePage, Track } from './providers/types'
+import type { Track } from './providers/types'
 import * as queueStore from './queueStore'
 import * as versions from './versions'
 import * as releases from './releases'
 import * as offline from './offline'
 import * as downloads from './downloads'
 import * as savedAlbums from './savedAlbums'
+import * as links from './links'
 import * as genres from './genres'
 import type { FlowFeedback, FlowOptions } from './flow'
 import * as dpi from './dpi'
 import * as updater from './updater'
+import { getYandexToken } from './store'
 import { log, logPath } from './log'
+import {
+  asBoolean,
+  asBrowsePage,
+  asId,
+  asInt,
+  asNumber,
+  asScope,
+  asString,
+  asTrack,
+  asTracks,
+  assertSender,
+  safeLogData
+} from './validators'
+
+/**
+ * Каналы, которые пишут файлы или запускают привилегированные действия,
+ * принимают запросы только из окна приложения (MC-03/MC-12): origin окна
+ * проверяется в validators.assertSender.
+ */
+function requireSender(event: unknown): void {
+  if (!assertSender(event)) {
+    log('ipc: запрос отклонён — посторонний отправитель')
+    throw new Error('Запрос отклонён: IPC доступен только окну приложения')
+  }
+}
+
+/** Понятная ошибка для невалидных аргументов (рендерер покажет её в UI). */
+function invalid(message: string): never {
+  throw new Error(message)
+}
 
 export function registerIpc(): void {
   ipcMain.handle('update:state', async () => updater.getUpdateState())
-  ipcMain.handle('update:check', async () => updater.checkForUpdates())
-  ipcMain.handle('update:download', async () => updater.downloadUpdate())
-  ipcMain.handle('update:install', async () => {
-    updater.installUpdate()
-    return true
+  ipcMain.handle('update:check', async (e) => {
+    requireSender(e)
+    return updater.checkForUpdates()
+  })
+  ipcMain.handle('update:download', async (e) => {
+    requireSender(e)
+    return updater.downloadUpdate()
+  })
+  ipcMain.handle('update:install', async (e) => {
+    requireSender(e)
+    // MC-12: установка обновления — привилегированное и необратимое действие,
+    // подтверждаем явно в main, а не доверяем клику в рендерере.
+    const answer = await dialog.showMessageBox({
+      type: 'question',
+      title: 'Обновление Undertow',
+      message: 'Установить скачанное обновление сейчас?',
+      detail: 'Приложение закроется, запустится установщик и перезапустит Undertow.',
+      buttons: ['Установить', 'Отмена'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true
+    })
+    if (answer.response !== 0) return false
+    // реальный результат, а не безусловный true
+    return updater.installUpdate()
   })
   ipcMain.handle('dpi:status', async () => dpi.getStatus())
-  ipcMain.handle('dpi:set', async (_e, on: boolean) => {
-    log('dpi:set', on)
-    const status = await dpi.setEnabled(Boolean(on))
+  ipcMain.handle('dpi:set', async (e, on: unknown) => {
+    requireSender(e)
+    const enabled = asBoolean(on)
+    // Без нативного подтверждения: тумблер в настройках — уже явное действие
+    // пользователя, а автовключение при старте (App.tsx по сохранённой настройке)
+    // из-за диалога превращалось в «окно при каждом запуске». Права всё равно
+    // ограничены службой/секретом UAC, а не этим диалогом.
+    log('dpi:set', enabled)
+    const status = await dpi.setEnabled(enabled)
     log('dpi:set ->', status.state, status.mode, status.error || '')
-    if (on && status.state === 'on') void ytWarmup()
+    if (enabled && status.state === 'on') void ytWarmup()
     return status
   })
-  ipcMain.on('log', (_e, message: unknown, data?: unknown) => {
+  ipcMain.on('log', (e, message: unknown, data?: unknown) => {
+    if (!assertSender(e)) return
     // Строки из рендерера — недоверенный ввод: чистим переводы строк и
     // ограничиваем длину, иначе одна запись может «съесть» весь лог.
-    const text = (typeof message === 'string' ? message : String(message ?? '')).slice(0, 2000)
-    log('renderer:', text.replace(/[\r\n]+/g, ' ⏎ '), data === undefined ? '' : String(JSON.stringify(data) ?? '').slice(0, 2000))
+    const raw = asString(message, 2000) ?? String(message ?? '')
+    const text = raw.slice(0, 2000).replace(/[\r\n]+/g, ' ⏎ ')
+    // MC-04: JSON.stringify в try/catch и с ограничением глубины/размера —
+    // циклический объект раньше ронял IPC-listener и показывал фатальный диалог.
+    log('renderer:', text, safeLogData(data))
   })
   ipcMain.handle('log:path', async () => logPath())
-  ipcMain.handle('log:open', async () => {
+  ipcMain.handle('log:open', async (e) => {
+    requireSender(e)
     const file = logPath()
     if (fs.existsSync(file)) shell.showItemInFolder(file)
     else shell.openPath(path.dirname(file))
@@ -48,23 +111,37 @@ export function registerIpc(): void {
   })
 
   ipcMain.handle('home', async () => providers.home())
-  ipcMain.handle('chart:top', async (_e, scope?: string, force?: boolean) =>
-    providers.topChart(
-      scope === 'world' || scope === 'us' ? scope : 'ru',
-      Boolean(force)
-    )
+  ipcMain.handle('chart:top', async (_e, scope?: unknown, force?: unknown) =>
+    providers.topChart(asScope(scope) ?? 'ru', asBoolean(force))
   )
   // пересобрать личные подборки, минуя кэш
   ipcMain.handle('home:refresh', async () => providers.home(true))
-  ipcMain.handle('search:all', async (_e, query: string) => providers.searchAll(String(query ?? '')))
-  ipcMain.handle('search:youtube', async (_e, query: string, limit?: number) =>
-    providers.searchYoutube(String(query ?? ''), Number(limit) || 20)
+  ipcMain.handle('search:all', async (_e, query: unknown) =>
+    providers.searchAll(asString(query, 200) ?? '')
   )
-  ipcMain.handle('search:soundcloud', async (_e, query: string, limit?: number, offset?: number) =>
-    providers.soundcloudSearch(String(query ?? ''), Number(limit) || 20, Number(offset) || 0)
+  // Вставленная ссылка YouTube / YouTube Music: трек, плейлист, альбом или артист.
+  ipcMain.handle('link:resolve', async (e, url: unknown) => {
+    requireSender(e)
+    const text = asString(url, 2048)
+    if (!text) invalid('Пустая ссылка')
+    return links.resolveLink(text)
+  })
+  ipcMain.handle('search:youtube', async (_e, query: unknown, limit?: unknown) =>
+    providers.searchYoutube(asString(query, 200) ?? '', asInt(limit, 1, 100) ?? 20)
   )
-  ipcMain.handle('search:more', async (_e, query: string, offset: number, limit?: number) =>
-    providers.searchMore(String(query ?? ''), Number(offset) || 0, Number(limit) || 20)
+  ipcMain.handle('search:soundcloud', async (_e, query: unknown, limit?: unknown, offset?: unknown) =>
+    providers.soundcloudSearch(
+      asString(query, 200) ?? '',
+      asInt(limit, 1, 100) ?? 20,
+      asInt(offset, 0, 1_000_000) ?? 0
+    )
+  )
+  ipcMain.handle('search:more', async (_e, query: unknown, offset: unknown, limit?: unknown) =>
+    providers.searchMore(
+      asString(query, 200) ?? '',
+      asInt(offset, 0, 1_000_000) ?? 0,
+      asInt(limit, 1, 100) ?? 20
+    )
   )
   // 4.5: прокси должен уметь сам замечать протухшую ссылку (403/410) и один
   // раз пере-резолвить её. Провайдеры здесь, в main, а audioProxy про них
@@ -72,11 +149,15 @@ export function registerIpc(): void {
   setStaleStreamHooks({
     reResolve: async (trackId, meta) => providers.resolveStream(trackId, true, meta)
   })
-  ipcMain.handle('resolve', async (_e, id: string, fresh: boolean, meta?: Track) => {
+  ipcMain.handle('resolve', async (_e, id: unknown, fresh: unknown, meta?: unknown) => {
+    const trackId = asId(id)
+    if (!trackId) invalid('resolve: некорректный id трека')
+    const freshFlag = asBoolean(fresh)
+    const metaTrack = asTrack(meta)
     const t0 = Date.now()
     try {
-      const stream = await providers.resolveStream(String(id), Boolean(fresh), meta)
-      log('resolve ok', String(id), 'fresh=' + Boolean(fresh), Date.now() - t0 + 'ms', stream.mime, stream.source)
+      const stream = await providers.resolveStream(trackId, freshFlag, metaTrack ?? undefined)
+      log('resolve ok', trackId, 'fresh=' + freshFlag, Date.now() - t0 + 'ms', stream.mime, stream.source)
       // локальная копия уже отдаётся прокси (endpoint /f) — второй раз не оборачиваем
       if (stream.source === 'local' || stream.url.startsWith('http://127.0.0.1:')) return stream
       // 4.8: HLS-плейлист НЕЛЬЗЯ отдавать через /a. hls.js резолвит сегменты
@@ -93,26 +174,31 @@ export function registerIpc(): void {
       // через локальный прокси: он добавляет CORS, без которого Web Audio молчит
       // Метаданных может не быть (ютуб-трек резолвится по id) — тогда
       // пере-резолв пойдёт по одному id, провайдеру этого достаточно.
-      rememberStreamOwner(meta ?? { id: String(id) } as Track, stream)
+      rememberStreamOwner(metaTrack ?? ({ id: trackId } as Track), stream)
       return { ...stream, url: proxify(stream.url, stream.mime) }
     } catch (e) {
-      log('resolve FAIL', String(id), 'fresh=' + Boolean(fresh), Date.now() - t0 + 'ms', e instanceof Error ? e.message : String(e))
+      log('resolve FAIL', trackId, 'fresh=' + freshFlag, Date.now() - t0 + 'ms', e instanceof Error ? e.message : String(e))
       throw e
     }
   })
 
   // локальные копии: скачивание идёт в main, чтобы не зависеть от сети рендерера
   ipcMain.handle('offline:list', async () => offline.list())
-  ipcMain.handle('offline:save', async (e, track: Track) => {
-    const existing = await offline.entryFor(track.id)
+  ipcMain.handle('offline:save', async (e, track: unknown) => {
+    requireSender(e)
+    const clean = asTrack(track)
+    if (!clean) invalid('offline:save: некорректный трек')
+    const existing = await offline.entryFor(clean.id)
     if (existing) return existing
-    const stream = await providers.resolveStream(track.id, false, track)
+    const stream = await providers.resolveStream(clean.id, false, clean)
     if (stream.source === 'local') {
-      const local = await offline.entryFor(track.id)
+      const local = await offline.entryFor(clean.id)
       if (local) return local
     }
     const win = BrowserWindow.fromWebContents(e.sender)
-    return offline.save(track, stream, (progress) => {
+    // offline.save сам single-flight'ит одинаковые id (MC-10), поэтому
+    // повторный клик не создаёт второй поток записи.
+    return offline.save(clean, stream, (progress) => {
       if (win && !win.isDestroyed()) win.webContents.send('offline:progress', progress)
     })
   })
@@ -124,80 +210,191 @@ export function registerIpc(): void {
     }
   })
   ipcMain.handle('downloads:list', async () => downloads.list())
-  ipcMain.handle('downloads:enqueue', async (_e, tracks: Track[]) => downloads.enqueue(Array.isArray(tracks) ? tracks : []))
-  ipcMain.handle('downloads:pause', async () => downloads.pause())
-  ipcMain.handle('downloads:resume', async () => downloads.resume())
-  ipcMain.handle('downloads:retry', async (_e, id: string) => downloads.retry(String(id)))
-  ipcMain.handle('downloads:remove', async (_e, id: string) => downloads.remove(String(id)))
-  ipcMain.handle('downloads:clear-finished', async () => downloads.clearFinished())
+  ipcMain.handle('downloads:enqueue', async (e, tracks: unknown) => {
+    requireSender(e)
+    // лимит на длину массива: один вызов не должен раздувать очередь
+    return downloads.enqueue(asTracks(tracks, 200))
+  })
+  ipcMain.handle('downloads:pause', async (e) => {
+    requireSender(e)
+    return downloads.pause()
+  })
+  ipcMain.handle('downloads:resume', async (e) => {
+    requireSender(e)
+    return downloads.resume()
+  })
+  ipcMain.handle('downloads:retry', async (e, id: unknown) => {
+    requireSender(e)
+    const trackId = asId(id)
+    if (!trackId) return downloads.list()
+    return downloads.retry(trackId)
+  })
+  ipcMain.handle('downloads:remove', async (e, id: unknown) => {
+    requireSender(e)
+    const trackId = asId(id)
+    if (!trackId) return downloads.list()
+    return downloads.remove(trackId)
+  })
+  ipcMain.handle('downloads:clear-finished', async (e) => {
+    requireSender(e)
+    return downloads.clearFinished()
+  })
 
-  ipcMain.handle('offline:remove', async (_e, id: string) => offline.remove(String(id)))
-  ipcMain.handle('offline:clear', async () => offline.clearAll())
-  ipcMain.handle('offline:reveal', async () => {
+  ipcMain.handle('offline:remove', async (e, id: unknown) => {
+    requireSender(e)
+    const trackId = asId(id)
+    if (!trackId) return false
+    return offline.remove(trackId)
+  })
+  ipcMain.handle('offline:clear', async (e) => {
+    requireSender(e)
+    return offline.clearAll()
+  })
+  ipcMain.handle('offline:reveal', async (e) => {
+    requireSender(e)
     await shell.openPath(offline.localRoot())
   })
 
   ipcMain.handle('albums:list', async () => savedAlbums.list())
-  ipcMain.handle('albums:save', async (_e, page: BrowsePage) => savedAlbums.save(page))
-  ipcMain.handle('albums:remove', async (_e, id: string) => savedAlbums.remove(String(id)))
+  ipcMain.handle('albums:save', async (e, page: unknown) => {
+    requireSender(e)
+    const clean = asBrowsePage(page)
+    // невалидная страница — не ошибка: просто ничего не сохраняем
+    if (!clean) return savedAlbums.list()
+    return savedAlbums.save(clean)
+  })
+  ipcMain.handle('albums:remove', async (e, id: unknown) => {
+    requireSender(e)
+    const albumId = asId(id)
+    if (!albumId) return savedAlbums.list()
+    return savedAlbums.remove(albumId)
+  })
 
   ipcMain.handle('queue:get', async () => queueStore.load())
-  ipcMain.handle(
-    'queue:save',
-    async (_e, state: { tracks: Track[]; index: number; shuffled: boolean }) => {
-      queueStore.save(state ?? { tracks: [], index: 0, shuffled: false })
-    }
-  )
+  ipcMain.handle('queue:save', async (_e, state: unknown) => {
+    if (!state || typeof state !== 'object' || Array.isArray(state)) return
+    const raw = state as { tracks?: unknown; index?: unknown; shuffled?: unknown }
+    queueStore.save({
+      tracks: asTracks(raw.tracks, 500),
+      index: asInt(raw.index, 0, 1_000_000) ?? 0,
+      shuffled: asBoolean(raw.shuffled)
+    })
+  })
   ipcMain.handle('queue:clear', async () => queueStore.clear())
 
-  ipcMain.handle('flow:start', async (_e, options?: FlowOptions) => providers.flowStart(options))
-  ipcMain.handle('flow:feedback', async (_e, action: FlowFeedback, track: Track) =>
-    providers.flowFeedback(action, track)
+  ipcMain.handle('flow:start', async (_e, options?: unknown) =>
+    providers.flowStart(asFlowOptions(options))
   )
-  ipcMain.handle('flow:novelty', async (_e, value: number) => providers.flowNovelty(Number(value)))
+  ipcMain.handle('flow:feedback', async (_e, action: unknown, track: unknown) => {
+    const clean = asTrack(track)
+    const kind: FlowFeedback | null =
+      action === 'more' || action === 'less' || action === 'skipArtist' ? action : null
+    if (!clean || !kind) invalid('flow:feedback: некорректные аргументы')
+    return providers.flowFeedback(kind, clean)
+  })
+  ipcMain.handle('flow:novelty', async (_e, value: unknown) => {
+    // шкала новизны — 0…100 (см. flow.applyNovelty)
+    const novelty = asNumber(value, 0, 100)
+    if (novelty === null) return providers.flowInfo()
+    return providers.flowNovelty(novelty)
+  })
   ipcMain.handle('flow:reset-taste', async () => providers.flowResetTaste())
-  ipcMain.handle('flow:seed', async (_e, action: 'include' | 'exclude', name: string) =>
-    providers.flowSeed(action, String(name ?? ''))
-  )
-  ipcMain.handle('flow:played', async (_e, track: Track) => providers.flowPlayed(track))
-  ipcMain.handle(
-    'flow:listen',
-    async (_e, action: 'completed' | 'skipped', track: Track, playedSeconds: number) =>
-      providers.flowListen(action, track, Number(playedSeconds) || 0)
-  )
+  ipcMain.handle('flow:seed', async (_e, action: unknown, name: unknown) => {
+    const kind = action === 'include' || action === 'exclude' ? action : null
+    if (!kind) return providers.flowInfo()
+    return providers.flowSeed(kind, asString(name, 200)?.trim() ?? '')
+  })
+  ipcMain.handle('flow:played', async (_e, track: unknown) => {
+    const clean = asTrack(track)
+    if (!clean) return
+    return providers.flowPlayed(clean)
+  })
+  ipcMain.handle('flow:listen', async (_e, action: unknown, track: unknown, playedSeconds: unknown) => {
+    const kind = action === 'completed' || action === 'skipped' ? action : null
+    const clean = asTrack(track)
+    if (!kind || !clean) invalid('flow:listen: некорректные аргументы')
+    return providers.flowListen(kind, clean, Math.max(0, asNumber(playedSeconds, 0, 24 * 3600) ?? 0))
+  })
   ipcMain.handle('flow:last', async () => providers.flowLast())
   ipcMain.handle('flow:resume', async () => providers.flowResume())
-  ipcMain.handle('flow:queue', async (_e, queue: Track[], index: number) =>
-    providers.flowQueue(queue, Number(index) || 0)
+  ipcMain.handle('flow:queue', async (_e, queue: unknown, index: unknown) =>
+    providers.flowQueue(asTracks(queue, 500), asInt(index, 0, 1_000_000) ?? 0)
   )
-  ipcMain.handle('flow:anchor', async (_e, action: 'pin' | 'replace' | 'remove', id: string) =>
-    providers.flowAnchor(action, String(id ?? ''))
-  )
-  ipcMain.handle('genres:artist', async (_e, name: string, yandexId?: string) =>
-    genres.forArtist(String(name ?? ''), yandexId ? String(yandexId) : undefined)
+  ipcMain.handle('flow:anchor', async (_e, action: unknown, id: unknown) => {
+    const kind = action === 'pin' || action === 'replace' || action === 'remove' ? action : null
+    const trackId = asId(id)
+    if (!kind || !trackId) invalid('flow:anchor: некорректные аргументы')
+    return providers.flowAnchor(kind, trackId)
+  })
+  ipcMain.handle('genres:artist', async (_e, name: unknown, yandexId?: unknown) =>
+    genres.forArtist(asString(name, 200)?.trim() ?? '', asId(yandexId) ?? undefined)
   )
 
-  ipcMain.handle('lyrics:get', async (_e, track: Track) => providers.lyricsOf(track))
-  ipcMain.handle('lyrics:has', async (_e, track: Track) => providers.lyricsHas(track))
+  ipcMain.handle('lyrics:get', async (_e, track: unknown) => {
+    const clean = asTrack(track)
+    return clean ? providers.lyricsOf(clean) : null
+  })
+  ipcMain.handle('lyrics:has', async (_e, track: unknown) => {
+    const clean = asTrack(track)
+    return clean ? providers.lyricsHas(clean) : false
+  })
 
-  ipcMain.handle('playlists:list', async () => providers.playlistList())
-  ipcMain.handle('playlists:get', async (_e, id: string) => providers.playlistGet(id))
-  ipcMain.handle('playlists:create', async (_e, title: string) => providers.playlistCreate(title))
-  ipcMain.handle('playlists:rename', async (_e, id: string, title: string) =>
-    providers.playlistRename(id, title)
-  )
-  ipcMain.handle('playlists:remove', async (_e, id: string) => providers.playlistRemove(id))
-  ipcMain.handle('playlists:add', async (_e, id: string, tracks: Track[]) =>
-    providers.playlistAdd(id, tracks)
-  )
-  ipcMain.handle('playlists:remove-track', async (_e, id: string, trackId: string) =>
-    providers.playlistRemoveTrack(id, trackId)
-  )
-  ipcMain.handle('playlists:reorder', async (_e, id: string, from: number, to: number) =>
-    providers.playlistReorder(id, from, to)
-  )
-  ipcMain.handle('playlists:import', async () => providers.importYandexPlaylists())
+  ipcMain.handle('playlists:list', async (e) => {
+    requireSender(e)
+    return providers.playlistList()
+  })
+  ipcMain.handle('playlists:get', async (e, id: unknown) => {
+    requireSender(e)
+    const playlistId = asId(id)
+    return playlistId ? providers.playlistGet(playlistId) : null
+  })
+  ipcMain.handle('playlists:create', async (e, title: unknown) => {
+    requireSender(e)
+    const clean = asString(title, 200)?.trim() ?? ''
+    if (!clean) invalid('playlists:create: пустое название')
+    return providers.playlistCreate(clean)
+  })
+  ipcMain.handle('playlists:rename', async (e, id: unknown, title: unknown) => {
+    requireSender(e)
+    const playlistId = asId(id)
+    const clean = asString(title, 200)?.trim() ?? ''
+    if (!playlistId || !clean) invalid('playlists:rename: некорректные аргументы')
+    return providers.playlistRename(playlistId, clean)
+  })
+  ipcMain.handle('playlists:remove', async (e, id: unknown) => {
+    requireSender(e)
+    const playlistId = asId(id)
+    return playlistId ? providers.playlistRemove(playlistId) : false
+  })
+  ipcMain.handle('playlists:add', async (e, id: unknown, tracks: unknown) => {
+    requireSender(e)
+    const playlistId = asId(id)
+    if (!playlistId) invalid('playlists:add: некорректный id плейлиста')
+    return providers.playlistAdd(playlistId, asTracks(tracks, 500))
+  })
+  ipcMain.handle('playlists:remove-track', async (e, id: unknown, trackId: unknown) => {
+    requireSender(e)
+    const playlistId = asId(id)
+    const cleanTrackId = asId(trackId)
+    if (!playlistId || !cleanTrackId) invalid('playlists:remove-track: некорректные аргументы')
+    return providers.playlistRemoveTrack(playlistId, cleanTrackId)
+  })
+  ipcMain.handle('playlists:reorder', async (e, id: unknown, from: unknown, to: unknown) => {
+    requireSender(e)
+    const playlistId = asId(id)
+    const fromIndex = asInt(from, 0, 1_000_000)
+    const toIndex = asInt(to, 0, 1_000_000)
+    if (!playlistId || fromIndex === null || toIndex === null) {
+      invalid('playlists:reorder: некорректные индексы')
+    }
+    return providers.playlistReorder(playlistId, fromIndex, toIndex)
+  })
+  ipcMain.handle('playlists:import', async (e) => {
+    requireSender(e)
+    return providers.importYandexPlaylists()
+  })
   ipcMain.handle('playlists:export', async (e) => {
+    requireSender(e)
     const win = BrowserWindow.fromWebContents(e.sender)
     const stamp = new Date().toISOString().slice(0, 10)
     const res = await dialog.showSaveDialog(win ?? undefined!, {
@@ -211,7 +408,10 @@ export function registerIpc(): void {
   })
   ipcMain.handle('flow:more', async () => providers.flowMore())
   ipcMain.handle('flow:info', async () => providers.flowInfo())
-  ipcMain.handle('flow:route', async (_e, trackId: string) => providers.flowRoute(String(trackId ?? '')))
+  ipcMain.handle('flow:route', async (_e, trackId: unknown) => {
+    const id = asId(trackId)
+    return id ? providers.flowRoute(id) : null
+  })
   ipcMain.handle('flow:seeds', async () => providers.flowSeeds())
   ipcMain.handle('flow:tracks', async () => providers.flowTracks())
   ipcMain.handle('flow:discoveries', async () => providers.flowDiscoveries())
@@ -219,46 +419,85 @@ export function registerIpc(): void {
   ipcMain.handle('state', async () => providers.getState())
   ipcMain.handle('library:enrich', async () => providers.enrichLibrary())
 
-  ipcMain.handle('rec:hide', async (_e, id: string) => providers.hideSection(String(id)))
+  ipcMain.handle('rec:hide', async (_e, id: unknown) => {
+    const sectionId = asId(id)
+    return sectionId ? providers.hideSection(sectionId) : providers.hiddenSections()
+  })
   ipcMain.handle('rec:hidden', async () => providers.hiddenSections())
   ipcMain.handle('rec:clear-hidden', async () => providers.clearHiddenSections())
 
-  ipcMain.handle('page:artist', async (_e, ref: { id?: string; name?: string }) => providers.artistPage(ref ?? {}))
-  ipcMain.handle('page:playlist', async (_e, id: string) => providers.playlistPage(String(id ?? '')))
-  ipcMain.handle(
-    'page:album',
-    async (_e, ref: { id?: string; title?: string; artist?: string; trackTitle?: string }) =>
-      providers.albumPage(ref ?? {})
-  )
-  ipcMain.handle('radio:artist', async (_e, ref: { id?: string; name?: string }) => providers.artistRadio(ref ?? {}))
-  ipcMain.handle('radio:more', async (_e, ref: { id?: string; name?: string }) => providers.radioMore(ref ?? {}))
-  ipcMain.handle('radio:track', async (_e, track: Track) => providers.trackSimilar(track))
+  ipcMain.handle('page:artist', async (_e, ref: unknown) => providers.artistPage(asRef(ref)))
+  ipcMain.handle('page:playlist', async (_e, id: unknown) => {
+    const playlistId = asId(id)
+    return playlistId ? providers.playlistPage(playlistId) : invalid('page:playlist: некорректный id')
+  })
+  ipcMain.handle('page:album', async (_e, ref: unknown) => providers.albumPage(asRef(ref)))
+  ipcMain.handle('radio:artist', async (_e, ref: unknown) => providers.artistRadio(asRef(ref)))
+  ipcMain.handle('radio:more', async (_e, ref: unknown) => providers.radioMore(asRef(ref)))
+  ipcMain.handle('radio:track', async (_e, track: unknown) => {
+    const clean = asTrack(track)
+    if (!clean) invalid('radio:track: некорректный трек')
+    return providers.trackSimilar(clean)
+  })
 
   // библиотека: лайки и история живут в main-процессе, UI получает готовые списки
   ipcMain.handle('library', async () => providers.getLibrary())
-  ipcMain.handle('like', async (_e, track: Track, liked: boolean) => providers.likeTrack(track, Boolean(liked)))
-  ipcMain.handle('history:add', async (_e, track: Track) => providers.addHistory(track))
+  ipcMain.handle('like', async (_e, track: unknown, liked: unknown) => {
+    const clean = asTrack(track)
+    if (!clean) return { liked: false, syncError: 'некорректный трек' }
+    return providers.likeTrack(clean, asBoolean(liked))
+  })
+  ipcMain.handle('history:add', async (_e, track: unknown) => {
+    const clean = asTrack(track)
+    if (!clean) return
+    return providers.addHistory(clean)
+  })
   ipcMain.handle('history:clear', async () => providers.clearHistory())
   ipcMain.handle('likes:import', async () => providers.importYandexLikes())
-  ipcMain.handle('likes:import-youtube', async (_e, limit?: number) =>
-    providers.importYoutubeFromYandex(Number(limit) || 20)
+  ipcMain.handle('likes:import-youtube', async (_e, limit?: unknown) =>
+    providers.importYoutubeFromYandex(asInt(limit, 1, 500) ?? 20)
   )
 
   // подмена треков на YouTube: варианты, ручной выбор и прогрев по наведению
-  ipcMain.handle('fallback:list', async (_e, track: Track) => ({
-    // закреплён ли за треком выбранный вариант — от этого зависит «вернуть оригинал»
-    pinned: providers.isPinned(track.id),
-    items: await providers.fallbackCandidates(track)
-  }))
-  ipcMain.handle('fallback:pick', async (_e, track: Track, candidate: unknown) =>
-    providers.pickFallback(track, candidate as never)
-  )
-  ipcMain.handle('fallback:unpin', async (_e, track: Track) => providers.restoreOriginal(track))
-  ipcMain.handle('releases:list', async (_e, force?: boolean) => releases.list(Boolean(force)))
-  ipcMain.handle('versions:list', async (_e, track: Track) => versions.listVersions(track))
-  ipcMain.handle('prewarm', async (_e, track: Track) => providers.prewarm(track))
-  ipcMain.handle('yandex:set', async (_e, token: string) => providers.saveYandexToken(String(token ?? '')))
-  ipcMain.handle('yandex:clear', async () => providers.clearYandexToken())
+  ipcMain.handle('fallback:list', async (_e, track: unknown) => {
+    const clean = asTrack(track)
+    if (!clean) return { pinned: false, items: [] }
+    return {
+      // закреплён ли за треком выбранный вариант — от этого зависит «вернуть оригинал»
+      pinned: providers.isPinned(clean.id),
+      items: await providers.fallbackCandidates(clean)
+    }
+  })
+  ipcMain.handle('fallback:pick', async (_e, track: unknown, candidate: unknown) => {
+    const clean = asTrack(track)
+    if (!clean) invalid('fallback:pick: некорректный трек')
+    return providers.pickFallback(clean, candidate as never)
+  })
+  ipcMain.handle('fallback:unpin', async (_e, track: unknown) => {
+    const clean = asTrack(track)
+    if (!clean) invalid('fallback:unpin: некорректный трек')
+    return providers.restoreOriginal(clean)
+  })
+  ipcMain.handle('releases:list', async (_e, force?: unknown) => releases.list(asBoolean(force)))
+  ipcMain.handle('versions:list', async (_e, track: unknown) => {
+    const clean = asTrack(track)
+    return clean ? versions.listVersions(clean) : []
+  })
+  ipcMain.handle('prewarm', async (_e, track: unknown) => {
+    const clean = asTrack(track)
+    if (!clean) return
+    return providers.prewarm(clean)
+  })
+  ipcMain.handle('yandex:set', async (e, token: unknown) => {
+    requireSender(e)
+    const clean = asString(token, 4096) ?? ''
+    if (!clean) invalid('yandex:set: пустой токен')
+    return providers.saveYandexToken(clean)
+  })
+  ipcMain.handle('yandex:clear', async (e) => {
+    requireSender(e)
+    return providers.clearYandexToken()
+  })
   ipcMain.handle('yandex:refresh', async () => {
     await providers.refreshYandex()
     return providers.getState()
@@ -270,14 +509,16 @@ export function registerIpc(): void {
   // через `new URL('https://api.music.yandex.net' + '@evil/…')`).
   const devEnabled = Boolean(process.env['ELECTRON_RENDERER_URL']) && !app.isPackaged
   if (devEnabled) {
-    ipcMain.handle('debug:fileinfo', async (_e, id: string) => providers.debugFileInfo(String(id)))
-    ipcMain.handle('debug:ym', async (_e, method: string, path: string, body?: string) => {
+    ipcMain.handle('debug:fileinfo', async (_e, id: unknown) => {
+      const trackId = asId(id)
+      return trackId ? providers.debugFileInfo(trackId) : null
+    })
+    ipcMain.handle('debug:ym', async (_e, method: unknown, path: unknown, body?: unknown) => {
       // Путь только относительный: никаких scheme/host/userinfo в нём.
-      const clean = String(path ?? '')
+      const clean = asString(path, 4000) ?? ''
       if (!clean.startsWith('/') || clean.startsWith('//') || /[\\\s]/.test(clean)) {
         return { status: 0, body: 'некорректный путь' }
       }
-      const { getYandexToken } = await import('./store')
       const token = getYandexToken()
       if (!token) return { status: 0, body: 'нет токена' }
       const url = new URL(`https://api.music.yandex.net${clean}`)
@@ -286,8 +527,8 @@ export function registerIpc(): void {
       const timer = setTimeout(() => ctrl.abort(), 10_000)
       try {
         const res = await fetch(url, {
-          method: String(method || 'GET'),
-          body: body ?? undefined,
+          method: (asString(method, 10) ?? 'GET').toUpperCase(),
+          body: asString(body, 100_000) ?? undefined,
           signal: ctrl.signal,
           headers: {
             ...(body ? { 'Content-Type': 'application/json' } : {}),
@@ -309,4 +550,46 @@ export function registerIpc(): void {
       }
     })
   }
+}
+
+/** Ссылка на страницу артиста/альбома: только строковые id и имя. */
+function asRef(value: unknown): { id?: string; name?: string; title?: string; artist?: string; trackTitle?: string } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const raw = value as Record<string, unknown>
+  const ref: { id?: string; name?: string; title?: string; artist?: string; trackTitle?: string } = {}
+  const id = asId(raw.id)
+  if (id) ref.id = id
+  const name = asString(raw.name, 300)?.trim()
+  if (name) ref.name = name
+  const title = asString(raw.title, 300)?.trim()
+  if (title) ref.title = title
+  const artist = asString(raw.artist, 300)?.trim()
+  if (artist) ref.artist = artist
+  const trackTitle = asString(raw.trackTitle, 300)?.trim()
+  if (trackTitle) ref.trackTitle = trackTitle
+  return ref
+}
+
+/** Опции «Течения»: только известные поля и разумные пределы. */
+function asFlowOptions(value: unknown): FlowOptions | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const raw = value as Record<string, unknown>
+  const options: FlowOptions = {}
+  // Новизна «Течения» живёт в шкале 0…100 (см. flow.weightsFor/applyNovelty),
+  // поэтому верхняя граница именно 100, а не 1.
+  const novelty = asNumber(raw.novelty, 0, 100)
+  if (novelty !== null) options.novelty = novelty
+  const strings = (input: unknown): string[] =>
+    Array.isArray(input) ? input.map((item) => asString(item, 200)).filter((item): item is string => Boolean(item)).slice(0, 50) : []
+  const includeSeeds = strings(raw.includeSeeds)
+  if (includeSeeds.length) options.includeSeeds = includeSeeds
+  const excludeSeeds = strings(raw.excludeSeeds)
+  if (excludeSeeds.length) options.excludeSeeds = excludeSeeds
+  const startArtists = strings(raw.startArtists)
+  if (startArtists.length) options.startArtists = startArtists
+  const startTracks = asTracks(raw.startTracks, 50)
+  if (startTracks.length) options.startTracks = startTracks
+  const sourceTitle = asString(raw.sourceTitle, 300)?.trim()
+  if (sourceTitle) options.sourceTitle = sourceTitle
+  return options
 }

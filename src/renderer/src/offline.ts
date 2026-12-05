@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import type { OfflineEntry, OfflineProgress, Track } from '../../shared/types'
 import { notify } from './notify'
+import { initDownloads } from './downloads'
 
 export interface OfflineState {
   ready: boolean
@@ -66,23 +67,51 @@ export function refreshOffline(): Promise<void> {
   return loading
 }
 
-// прогресс приходит из main даже если список треков ещё не открывали
-window.undertow.onOfflineProgress((p) => {
-  const progress = { ...state.progress }
-  if (p.status === 'error') {
-    delete progress[p.id]
-    emit({ ...state, progress, error: p.error ?? 'Не удалось сохранить трек' })
-    return
-  }
-  if (p.status === 'done') {
-    delete progress[p.id]
+let inited = false
+
+/**
+ * Подписка на прогресс офлайна и первичная загрузка списка.
+ * Раньше это выполнялось на импорте модуля и никогда не снималось.
+ */
+function initOffline(): () => void {
+  if (inited) return () => undefined
+  inited = true
+  // прогресс приходит из main даже если список треков ещё не открывали
+  const off = window.undertow.onOfflineProgress((p) => {
+    const progress = { ...state.progress }
+    if (p.status === 'error') {
+      delete progress[p.id]
+      emit({ ...state, progress, error: p.error ?? 'Не удалось сохранить трек' })
+      return
+    }
+    if (p.status === 'done') {
+      delete progress[p.id]
+      emit({ ...state, progress })
+      void refreshOffline()
+      return
+    }
+    progress[p.id] = p
     emit({ ...state, progress })
-    void refreshOffline()
-    return
+  })
+  void refreshOffline()
+  return () => {
+    inited = false
+    off()
   }
-  progress[p.id] = p
-  emit({ ...state, progress })
-})
+}
+
+/**
+ * Идемпотентная инициализация внешних сторов рендерера (downloads + offline).
+ * Возвращает teardown — для HMR и аккуратного демонтажа.
+ */
+export function initStores(): () => void {
+  const offDownloads = initDownloads()
+  const offOffline = initOffline()
+  return () => {
+    offDownloads()
+    offOffline()
+  }
+}
 
 /** Сохраняет трек локально. Бросает ошибку, чтобы вызывающий показал её в тосте. */
 export async function saveTrack(track: Track): Promise<OfflineEntry> {
@@ -131,5 +160,3 @@ export function fmtBytes(bytes: number): string {
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ГБ`
 }
-
-void refreshOffline()

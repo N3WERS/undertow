@@ -7,7 +7,8 @@
  */
 import { createHash, createHmac } from 'node:crypto'
 import type { BrowsePage, ResolvedStream, Section, Track } from '../../shared/types'
-import { ErrorCodes, ProviderError } from '../errors'
+import { ErrorCodes, ProviderError, isYandexAuthError } from '../errors'
+import { log } from '../log'
 import { LruCache } from '../../shared/lru'
 
 const API = 'https://api.music.yandex.net'
@@ -26,54 +27,198 @@ function headers(token: string): Record<string, string> {
   }
 }
 
-/** 4.6: единый внятный текст для таймаута, иначе fetch отдаёт голый AbortError. */
-function withTimeout(error: unknown, path: string): Error {
-  if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-    return new Error(`Яндекс API не ответил за 15 с (${path})`)
-  }
-  return error instanceof Error ? error : new Error(String(error))
-}
+/* ---------------------------- HTTP-слой (S3) ------------------------------ *
+ * S3: раньше каждый запрос был одним `fetch` без повторов и проверки
+ * Content-Type, а ошибки печатались обрывками («Яндекс API  на »). Здесь:
+ *  - общий дедлайн всей операции (~8–15 с), а не только отдельного fetch;
+ *  - повтор ТОЛЬКО для 429/5xx/сетевых ошибок с backoff 300→1200 мс + jitter;
+ *  - уважение Retry-After, если сервер его прислал;
+ *  - HTML-заглушка — отдельная ошибка HTML (прокси/captive portal), не «не JSON»;
+ *  - нормальный текст со статусом и путём, чтобы по нему можно было что-то понять.
+ * ------------------------------------------------------------------------- */
 
-/** 4.6: единый потолок на запрос; каждый fetch получает свой таймаут. */
+/** Потолок на одну HTTP-попытку; каждый fetch получает собственный таймаут. */
 const API_TIMEOUT_MS = 15_000
+/** Сколько всего попыток (первая + повторы) для retry-able ошибок. */
+const MAX_ATTEMPTS = 3
+const BACKOFF_BASE_MS = 300
+const BACKOFF_MAX_MS = 1200
 
-async function call<T = unknown>(path: string, token: string, timeoutMs = API_TIMEOUT_MS): Promise<T> {
-  try {
-    const res = await fetch(`${API}${path}`, {
-      headers: headers(token),
-      signal: AbortSignal.timeout(timeoutMs)
-    })
-    if (res.status === 401) throw new Error('Токен Яндекса не принят (401) — проверь, что скопирован целиком')
-    if (!res.ok) throw new Error(`Яндекс API  на `)
-    return (await res.json()) as T
-  } catch (e) {
-    throw withTimeout(e, path)
+/** Таймаут + внешний сигнал отмены в одном AbortSignal с ручной очисткой таймера. */
+function combineSignal(external: AbortSignal | undefined, timeoutMs: number): { signal: AbortSignal; dispose: () => void } {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), Math.max(100, timeoutMs))
+  const onAbort = (): void => ctrl.abort()
+  if (external?.aborted) ctrl.abort()
+  else external?.addEventListener('abort', onAbort, { once: true })
+  return {
+    signal: ctrl.signal,
+    dispose: () => {
+      clearTimeout(timer)
+      external?.removeEventListener('abort', onAbort)
+    }
   }
 }
 
-async function post<T = unknown>(path: string, token: string, timeoutMs = API_TIMEOUT_MS): Promise<T> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)))
+}
+
+function backoffMs(attempt: number): number {
+  const base = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** attempt)
+  // jitter, чтобы несколько параллельных запросов не били сервер одновременно
+  return base + Math.floor(Math.random() * 150)
+}
+
+/** Retry-After бывает в секундах или в виде HTTP-даты. */
+function parseRetryAfter(raw: string | null): number | null {
+  if (!raw) return null
+  const seconds = Number(raw)
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000
+  const date = Date.parse(raw)
+  if (Number.isFinite(date)) return Math.max(0, date - Date.now())
+  return null
+}
+
+/** 429/5xx — единственные статусы, которые имеет смысл повторять. */
+export function isRetryableStatus(status: number): boolean {
+  return status === 429 || status === 408 || status >= 500
+}
+
+/** Отличаем сетевую ошибку/таймаут от прочих: только их повторяем. */
+function isNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return true
+  return /fetch failed|network|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket/i.test(error.message)
+}
+
+function looksLikeHtml(text: string): boolean {
+  const head = text.trimStart().slice(0, 200).toLowerCase()
+  return head.startsWith('<!doctype') || head.startsWith('<html') || head.includes('<body')
+}
+
+/** Тело ошибки сервера: сервер охотно объясняет, что не так. */
+async function errorDetail(res: Response): Promise<string> {
   try {
-    const res = await fetch(`${API}${path}`, {
-      method: 'POST',
-      headers: headers(token),
-      signal: AbortSignal.timeout(timeoutMs)
-    })
-    if (res.status === 401) throw new Error('Токен Яндекса не принят (401)')
-    if (!res.ok) {
-      // сервер охотно объясняет, что не так — вытаскиваем message
-      let detail = ''
-      try {
-        const body = (await res.json()) as { error?: { message?: string } }
-        detail = body?.error?.message ?? ''
-      } catch {
-        // тело не JSON
-      }
-      throw new Error(`Яндекс API  на ` + (detail ? `: ` : ''))
+    const text = await res.text()
+    if (!text) return ''
+    try {
+      const body = JSON.parse(text) as { error?: { message?: string }; message?: string }
+      const message = body.error?.message ?? body.message
+      if (message) return `: ${String(message).slice(0, 200)}`
+    } catch {
+      /* тело не JSON — показываем хвост как есть (обрезанный) */
     }
-    return (await res.json()) as T
-  } catch (e) {
-    throw withTimeout(e, path)
+    return `: ${text.trim().slice(0, 120)}`
+  } catch {
+    return ''
   }
+}
+
+interface RequestOptions {
+  method?: 'GET' | 'POST'
+  /** Таймаут одной попытки. */
+  timeoutMs?: number
+  /** Общий дедлайн операции с повторами. */
+  deadlineMs?: number
+  signal?: AbortSignal
+}
+
+async function request<T = unknown>(path: string, token: string, opts: RequestOptions = {}): Promise<T> {
+  const method = opts.method ?? 'GET'
+  const timeoutMs = opts.timeoutMs ?? API_TIMEOUT_MS
+  const deadlineMs = opts.deadlineMs ?? Math.max(8_000, Math.min(timeoutMs, API_TIMEOUT_MS))
+  const deadlineAt = Date.now() + deadlineMs
+  let lastError: unknown = null
+
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    if (opts.signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'Запрос к Яндексу отменён')
+    const remaining = deadlineAt - Date.now()
+    if (remaining <= 0) break
+    let res: Response
+    const combo = combineSignal(opts.signal, Math.min(timeoutMs, remaining))
+    try {
+      res = await fetch(`${API}${path}`, {
+        method,
+        headers: headers(token),
+        signal: combo.signal
+      })
+    } catch (e) {
+      combo.dispose()
+      if (opts.signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'Запрос к Яндексу отменён')
+      if (!isNetworkError(e)) throw e instanceof Error ? e : new Error(String(e))
+      lastError = new ProviderError(
+        ErrorCodes.NETWORK,
+        e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
+          ? `Яндекс API не ответил за ${Math.round(timeoutMs / 1000)} с (${path})`
+          : `Яндекс API недоступен: ${e instanceof Error ? e.message : String(e)} (${path})`
+      )
+      if (attempt >= MAX_ATTEMPTS - 1) break
+      const wait = Math.min(backoffMs(attempt), Math.max(0, deadlineAt - Date.now()))
+      log('[yandex] повтор после сетевой ошибки', path, `attempt=${attempt + 1}`, `wait=${wait}ms`)
+      await sleep(wait)
+      continue
+    }
+    combo.dispose()
+
+    if (res.status === 401) {
+      throw new ProviderError(ErrorCodes.AUTH, `Яндекс не принял токен (401) на ${path}`, 401)
+    }
+    if (res.status === 403) {
+      throw new ProviderError(ErrorCodes.FORBIDDEN, `Яндекс отказал в доступе (403) на ${path}`, 403)
+    }
+    if (isRetryableStatus(res.status)) {
+      const retryAfter = parseRetryAfter(res.headers.get('retry-after'))
+      const retryable =
+        new ProviderError(
+          res.status === 429 ? ErrorCodes.RATE_LIMIT : ErrorCodes.NETWORK,
+          res.status === 429
+            ? `Яндекс ограничил запросы (429) на ${path}`
+            : `Яндекс API ответил ${res.status} на ${path}`,
+          res.status
+        )
+      lastError = retryable
+      if (attempt >= MAX_ATTEMPTS - 1) break
+      const wait = Math.max(0, Math.min(retryAfter ?? backoffMs(attempt), deadlineAt - Date.now()))
+      log('[yandex] повтор', res.status, path, `attempt=${attempt + 1}`, `wait=${wait}ms`)
+      await sleep(wait)
+      continue
+    }
+    if (!res.ok) {
+      const detail = await errorDetail(res)
+      const code = res.status === 404 || res.status === 410 ? ErrorCodes.NOT_FOUND : ErrorCodes.NETWORK
+      throw new ProviderError(code, `Яндекс API ${res.status} на ${path}${detail}`, res.status)
+    }
+
+    // S3: HTML-заглушка вместо JSON — отдельная, понятная ошибка.
+    const contentType = res.headers.get('content-type') ?? ''
+    const text = await res.text()
+    if (looksLikeHtml(text) || (contentType && !/json/i.test(contentType))) {
+      throw new ProviderError(
+        ErrorCodes.HTML,
+        `Яндекс вернул страницу вместо JSON (${res.status}, ${contentType || 'без типа'}) на ${path}`,
+        res.status
+      )
+    }
+    try {
+      return JSON.parse(text) as T
+    } catch {
+      throw new ProviderError(ErrorCodes.HTML, `Яндекс вернул не JSON (${res.status}) на ${path}`, res.status)
+    }
+  }
+
+  if (lastError instanceof Error) throw lastError
+  throw new ProviderError(ErrorCodes.NETWORK, `Яндекс API не ответил вовремя (${path})`)
+}
+
+/** GET-обёртка: сохраняем прежнюю сигнатуру `call(path, token, timeoutMs)`. */
+function call<T = unknown>(path: string, token: string, timeoutMs = API_TIMEOUT_MS, signal?: AbortSignal): Promise<T> {
+  return request<T>(path, token, { timeoutMs, signal })
+}
+
+/** POST-обёртка для лайков; тело серверу не нужно — всё в query. */
+function post<T = unknown>(path: string, token: string, timeoutMs = API_TIMEOUT_MS, signal?: AbortSignal): Promise<T> {
+  return request<T>(path, token, { method: 'POST', timeoutMs, signal })
 }
 
 /* ------------------------------- аккаунт -------------------------------- */
@@ -114,8 +259,10 @@ export async function accountStatus(token: string): Promise<YandexAccount> {
   const subscription = (findKey(result, 'subscription') ?? {}) as Record<string, unknown>
 
   const plusFlag = plusNode?.hasPlus === true
-  // В dev полезно видеть, что именно ответил сервер: /account/status менялся не раз
-  console.log('[yandex] account/status:', JSON.stringify(result).slice(0, 700))
+  // S16: в лог попадают только флаги, без логина/displayName и сырого JSON.
+  // Раньше сюда шёл `console.log(JSON.stringify(result))` в обход редактора
+  // секретов в log.ts, и персональные данные могли осесть в логе/скриншотах.
+  log('[yandex] account/status', `hasPlus=${plusFlag}`, `uid=${typeof account?.uid === 'number' ? account.uid : 'нет'}`)
   // Плюс может быть активен, даже если hasPlus не пришёл: смотрим на список подписок
   const subs = Array.isArray(subscription?.subscriptions) ? (subscription.subscriptions as { active?: boolean }[]) : []
   const activeSub = subs.some((s) => s?.active === true)
@@ -190,10 +337,12 @@ function mapTrack(t: YmTrack): Track | null {
 
 /* -------------------------------- поиск ---------------------------------- */
 
-export async function search(token: string, query: string, limit = 24): Promise<Track[]> {
+export async function search(token: string, query: string, limit = 24, signal?: AbortSignal): Promise<Track[]> {
   const data = await call<{ result?: { tracks?: { results?: YmTrack[] } } }>(
     `/search?text=${encodeURIComponent(query)}&type=all&page=0&nocorrect=false`,
-    token
+    token,
+    API_TIMEOUT_MS,
+    signal
   )
   const results = data.result?.tracks?.results ?? []
   return results
@@ -276,11 +425,13 @@ export async function home(token: string): Promise<Section[]> {
 }
 
 /** Список всех доступных для аккаунта вариантов трека (старый XML-путь). */
-export async function downloadInfoList(token: string, trackId: string): Promise<DownloadInfo[]> {
+export async function downloadInfoList(token: string, trackId: string, signal?: AbortSignal): Promise<DownloadInfo[]> {
   const id = trackId.replace(/^ym:/, '')
   const info = await call<{ result?: DownloadInfo[] | { downloadInfo?: DownloadInfo } }>(
     `/tracks/${id}/download-info`,
-    token
+    token,
+    API_TIMEOUT_MS,
+    signal
   )
   const raw = info.result
   return Array.isArray(raw) ? raw : raw?.downloadInfo ? [raw.downloadInfo] : []
@@ -303,10 +454,6 @@ export interface FileInfoResult {
   key?: string
 }
 
-/**
- * Запрос lossless-файла. Подпись считается как hmac_sha256(secret, ts+trackId+quality+codecs+transports),
- * где codecs и transports склеены без запятых — так это устроено на сервере.
- */
 export interface FileInfoOptions {
   quality?: string
   codecs?: string[]
@@ -317,7 +464,12 @@ export interface FileInfoOptions {
  * Запрос lossless-файла. Подпись считается как hmac_sha256(secret, ts+trackId+quality+codecs+transports),
  * где codecs и transports склеены без запятых — так это устроено на сервере.
  */
-export async function fileInfo(token: string, trackId: string, opts: FileInfoOptions = {}): Promise<FileInfoResult | null> {
+export async function fileInfo(
+  token: string,
+  trackId: string,
+  opts: FileInfoOptions = {},
+  signal?: AbortSignal
+): Promise<FileInfoResult | null> {
   const id = trackId.replace(/^ym:/, '')
   const quality = opts.quality ?? 'lossless'
   const codecs = opts.codecs ?? ['flac', 'aac', 'he-aac', 'mp3']
@@ -336,7 +488,8 @@ export async function fileInfo(token: string, trackId: string, opts: FileInfoOpt
   const data = await call<{ result?: { downloadInfo?: FileInfoResult } | FileInfoResult }>(
     `/get-file-info?${qs.toString()}`,
     token,
-    20000
+    20000,
+    signal
   )
   const result = data.result as { downloadInfo?: FileInfoResult } | FileInfoResult | undefined
   if (!result) return null
@@ -353,37 +506,53 @@ export async function fileInfo(token: string, trackId: string, opts: FileInfoOpt
 let losslessMisses = 0
 export type LosslessStatus = 'unknown' | 'available' | 'unavailable'
 let losslessStatus: LosslessStatus = 'unknown'
+/** FLAC приходит как encraw: нужен decrypt-прокси. Не считаем это «нет FLAC». */
+let losslessEncraw = false
 
 export function getLosslessStatus(): LosslessStatus {
   return losslessStatus
 }
 
-async function tryLossless(token: string, trackId: string): Promise<ResolvedStream | null> {
+/**
+ * S17: сброс статуса при смене токена/аккаунта. Раньше `unavailable` был
+ * «липким» до перезапуска: после смены аккаунта на FLAC-тариф качество больше
+ * не поднималось. Вызывается из providers/index при set/clear токена.
+ */
+export function resetLossless(): void {
+  losslessMisses = 0
+  losslessStatus = 'unknown'
+  losslessEncraw = false
+}
+
+async function tryLossless(token: string, trackId: string, signal?: AbortSignal): Promise<ResolvedStream | null> {
   if (losslessStatus === 'unavailable') return null
   try {
-    const fi = await fileInfo(token, trackId, { quality: 'lossless', codecs: ['flac'], transports: ['raw'] })
+    const fi = await fileInfo(token, trackId, { quality: 'lossless', codecs: ['flac'], transports: ['raw', 'encraw'] }, signal)
     if (fi?.codec === 'flac' && fi.url && fi.transport === 'raw') {
       losslessStatus = 'available'
       return { url: fi.url, mime: 'audio/flac', bitrateKbps: fi.bitrate ?? 1411, ttlMs: CACHE_TTL }
     }
     if (fi?.codec === 'flac' && fi.transport === 'encraw') {
-      // FLAC есть, но зашифрован: понадобится локальный расшифровывающий прокси
-      console.log('[yandex] lossless приходит как encraw — нужен decrypt-прокси, пока играем mp3')
+      // FLAC есть, но зашифрован: понадобится локальный расшифровывающий прокси.
+      // S17: это НЕ промах — раньше encraw увеличивал losslessMisses и после
+      // трёх треков навсегда выключал lossless до перезапуска.
+      if (!losslessEncraw) {
+        losslessEncraw = true
+        log('[yandex] lossless приходит как encraw — нужен decrypt-прокси, пока играем mp3')
+      }
+      return null
     }
     losslessMisses += 1
     if (losslessMisses >= 3) losslessStatus = 'unavailable'
     return null
   } catch (error) {
+    if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'Запрос к Яндексу отменён')
     // 4.6: сеть/таймаут — это НЕ «у аккаунта нет lossless». Раньше после трёх
     // сетевых ошибок статус навсегда становился unavailable и приложение
     // больше не пробовало FLAC до перезапуска.
-    logYandex('lossless: сетевая ошибка, статус не меняю', trackId, describeError(error))
+    log('[yandex] lossless: сетевая ошибка, статус не меняю', trackId, describeError(error))
     return null
   }
-}
-
-function logYandex(...parts: unknown[]): void {
-  console.log('[yandex]', ...parts.map((p) => (typeof p === 'string' ? p : String(p))))
 }
 
 function describeError(error: unknown): string {
@@ -427,11 +596,22 @@ function isStaleStatus(code: number): boolean {
 }
 
 /** XML download-info с таймаутом: без него зависший CDN вешал resolve навсегда. */
-async function downloadInfoXml(url: string): Promise<string> {
-  const res = await fetch(url, { signal: AbortSignal.timeout(15_000) })
-  if (isStaleStatus(res.status)) throw new StaleLinkError(res.status)
-  if (!res.ok) throw new Error(`download-info ${res.status}`)
-  return res.text()
+async function downloadInfoXml(url: string, signal?: AbortSignal): Promise<string> {
+  const combo = combineSignal(signal, 15_000)
+  try {
+    const res = await fetch(url, { signal: combo.signal })
+    if (isStaleStatus(res.status)) throw new StaleLinkError(res.status)
+    if (!res.ok) throw new ProviderError(ErrorCodes.NETWORK, `download-info ${res.status}`, res.status)
+    return await res.text()
+  } catch (e) {
+    if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'Запрос к Яндексу отменён')
+    if (isNetworkError(e)) {
+      throw new ProviderError(ErrorCodes.NETWORK, `CDN Яндекса не ответил: ${e instanceof Error ? e.message : String(e)}`)
+    }
+    throw e
+  } finally {
+    combo.dispose()
+  }
 }
 
 interface SignedInfo {
@@ -449,10 +629,11 @@ interface SignedInfo {
  * успела протухнуть между запросами, второй заход получит свежую ссылку, а не
  * ошибку для пользователя (4.6).
  */
-async function signedDownloadInfo(token: string, trackId: string): Promise<SignedInfo> {
+async function signedDownloadInfo(token: string, trackId: string, signal?: AbortSignal): Promise<SignedInfo> {
   let lastError: unknown = null
   for (let attempt = 0; attempt < 2; attempt++) {
-    const list = await downloadInfoList(token, trackId)
+    if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'Запрос к Яндексу отменён')
+    const list = await downloadInfoList(token, trackId, signal)
     const usable = list.filter((d) => !d.preview && d.downloadInfoUrl)
     if (!usable.length) {
       throw new ProviderError(ErrorCodes.YANDEX_PREVIEW, 'Яндекс отдал только превью — похоже, Плюс не активен')
@@ -460,38 +641,38 @@ async function signedDownloadInfo(token: string, trackId: string): Promise<Signe
     const best = usable.sort((a, b) => (b.bitrateInKbps ?? 0) - (a.bitrateInKbps ?? 0))[0]
     const url = best.downloadInfoUrl as string
     try {
-      let xml = await downloadInfoXml(url)
+      let xml = await downloadInfoXml(url, signal)
       let host = xmlField(xml, 'host')
       let path = xmlField(xml, 'path')
       let ts = xmlField(xml, 'ts')
       let s = xmlField(xml, 's')
       if (!host || !path || !ts || !s) {
         // Раз-два XML приходит неполным — один честный пере-запрос.
-        xml = await downloadInfoXml(url)
+        xml = await downloadInfoXml(url, signal)
         host = xmlField(xml, 'host')
         path = xmlField(xml, 'path')
         ts = xmlField(xml, 'ts')
         s = xmlField(xml, 's')
       }
-      if (!host || !path || !ts || !s) throw new Error('Не разобрал download-info от Яндекса')
+      if (!host || !path || !ts || !s) throw new ProviderError(ErrorCodes.PARSER, 'Не разобрал download-info от Яндекса')
       return { host, path, ts, s, codec: best.codec, bitrateKbps: best.bitrateInKbps }
     } catch (error) {
       lastError = error
       if (!(error instanceof StaleLinkError)) throw error
-      logYandex('download-info протух, пере-запрашиваю список', trackId, error.status)
+      log('[yandex] download-info протух, пере-запрашиваю список', trackId, error.status)
     }
   }
-  throw lastError instanceof Error ? lastError : new Error('Не удалось подписать download-info от Яндекса')
+  throw lastError instanceof Error ? lastError : new ProviderError(ErrorCodes.NETWORK, 'Не удалось подписать download-info от Яндекса')
 }
 
-async function resolveStreamInner(token: string, trackId: string): Promise<ResolvedStream> {
-  const lossless = await tryLossless(token, trackId)
+async function resolveStreamInner(token: string, trackId: string, signal?: AbortSignal): Promise<ResolvedStream> {
+  const lossless = await tryLossless(token, trackId, signal)
   if (lossless) {
     streamCache.set(trackId, lossless, CACHE_TTL)
     return lossless
   }
 
-  const info = await signedDownloadInfo(token, trackId)
+  const info = await signedDownloadInfo(token, trackId, signal)
   const sign = createHash('md5').update(SIGN_SALT + info.path.slice(1) + info.s).digest('hex')
   const stream: ResolvedStream = {
     url: `https://${info.host}/get-mp3/${sign}/${info.ts}${info.path}`,
@@ -503,12 +684,17 @@ async function resolveStreamInner(token: string, trackId: string): Promise<Resol
   return stream
 }
 
-export async function resolveStream(token: string, trackId: string): Promise<ResolvedStream> {
+/**
+ * S4: необязательный `signal` позволяет отменить резолв при смене трека.
+ * Публичная сигнатура совместима: новые параметры необязательные.
+ */
+export async function resolveStream(token: string, trackId: string, signal?: AbortSignal): Promise<ResolvedStream> {
+  if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'Запрос к Яндексу отменён')
   const cached = streamCache.get(trackId)
   if (cached) return cached
   const pending = resolving.get(trackId)
   if (pending) return pending
-  const job = resolveStreamInner(token, trackId).finally(() => resolving.delete(trackId))
+  const job = resolveStreamInner(token, trackId, signal).finally(() => resolving.delete(trackId))
   resolving.set(trackId, job)
   return job
 }
@@ -603,6 +789,15 @@ export async function tracksMeta(token: string, ids: string[]): Promise<TrackMet
 
 /* --------------------- артисты и альбомы (для подборок) ------------------- */
 
+/**
+ * S12: короткий кэш треков/похожих артистов. Старт радио (`radio.ts`) и
+ * страница артиста (`artistPage`) запрашивают одни и те же данные с разными
+ * лимитами; без кэша это два одинаковых сетевых запроса подряд.
+ */
+const ARTIST_CACHE_TTL = 60_000
+const artistTracksCache = new LruCache<Track[]>({ max: 80, ttlMs: ARTIST_CACHE_TTL })
+const similarArtistsCache = new LruCache<{ id: string; name: string }[]>({ max: 80, ttlMs: ARTIST_CACHE_TTL })
+
 /** Треки исполнителя. `/artists/{id}/tracks` отдаёт популярные сверху. */
 export async function artistTracks(
   token: string,
@@ -610,14 +805,19 @@ export async function artistTracks(
   limit = 50,
   page = 0
 ): Promise<Track[]> {
+  const key = `${artistId}|${page}`
+  const cached = artistTracksCache.get(key)
+  if (cached && cached.length >= limit) return cached.slice(0, limit)
   const data = await call<{ result?: { tracks?: YmTrack[] } }>(
     `/artists/${artistId}/tracks?page=${page}&page-size=${limit}`,
     token,
     20000
   )
-  return (data.result?.tracks ?? [])
+  const tracks = (data.result?.tracks ?? [])
     .map(mapTrack)
     .filter((t): t is Track => t !== null)
+  artistTracksCache.set(key, tracks)
+  return tracks.slice(0, limit)
 }
 
 /** Все треки альбома (сборники разбиты на volumes). */
@@ -735,11 +935,18 @@ interface YmArtistInfo {
 }
 
 export async function artistPage(token: string, artistId: string): Promise<BrowsePage> {
+  // S5: 401/403 не глотаем — провайдерный слой должен погасить токен, а не
+  // показать пустую страницу «Артист» с молчаливой деградацией.
+  const keep = <T>(p: Promise<T>, fallback: T): Promise<T> =>
+    p.catch((e: unknown) => {
+      if (isYandexAuthError(e)) throw e
+      return fallback
+    })
   const [info, tracks, albums, related] = await Promise.all([
     call<{ result?: { artist?: YmArtistInfo } }>(`/artists/${artistId}`, token, 15000).catch(() => null),
-    artistTracks(token, artistId, 60).catch(() => [] as Track[]),
-    artistAlbums(token, artistId, 12).catch(() => []),
-    similarArtists(token, artistId, 12).catch(() => [])
+    keep(artistTracks(token, artistId, 60), [] as Track[]),
+    keep(artistAlbums(token, artistId, 12), []),
+    keep(similarArtists(token, artistId, 12), [])
   ])
   const artist = info?.result?.artist
   const name = artist?.name ?? tracks[0]?.artist ?? 'Артист'
@@ -787,12 +994,17 @@ export async function similarArtists(
   artistId: string,
   limit = 12
 ): Promise<{ id: string; name: string }[]> {
+  const key = artistId
+  const cached = similarArtistsCache.get(key)
+  if (cached && cached.length >= limit) return cached.slice(0, limit)
   const data = await call<{
     result?: { similarArtists?: { id?: number | string; name?: string }[] }
   }>(`/artists/${artistId}/similar?limit=${limit}`, token, 20000)
-  return (data.result?.similarArtists ?? [])
+  const list = (data.result?.similarArtists ?? [])
     .filter((a) => a.id && a.name)
     .map((a) => ({ id: String(a.id), name: a.name as string }))
+  similarArtistsCache.set(key, list)
+  return list.slice(0, limit)
 }
 
 /** Русское склонение по числу: 1 трек, 2 трека, 5 треков. */

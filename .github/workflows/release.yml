@@ -6,51 +6,128 @@ on:
       - 'v*'
   workflow_dispatch:
 
+# Один релиз на тег: повторный пуш/диспатч не должен запускать два установщика
+# и две публикации одновременно (F19). Не отменяем уже идущий релиз — иначе можно
+# получить наполовину опубликованный GitHub Release.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# По умолчанию — только чтение. Право contents: write выдаётся отдельному job'у
+# публикации, а не всей сборке (F11): скомпрометированная зависимость в шаге
+# сборки не должна уметь пушить в репозиторий.
 permissions:
-  contents: write
+  contents: read
+
+env:
+  NODE_VERSION: '22'
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  verify:
+    name: Проверить тег и версию
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # токен не должен оставаться в .git/config сборки (F11)
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ env.NODE_VERSION }}
+
+      # F02: тег vX.Y.Z обязан совпадать с version в package.json, иначе
+      # latest.yml уедет вперёд/назад и клиенты не увидят обновление.
+      - name: Сверить тег с версией в package.json
+        if: startsWith(github.ref, 'refs/tags/')
+        run: node --experimental-strip-types scripts/verify-release.ts --tag "$GITHUB_REF_NAME"
+
+  build:
+    name: Собрать и подписать (Windows)
+    needs: verify
+    runs-on: windows-latest
+    # environment даёт ручное подтверждение (если настроено в репозитории) и
+    # ограничивает доступ к секретам сертификата (F11).
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
+      # --ignore-scripts отключён намеренно: без lifecycle-скриптов npm не
+      # установит бинарник electron, и упаковка может упасть. Надёжность сборки
+      # здесь важнее ужесточения supply chain.
       - name: Установить зависимости
         run: npm ci
 
-      # tsconfig.json — только references: --noEmit по нему ничего не проверяет,
-      # поэтому типы проверяются проектным tsc -b (той же командой, что в npm run build).
       - name: Проверить типы, линт и тесты
         run: npm run check
 
-      - name: Проверить, что манифест бинарей zapret совпадает с файлами
+      # F09: манифест бинарей обхода DPI пересобирается из актуальных файлов и
+      # сверяется с закреплёнными SHA-256 сторонних бинарей (scripts/zapret-pinned.json).
+      # Раньше здесь был `git diff`, который ломался из-за недетерминированной
+      # пересборки helper'а при каждом релизе.
+      - name: Собрать helper'ы и проверить манифест zapret
         run: |
+          npm run build:helper
           npm run zapret:manifest
-          git diff --exit-code -- resources/zapret/manifest.json
 
-      # Подпись включается секретами CSC_LINK (base64/путь к .pfx) и CSC_KEY_PASSWORD.
-      # Пока сертификата нет, релиз собирается неподписанным и об этом пишется
-      # предупреждение в лог: публикация не блокируется. Когда сертификат появится,
-      # шаги ниже сами включат подпись и строгую проверку фида обновлений.
+      # F01 (по желанию владельца): подпись НЕ требуется. Если сертификата нет —
+      # собираем и публикуем неподписанный установщик (SmartScreen предупредит).
+      # Если сертификат есть — он подставится в CSC_LINK, а проверка подписи
+      # обновлений включится автоматически (publisherName попадёт в app-update.yml).
+      - name: Проверить наличие сертификата подписи
+        shell: pwsh
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          if ($env:CSC_LINK -and $env:CSC_KEY_PASSWORD) {
+            Write-Host "Сертификат найден — установщик будет подписан."
+          } else {
+            Write-Host "::warning::Сертификата нет — установщик соберётся неподписанным. Это допустимо; проверка подписи обновлений в этом случае не выполняется."
+          }
+
       - name: Определить, будет ли сборка подписана
         id: sign
         shell: pwsh
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         run: |
           if ($env:CSC_LINK -and $env:CSC_KEY_PASSWORD) {
             Write-Host "Сертификат подписи найден — релиз будет подписан."
             "signed=true" >> $env:GITHUB_OUTPUT
           } else {
-            Write-Host "::warning::Нет CSC_LINK/CSC_KEY_PASSWORD — релиз соберётся НЕПОДПИСАННЫМ. Windows покажет предупреждение SmartScreen, а проверка подписи автообновлений у этих установок не включится."
+            Write-Host "::warning::Нет CSC_LINK/CSC_KEY_PASSWORD — сборка (workflow_dispatch) будет НЕПОДПИСАННОЙ и не публикуется."
             "signed=false" >> $env:GITHUB_OUTPUT
           }
+
+      # F01(б): publisherName в app-update.yml — то, по чему electron-updater
+      # проверяет подпись скачанного установщика. Если в секретах задан
+      # CSC_PUBLISHER_NAME (CN сертификата), явно прописываем его через
+      # electron-builder (win.signtoolOptions.publisherName). Без секрета
+      # electron-builder возьмёт CN из сертификата сам; локальная сборка без
+      # сертификата publisherName не получает и подпись апдейта не проверяет
+      # (см. README, раздел «Подпись и обновления»).
+      - name: Подставить publisherName (если задан в секретах)
+        if: steps.sign.outputs.signed == 'true'
+        shell: pwsh
         env:
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          CSC_PUBLISHER_NAME: ${{ secrets.CSC_PUBLISHER_NAME }}
+        run: |
+          if ($env:CSC_PUBLISHER_NAME) {
+            node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.build.win.signtoolOptions={...(p.build.win.signtoolOptions||{}),publisherName:process.env.CSC_PUBLISHER_NAME};fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');console.log('publisherName:',process.env.CSC_PUBLISHER_NAME)"
+          } else {
+            Write-Host "CSC_PUBLISHER_NAME не задан — publisherName будет взят из CN сертификата."
+          }
 
       - name: Собрать установщик
         run: npm run dist
@@ -60,31 +137,69 @@ jobs:
           # сертификат берём только из секретов, а не из хранилища раннера
           CSC_IDENTITY_AUTO_DISCOVERY: false
 
-      # Если подпись включена, фид обновлений обязан её требовать: иначе
-      # electron-updater молча перестанет проверять подпись скачанного установщика.
-      # Без сертификата publisherName в конфиге нет — проверку пропускаем.
-      - name: Проверить, что фид обновлений подписан по publisherName
+      # F17: в бандле рендерера APP_VERSION обязан совпадать с package.json, а
+      # latest.yml — ссылаться на установщик той же версии. Проверяется ещё раз
+      # явно (npm run dist уже включает --artifacts, дублирование дешёвое и
+      # заметное в логе).
+      - name: Проверить версии фида и бандла
+        run: npm run verify:release -- --artifacts --bundle
+
+      # F01: если подпись включена, фид обязан её требовать — иначе обновления
+      # молча перестанут проверять подпись. Требуем непустой publisherName и
+      # валидную Authenticode-подпись установщика.
+      - name: Проверить publisherName и подпись установщика
         if: steps.sign.outputs.signed == 'true'
         shell: pwsh
         run: |
-          $yml = Get-ChildItem release -Recurse -Filter app-update.yml | Select-Object -First 1
-          if (-not $yml) { Write-Error "app-update.yml не найден — обновления сломаны"; exit 1 }
-          $text = Get-Content $yml.FullName -Raw
-          # publisherName в схеме electron-builder — массив, поэтому в YAML это
-          # либо `publisherName: N3WERS`, либо блок-список `publisherName:` + `- N3WERS`.
-          $flat = $text -replace '\s+', ' '
-          if ($flat -notmatch 'publisherName: (- )?(\[ ?)?N3WERS') {
-            Write-Error "В app-update.yml нет publisherName: N3WERS — проверка подписи апдейта не сработает"
+          npm run verify:release -- --artifacts --require-publisher
+          $exe = Get-ChildItem release -Filter 'Undertow-Setup-*.exe' | Select-Object -First 1
+          if (-not $exe) { Write-Error "Установщик не найден в release/"; exit 1 }
+          $sig = Get-AuthenticodeSignature $exe.FullName
+          if ($sig.Status -ne 'Valid') {
+            Write-Error "::error::Подпись $($exe.Name) недействительна: $($sig.Status) $($sig.StatusMessage)"
             exit 1
           }
-          Write-Host "app-update.yml: $($yml.FullName)"
-          Write-Host $text
+          Write-Host "Подпись валидна: $($sig.SignerCertificate.Subject)"
+          Write-Host "app-update.yml:"
+          Get-Content release/win-unpacked/resources/app-update.yml
 
-      - name: Показать, что собралось
-        run: dir release
+      - name: Сохранить собранное как артефакт
+        uses: actions/upload-artifact@v4
+        with:
+          name: undertow-windows
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            release/Undertow-Setup-*.exe
+            release/latest.yml
+            release/*.blockmap
+
+  publish:
+    name: Опубликовать релиз
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: undertow-windows
+          path: release
+
+      - name: Проверить артефакты перед публикацией
+        run: node --experimental-strip-types scripts/verify-release.ts --tag "$GITHUB_REF_NAME" --artifacts
 
       - name: Приложить установщик и фид к релизу
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -93,11 +208,26 @@ jobs:
             release/*.blockmap
           generate_release_notes: true
 
-      # Старые установки 0.7.9 и ниже ищут обновления в undertow-releases.
-      # Одно зеркало нужно, чтобы они получили версию с новым app-update.yml
-      # и дальше перешли на основной репозиторий. Для новых версий это не нужно.
+  # Старые установки 0.7.9 и ниже ищут обновления в undertow-releases. Одно
+  # зеркало нужно, чтобы они получили версию с новым app-update.yml и дальше
+  # перешли на основной репозиторий. Для новых версий это не нужно.
+  #
+  # Отдельный job с continue-on-error (F19): падение зеркала (протух токен и т.п.)
+  # не должно красить весь релиз, потому что основной канал уже опубликован.
+  mirror:
+    name: Зеркало для старых версий (не критично)
+    needs: publish
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: undertow-windows
+          path: release
+
       - name: Зеркало фида для старых версий
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           repository: N3WERS/undertow-releases
@@ -107,10 +237,3 @@ jobs:
             release/latest.yml
             release/*.blockmap
           generate_release_notes: true
-
-      - name: Сохранить установщик как артефакт
-        uses: actions/upload-artifact@v4
-        with:
-          name: undertow-windows
-          path: release/Undertow-Setup-*.exe
-          if-no-files-found: error

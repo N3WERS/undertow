@@ -9,10 +9,22 @@
 import { app } from 'electron'
 import path from 'node:path'
 import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
+import { log } from './log'
 import { cleanTitle, firstArtist, isMatch, type MatchOptions } from '../shared/match'
 import type { Track } from './providers/types'
 import * as youtube from './providers/youtube'
 import { mergeLikes, snapshot } from './library'
+
+/**
+ * S13: флаг отмены импорта. Пользователь запускает перенос тысяч лайков —
+ * это долго; даём возможность остановить, не дожидаясь конца очереди.
+ */
+let importCancelled = false
+
+/** Останавливает текущий импорт: новые треки в очередь больше не берутся. */
+export function cancelYoutubeImport(): void {
+  importCancelled = true
+}
 
 export interface YoutubeImportResult {
   imported: number
@@ -20,6 +32,8 @@ export interface YoutubeImportResult {
   skipped: number
   remaining: number
   total: number
+  /** отмена была запрошена до завершения */
+  cancelled?: boolean
 }
 
 interface CachedHit {
@@ -90,7 +104,12 @@ function matchScore(source: Track, candidate: Track): number {
   return ok ? score.total : -1
 }
 
-async function findYoutube(track: Track): Promise<Track | null> {
+/**
+ * S13: сначала ОДИН поиск на трек, остальные формулировки — только если первый
+ * ничего не нашёл. Раньше на каждый трек уходило до трёх последовательных
+ * `ytsearch`, а при concurrency 6 это до 18 процессов yt-dlp одновременно.
+ */
+async function findYoutube(track: Track, signal?: AbortSignal): Promise<Track | null> {
   const artist = firstArtist(track.artist)
   const title = cleanTitle(track.title)
   const queries = [
@@ -105,7 +124,7 @@ async function findYoutube(track: Track): Promise<Track | null> {
   let bestScore = 0
 
   for (const query of queries) {
-    const found = await youtube.search(query, 8).catch(() => [] as Track[])
+    const found = await youtube.search(query, 8, signal).catch(() => [] as Track[])
     for (const candidate of found) {
       if (BAD_VERSION.test(candidate.title)) continue
       if (/^(youtube|topic|various artists|auto-generated)$/i.test(firstArtist(candidate.artist))) continue
@@ -115,7 +134,8 @@ async function findYoutube(track: Track): Promise<Track | null> {
         bestScore = score
       }
     }
-    if (bestScore >= 0.9) break
+    // Первый поиск дал хоть какой-то матч — дополнительные запросы не нужны.
+    if (bestScore > 0) break
   }
 
   return bestScore > 0 ? best : null
@@ -149,11 +169,15 @@ export interface ImportOptions {
 /**
  * Ищет YouTube-копии для переданных Яндекс-треков и добавляет в лайки
  * только YouTube-версии. Сами Яндекс-треки в библиотеку не попадают.
+ *
+ * S13: общий параллелизм ограничен (по умолчанию 3) — дополнительно к
+ * семафору ytdlp; прогресс пишется в лог, импорт можно отменить.
  */
 export async function importTracks(
   input: ImportEntry[],
   options: ImportOptions = {}
 ): Promise<YoutubeImportResult> {
+  importCancelled = false
   const lib = snapshot()
   const known = loadCache()
   const seen = new Set<string>()
@@ -169,8 +193,14 @@ export async function importTracks(
   const usedYt = new Set<string>()
   let searched = 0
   let skipped = 0
+  let done = 0
+  let cancelled = false
 
-  const results = await mapLimit(queue, Math.max(1, options.concurrency ?? 6), async (entry) => {
+  const results = await mapLimit(queue, Math.max(1, Math.min(3, options.concurrency ?? 3)), async (entry) => {
+    if (importCancelled) {
+      cancelled = true
+      return null
+    }
     const track = entry.track
     const cached = known[track.id]
     let found: Track | null = null
@@ -184,14 +214,19 @@ export async function importTracks(
       Date.now() - cached.at < CACHE_TTL
     ) {
       skipped += 1
+      done += 1
       return null
     } else {
       searched += 1
       found = await findYoutube(track).catch(() => null)
+      // Отрицательный результат кэшируем, чтобы не искать этот трек заново.
       known[track.id] = found
         ? { track: found, at: Date.now() }
         : { miss: true, at: Date.now(), v: MISS_VERSION }
     }
+
+    done += 1
+    if (done % 25 === 0) log('[youtube-import] прогресс', `${done}/${queue.length}`, `поисков=${searched}`)
 
     if (!found || usedYt.has(found.id)) {
       skipped += 1
@@ -205,12 +240,14 @@ export async function importTracks(
   const imported = mergeLikes(entries)
   saveCache()
 
+  const processed = Math.min(queue.length, done)
   return {
     imported,
     searched,
     skipped,
-    remaining: Math.max(0, all.length - queue.length),
-    total: input.length
+    remaining: Math.max(0, all.length - processed),
+    total: input.length,
+    cancelled: cancelled || importCancelled
   }
 }
 

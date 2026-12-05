@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import type { AlbumRef, ArtistRef, PlaylistRef, Track } from '../../../shared/types'
+import type { AlbumRef, ArtistRef, BrowsePage, PlaylistRef, Track } from '../../../shared/types'
+import { isYoutubeLink } from '../../../shared/links'
 import TrackList from './TrackList'
 import { IconPause, IconPlay, IconQueue, IconSearch, IconX } from './Icons'
+import { fmtTime } from '../format'
 
 interface Props {
   currentId: string | null
@@ -14,6 +16,8 @@ interface Props {
   onOpenArtist?: (target: { id?: string; name: string }) => void
   onOpenAlbum?: (target: { id?: string; title: string; artist?: string; trackTitle?: string }) => void
   onOpenPlaylist?: (target: { id: string; title: string }) => void
+  /** Страница, готовая к показу: пришла из `linkResolve` (ссылка из буфера). */
+  onOpenLinkPage?: (page: BrowsePage) => void
   onAddToPlaylist?: (track: Track) => void
   onSimilar?: (track: Track) => void
   onAddToQueue?: (track: Track) => void
@@ -155,6 +159,44 @@ function titleMatchesQuery(track: Track, query: string): boolean {
 
 const TYPE_LABEL: Record<string, string> = { single: 'сингл', ep: 'EP', album: 'альбом' }
 const HISTORY_KEY = 'undertow.searchHistory'
+/** Состояние экрана живёт в sessionStorage: уход и возврат не должны его терять. */
+const STATE_KEY = 'undertow.searchState'
+
+type Mode = 'all' | 'tracks' | 'albums' | 'playlists' | 'artists' | 'soundcloud'
+
+interface SearchState {
+  query: string
+  mode: Mode
+  asked: boolean
+  tracks: Track[]
+  albums: AlbumRef[]
+  artists: ArtistRef[]
+  playlists: PlaylistRef[]
+  scTracks: Track[]
+}
+
+const MODES: Mode[] = ['all', 'tracks', 'albums', 'playlists', 'artists', 'soundcloud']
+
+function readState(): Partial<SearchState> {
+  try {
+    const raw = sessionStorage.getItem(STATE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Partial<SearchState>
+    const list = <T,>(value: unknown): T[] | undefined => (Array.isArray(value) ? (value as T[]) : undefined)
+    return {
+      query: typeof parsed.query === 'string' ? parsed.query : undefined,
+      mode: parsed.mode && MODES.includes(parsed.mode) ? parsed.mode : undefined,
+      asked: typeof parsed.asked === 'boolean' ? parsed.asked : undefined,
+      tracks: list<Track>(parsed.tracks),
+      albums: list<AlbumRef>(parsed.albums),
+      artists: list<ArtistRef>(parsed.artists),
+      playlists: list<PlaylistRef>(parsed.playlists),
+      scTracks: list<Track>(parsed.scTracks)
+    }
+  } catch {
+    return {}
+  }
+}
 
 function readHistory(): string[] {
   try {
@@ -169,6 +211,12 @@ function readHistory(): string[] {
   }
 }
 
+/**
+ * Восстановленное состояние поиска: экран размонтируется при переходе в другой
+ * раздел, и без этого уже открытый запрос и результаты пропадали.
+ */
+const RESTORED = readState()
+
 export default function SearchView({
   currentId,
   playing,
@@ -182,13 +230,14 @@ export default function SearchView({
   onOpenAlbum,
   onOpenPlaylist,
   onAddToPlaylist,
-  onSimilar
+  onSimilar,
+  onOpenLinkPage
 }: Props) {
-  const [query, setQuery] = useState('')
-  const [tracks, setTracks] = useState<Track[]>([])
-  const [albums, setAlbums] = useState<AlbumRef[]>([])
-  const [artists, setArtists] = useState<ArtistRef[]>([])
-  const [playlists, setPlaylists] = useState<PlaylistRef[]>([])
+  const [query, setQuery] = useState(RESTORED.query ?? '')
+  const [tracks, setTracks] = useState<Track[]>(RESTORED.tracks ?? [])
+  const [albums, setAlbums] = useState<AlbumRef[]>(RESTORED.albums ?? [])
+  const [artists, setArtists] = useState<ArtistRef[]>(RESTORED.artists ?? [])
+  const [playlists, setPlaylists] = useState<PlaylistRef[]>(RESTORED.playlists ?? [])
   const [history, setHistory] = useState<string[]>(readHistory)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -197,15 +246,29 @@ export default function SearchView({
   const [loadingMore, setLoadingMore] = useState(false)
   const [youtubeBusy, setYoutubeBusy] = useState(false)
   const [ytOffset, setYtOffset] = useState(0)
-  const [mode, setMode] = useState<'all' | 'tracks' | 'albums' | 'playlists' | 'artists' | 'soundcloud'>('all')
-  const [scTracks, setScTracks] = useState<Track[]>([])
+  const [mode, setMode] = useState<Mode>(RESTORED.mode ?? 'all')
+  const [scTracks, setScTracks] = useState<Track[]>(RESTORED.scTracks ?? [])
   const [scBusy, setScBusy] = useState(false)
   const [scHasMore, setScHasMore] = useState(true)
   const [scMoreBusy, setScMoreBusy] = useState(false)
   const searchSeq = useRef(0)
   const inputRef = useRef<HTMLInputElement>(null)
-  const lastQuery = useRef('')
-  const [asked, setAsked] = useState(false)
+  // после восстановления экрана «показать ещё» должно продолжать прошлый запрос
+  const lastQuery = useRef(RESTORED.query ?? '')
+  const [asked, setAsked] = useState(RESTORED.asked ?? false)
+
+  // кэшируем состояние экрана (с debounce: запрос пишется на каждый символ)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const state: SearchState = { query, mode, asked, tracks, albums, artists, playlists, scTracks }
+      try {
+        sessionStorage.setItem(STATE_KEY, JSON.stringify(state))
+      } catch {
+        /* переполнение хранилища не должно ломать поиск */
+      }
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [query, mode, asked, tracks, albums, artists, playlists, scTracks])
 
   useEffect(() => {
     inputRef.current?.focus()
@@ -226,6 +289,12 @@ export default function SearchView({
   const run = async (q: string) => {
     const term = q.trim()
     if (!term) return
+    // Вставленная ссылка YouTube — не текстовый запрос: резолвим и сразу
+    // включаем трек или открываем плейлист/альбом/артиста.
+    if (isYoutubeLink(term)) {
+      await runLink(term)
+      return
+    }
     const seq = ++searchSeq.current
     setBusy(true)
     setError(null)
@@ -269,6 +338,48 @@ export default function SearchView({
       setAlbums([])
       setArtists([])
       setPlaylists([])
+    } finally {
+      if (seq === searchSeq.current) setBusy(false)
+    }
+  }
+
+  /**
+   * Ссылка из буфера: main разбирает её в трек или страницу, рендерер делает
+   * то же, что при обычном клике (включить / открыть). Ошибки (видео удалено,
+   * приватное, битая ссылка) показываем как обычную ошибку поиска.
+   */
+  const runLink = async (term: string) => {
+    const seq = ++searchSeq.current
+    setBusy(true)
+    setError(null)
+    setAsked(true)
+    lastQuery.current = term
+    setVisibleCount(20)
+    setHasMore(false)
+    setYoutubeBusy(false)
+    setScBusy(false)
+    setScHasMore(false)
+    setScTracks([])
+    setMode('all')
+    setTracks([])
+    setAlbums([])
+    setArtists([])
+    setPlaylists([])
+    try {
+      const target = await window.undertow.resolveLink(term)
+      if (seq !== searchSeq.current) return
+      if (target.kind === 'track') {
+        setTracks([target.track])
+        onPlay(target.track, [target.track])
+      } else {
+        onOpenLinkPage?.(target.page)
+      }
+    } catch (e) {
+      if (seq !== searchSeq.current) return
+      // Electron оборачивает ошибку main в «Error invoking remote method '…'» —
+      // пользователю нужен только сам текст.
+      const message = e instanceof Error ? e.message : String(e)
+      setError(message.replace(/^Error invoking remote method '[^']+':\s*(?:ProviderError:\s*)?/, ''))
     } finally {
       if (seq === searchSeq.current) setBusy(false)
     }
@@ -454,12 +565,19 @@ export default function SearchView({
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Трек, исполнитель, альбом…"
+            placeholder="Трек, исполнитель, альбом или ссылка YouTube…"
             spellCheck={false}
           />
           <span className="kbd">Enter</span>
         </label>
       </form>
+
+      {isYoutubeLink(query) && (
+        <div className="search-link-hint">
+          <IconPlay width={12} height={12} />
+          Похоже на ссылку YouTube — нажми Enter, чтобы включить или открыть
+        </div>
+      )}
 
       {history.length > 0 && (
         <div className="search-history">
@@ -502,7 +620,7 @@ export default function SearchView({
 
       {error && !scTracks.length && (
         <div className="empty">
-          <b>Нет результатов</b>
+          <b>{isYoutubeLink(lastQuery.current) ? 'Не удалось открыть ссылку' : 'Нет результатов'}</b>
           {error}
         </div>
       )}
@@ -689,9 +807,7 @@ export default function SearchView({
                     <i>{t.artist}</i>
                   </span>
                   <span className="sc-badge">SC</span>
-                  <span className="sc-duration">
-                    {t.durationSec ? `${Math.floor(t.durationSec / 60)}:${String(t.durationSec % 60).padStart(2, '0')}` : ''}
-                  </span>
+                  <span className="sc-duration">{t.durationSec ? fmtTime(t.durationSec) : ''}</span>
                   <span className="sc-play">
                     {on && playing ? <IconPause width={13} height={13} /> : <IconPlay width={13} height={13} />}
                   </span>

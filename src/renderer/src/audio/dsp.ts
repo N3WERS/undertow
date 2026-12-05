@@ -32,6 +32,52 @@ export const LIMITER_RELEASE_SEC = 0.25
 /** шагов в таблицах кривой кроссфейда */
 export const CROSSFADE_STEPS = 48
 
+/** максимальный авто-трим EQ: тот же диапазон, что и у ручного preamp */
+export const EQ_AUTO_TRIM_MAX_DB = 12
+
+/**
+ * Мягкий клип после makeup-гейна лимитера.
+ *
+ * DynamicsCompressor — не true-лимитер: attack 3 мс пропускает транзиенты, и
+ * makeup +6 дБ возвращает пики к 0 dBFS. WaveShaper с tanh-кривой страхует
+ * выход: у малых сэмплов кривая почти линейна (наклон tanh'(0) = 1), а пики
+ * плавно поджимаются, не давая жёсткого среза. Oversample у узла включён,
+ * чтобы не плодить алиасы.
+ */
+export const SOFT_CLIP_DRIVE = 0.5
+
+/** tanh-кривая для WaveShaper: x = −1…1, значения не выходят за ±1. */
+export function softClipCurve(points = CROSSFADE_STEPS * 32): Float32Array {
+  const count = Math.max(16, Math.round(points))
+  const curve = new Float32Array(count)
+  for (let i = 0; i < count; i++) {
+    const x = (i / (count - 1)) * 2 - 1
+    curve[i] = Math.tanh(x * SOFT_CLIP_DRIVE) / SOFT_CLIP_DRIVE
+  }
+  return curve
+}
+
+/** Значение мягкого клипа для одного сэмпла (та же кривая, без массива). */
+export function softClipSample(x: number): number {
+  if (!Number.isFinite(x)) return 0
+  return Math.tanh(x * SOFT_CLIP_DRIVE) / SOFT_CLIP_DRIVE
+}
+
+/**
+ * Авто-трим эквалайзера: preamp по умолчанию равен минус максимальному
+ * положительному усилению полос. Пресет «Бас» (+6 дБ на 31 Гц) с preamp 0
+ * поднимал НЧ и гнал пики в компрессор/клип; отрицательный preamp возвращает
+ * запас по уровню. Возвращает 0…−12 дБ (0, если подъёмов нет).
+ */
+export function autoPreampDb(gains: readonly number[]): number {
+  let maxBoost = 0
+  for (const gain of gains) {
+    if (Number.isFinite(gain) && gain > maxBoost) maxBoost = gain
+  }
+  if (maxBoost <= 0) return 0
+  return Math.max(-EQ_AUTO_TRIM_MAX_DB, -Math.round(maxBoost))
+}
+
 export const dbToGain = (db: number): number => Math.pow(10, db / 20)
 
 export const gainToDb = (g: number): number => 20 * Math.log10(Math.max(g, 1e-6))

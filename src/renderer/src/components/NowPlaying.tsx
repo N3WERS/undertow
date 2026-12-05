@@ -1,7 +1,9 @@
 import { useEffect, useRef } from 'react'
 import type { Track, TrackVersion } from '../../../shared/types'
-import { fmtTime } from './TrackList'
+import { fmtTime } from '../format'
 import { useProgress } from '../audio/progress'
+import { useFocusTrap } from '../useFocusTrap'
+import Slider from './Slider'
 import ArtistLine from './ArtistLine'
 import TheaterPanel, { type TheaterTab } from './TheaterPanel'
 import { removeOffline, saveTrack, useOffline } from '../offline'
@@ -28,7 +30,6 @@ interface Props {
   track: Track
   playing: boolean
   resolving: boolean
-  progress: number
   duration: number
   volume: number
   quality: string | null
@@ -87,37 +88,26 @@ function sourceShort(source: Props['source']): string {
 function Scrubbar(props: {
   resolving?: boolean
   fallbackDuration: number
-  scrubRef: React.RefObject<HTMLDivElement | null>
-  seekAt: (clientX: number) => void
+  onSeek: (sec: number) => void
 }): React.JSX.Element {
   const live = useProgress()
   const progress = live.time
   const duration = live.duration || props.fallbackDuration
-  const pct = duration > 0 ? Math.min(100, (progress / duration) * 100) : 0
   return (
     <div className="theater-scrub">
       <span>{fmtTime(progress)}</span>
-      <div
+      <Slider
         className={`bar${props.resolving ? ' loading' : ''}`}
-        ref={props.scrubRef}
-        onMouseDown={(e) => {
-          props.seekAt(e.clientX)
-          const move = (ev: MouseEvent) => props.seekAt(ev.clientX)
-          const up = () => {
-            window.removeEventListener('mousemove', move)
-            window.removeEventListener('mouseup', up)
-          }
-          window.addEventListener('mousemove', move)
-          window.addEventListener('mouseup', up)
+        fillClassName="bar-fill progress-fill"
+        label="Прогресс трека"
+        value={duration > 0 ? progress / duration : 0}
+        valueText={`${fmtTime(progress)} / ${fmtTime(duration)}`}
+        step={0.02}
+        disabled={duration <= 0}
+        onChange={(ratio) => {
+          if (duration > 0) props.onSeek(ratio * duration)
         }}
-      >
-        <div className="bar-track">
-          <div
-            className="bar-fill progress-fill"
-            style={props.resolving ? undefined : { transform: `scaleX(${pct / 100})` }}
-          />
-        </div>
-      </div>
+      />
       <span>{fmtTime(duration)}</span>
     </div>
   )
@@ -128,7 +118,11 @@ export default function NowPlaying(p: Props) {
   const offline = useOffline()
   const saveProgress = offline.progress[p.track.id]
   const savedLocal = offline.ids.has(p.track.id)
-  const scrubRef = useRef<HTMLDivElement>(null)
+  const rootRef = useRef<HTMLElement>(null)
+  const playRef = useRef<HTMLButtonElement>(null)
+  // театр — модальный оверлей: Tab не должен уходить в скрытый PlayerBar/список.
+  // Пока открыт выбор плейлиста, ловушка уступает фокус модалке поверх.
+  useFocusTrap(rootRef, !p.escBlocked)
 
   const panel: TheaterTab | null = p.versions
     ? 'versions'
@@ -137,6 +131,13 @@ export default function NowPlaying(p: Props) {
       : p.queueOpen
         ? 'queue'
         : null
+
+  useEffect(() => {
+    // фокус — на «плей», а не на крестике: Space в театре должен ставить паузу,
+    // а не закрывать оверлей
+    if (playRef.current && !playRef.current.disabled) playRef.current.focus()
+    else rootRef.current?.focus()
+  }, [])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -150,22 +151,6 @@ export default function NowPlaying(p: Props) {
     return () => window.removeEventListener('keydown', onKey)
   }, [panel, p.escBlocked, p.onClose, p.onVersions, p.onToggleLyrics, p.onToggleQueue])
 
-  const seekAt = (clientX: number) => {
-    const el = scrubRef.current
-    // длительность читаем из снапшота плейлиста: в корне оверлея больше нет
-    // подписки на 10-герцовый прогресс
-    const duration = p.duration
-    if (!el || duration <= 0) return
-    const r = el.getBoundingClientRect()
-    const ratio = Math.min(1, Math.max(0, (clientX - r.left) / r.width))
-    p.onSeek(ratio * duration)
-  }
-
-  const volumeAt = (el: HTMLElement, clientX: number) => {
-    const r = el.getBoundingClientRect()
-    p.onVolume(Math.min(1, Math.max(0, (clientX - r.left) / r.width)))
-  }
-
   const closePanel = () => {
     if (panel === 'versions') p.onVersions()
     else if (panel === 'lyrics') p.onToggleLyrics()
@@ -175,7 +160,14 @@ export default function NowPlaying(p: Props) {
   const cover = p.track.coverUrl
 
   return (
-    <section className={`theater${panel ? ' has-panel' : ''}`} role="dialog" aria-modal="true" aria-label="Плеер">
+    <section
+      ref={rootRef}
+      className={`theater${panel ? ' has-panel' : ''}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Плеер"
+      tabIndex={-1}
+    >
       {cover ? <div className="theater-bg" style={{ backgroundImage: `url(${cover})` }} /> : null}
       <div className="theater-wash" aria-hidden="true" />
 
@@ -185,7 +177,12 @@ export default function NowPlaying(p: Props) {
             <i />
             сейчас играет
           </span>
-          <button className="theater-close" onClick={p.onClose} title="Закрыть плеер (Esc)" aria-label="Закрыть плеер">
+          <button
+            className="theater-close"
+            onClick={p.onClose}
+            title="Закрыть плеер (Esc)"
+            aria-label="Закрыть плеер"
+          >
             <IconX width={18} height={18} />
           </button>
         </header>
@@ -228,21 +225,18 @@ export default function NowPlaying(p: Props) {
             ) : null}
             {p.copyLabel ? <div className="theater-copy">{p.copyLabel}</div> : null}
 
-            <Scrubbar
-              resolving={p.resolving}
-              fallbackDuration={p.duration}
-              scrubRef={scrubRef}
-              seekAt={seekAt}
-            />
+            <Scrubbar resolving={p.resolving} fallbackDuration={p.duration} onSeek={p.onSeek} />
             <div className="theater-transport">
               <button className="theater-step" onClick={p.onPrev} title="Предыдущий">
                 <IconPrev width={22} height={22} />
               </button>
               <button
+                ref={playRef}
                 className="theater-play"
                 onClick={p.onToggle}
                 disabled={p.resolving}
                 title={p.playing ? 'Пауза (Space)' : 'Играть (Space)'}
+                aria-label={p.playing ? 'Пауза' : 'Играть'}
               >
                 {p.resolving ? (
                   <span className="spinner" />
@@ -266,24 +260,13 @@ export default function NowPlaying(p: Props) {
                 >
                   {p.volume > 0 ? <IconVolume width={18} height={18} /> : <IconMute width={18} height={18} />}
                 </button>
-                <div
+                <Slider
                   className="bar"
-                  onMouseDown={(e) => {
-                    const el = e.currentTarget
-                    volumeAt(el, e.clientX)
-                    const move = (ev: MouseEvent) => volumeAt(el, ev.clientX)
-                    const up = () => {
-                      window.removeEventListener('mousemove', move)
-                      window.removeEventListener('mouseup', up)
-                    }
-                    window.addEventListener('mousemove', move)
-                    window.addEventListener('mouseup', up)
-                  }}
-                >
-                  <div className="bar-track">
-                    <div className="bar-fill" style={{ transform: `scaleX(${p.volume})` }} />
-                  </div>
-                </div>
+                  label="Громкость"
+                  value={p.volume}
+                  onChange={p.onVolume}
+                  fineStep={0.01}
+                />
               </div>
             </div>
           </div>

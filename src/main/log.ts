@@ -44,6 +44,12 @@ const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/\by0_[A-Za-z0-9_-]{10,}/g, 'y0_<redacted>'],
   // Authorization: Bearer <token>
   [/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1<redacted>'],
+  // Схема Яндекс-авторизации: `OAuth <token>`. Без этого паттерна токен
+  // утекал, если в нём не было y0_-префикса (или он попадал отдельным аргументом).
+  [/(\bOAuth\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1<redacted>'],
+  // Authorization/Cookie целиком: заголовок может прийти отдельным аргументом
+  [/(Authorization\s*:\s*)[^\r\n,;"']+/gi, '$1<redacted>'],
+  [/(Cookie\s*:\s*)[^\r\n]+/gi, '$1<redacted>'],
   // token=..., access_token=..., refresh_token=..., api_key=...
   [/((?:access_|refresh_|session_)?token|api[_-]?key|secret|password)=([^&\s"'#]{3,})/gi, '$1=<redacted>'],
   // "token": "..." в JSON
@@ -60,6 +66,7 @@ export function redact(text: string): string {
 
 export function sanitize(text: string, limit = MAX_LINE): string {
   // Управляющие символы (кроме табуляции) и переводы строк ломают формат файла.
+  // eslint-disable-next-line no-control-regex -- чистим именно управляющие байты
   const clean = text.replace(/[\r\n]+/g, ' ⏎ ').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
   const clipped = clean.length > limit ? `${clean.slice(0, limit)}…` : clean
   return redact(clipped)
@@ -117,19 +124,22 @@ export function flushLog(): Promise<void> {
   return writeChain
 }
 
+function partText(part: unknown): string {
+  if (typeof part === 'string') return part
+  try {
+    return JSON.stringify(part) ?? String(part)
+  } catch {
+    return String(part)
+  }
+}
+
 export function log(...parts: unknown[]): void {
   try {
-    const text = parts
-      .map((part) => {
-        if (typeof part === 'string') return sanitize(part)
-        try {
-          return sanitize(JSON.stringify(part) ?? String(part))
-        } catch {
-          return sanitize(String(part))
-        }
-      })
-      .join(' ')
-    buffer.push(`${new Date().toISOString()} ${text}\n`)
+    // Сначала склеиваем, потом редактируем: секрет может быть разбит на
+    // аргументы (`log('Bearer', token)`, `log('Authorization:', value)`) — при
+    // поаргументной редакции такие токены попадали в файл как есть (MC-18).
+    const joined = parts.map((part) => partText(part)).join(' ')
+    buffer.push(`${new Date().toISOString()} ${sanitize(joined)}\n`)
     if (buffer.length >= FLUSH_EVERY) drain()
     else schedule()
   } catch {

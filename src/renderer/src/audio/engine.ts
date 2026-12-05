@@ -12,6 +12,7 @@
 import type { ResolvedStream, Track } from '../../../shared/types'
 import { EQ_BANDS, clampEq, DEFAULT_EQ, type EqSettings } from './eq'
 import {
+  autoPreampDb,
   crossfadeCurves,
   dbToGain,
   gainToDb,
@@ -23,14 +24,17 @@ import {
   LIMITER_RELEASE_SEC,
   LIMITER_THRESHOLD_DB,
   nextNormalizationDb,
-  perceptualVolume
+  perceptualVolume,
+  softClipCurve
 } from './dsp'
 import {
   asSlot,
   canCommitSwitch,
   otherSlot,
+  retryShouldApply,
   shouldPauseLoser,
   steadyGainTargets,
+  trimQueueOverflow,
   watchdogShouldFire,
   type Slot
 } from './switch'
@@ -127,7 +131,14 @@ export class AudioEngine {
   /** отменяет устаревшую асинхронную загрузку hls.js */
   private hlsTicket = [0, 0]
   private master: GainNode | null = null
-  /** измерительный вход нормализации: до EQ и до лимитера */
+  /**
+   * Нормирующий гейн: сумма слотов → normGain → master(громкость) → EQ →
+   * лимитер → destination. Анализатор нормализации слушает именно normGain
+   * (до мастер-гейна), поэтому измеряет честный входной RMS и не образует
+   * замкнутую петлю «усилили → измерили усиленное → усилили ещё».
+   */
+  private normGain: GainNode | null = null
+  /** измерительный вход нормализации: до master, EQ и лимитера */
   private normAnalyser: AnalyserNode | null = null
   /** общий вход эквалайзера: preamp → 10 фильтров → лимитер */
   private eqPreamp: GainNode | null = null
@@ -198,6 +209,12 @@ export class AudioEngine {
   private lastEmit = 0
   private lastNormalize = 0
   private lastQuality: string | null = null
+  /**
+   * Сколько треков подряд не заиграло. При repeat='all' битый источник давал
+   * бесконечный цикл error → next → 0 с тостом на каждый трек; после трёх
+   * подряд неудач честно останавливаемся и показываем один общий тост.
+   */
+  private consecutiveFailures = 0
 
   constructor(private handlers: EngineHandlers) {
     this.loop = this.loop.bind(this)
@@ -212,9 +229,16 @@ export class AudioEngine {
     const ctx = new AudioContext({ latencyHint: 'playback' })
     this.ctx = ctx
 
+    // Сумма слотов → normGain (нормализация) → master (громкость ползунка).
+    // Разделение принципиально: анализатор нормализации меряет сигнал до
+    // мастер-гейна, поэтому громкость и нормализация не компенсируют друг
+    // друга (раньше анализатор висел на master с уже вписанным normDb).
+    const normGain = ctx.createGain()
+    normGain.gain.value = dbToGain(this.normDb)
     // линейный ползунок громкости 0…1; перцептивная кривая применяется ниже
     const master = ctx.createGain()
-    master.gain.value = this.gainFor(this.opts.volume)
+    master.gain.value = perceptualVolume(this.opts.volume)
+    normGain.connect(master)
 
     // Лимитер страхует от клиппинга, когда нормализация поднимает тихий трек.
     // Но сама нормализация даёт до +12 дБ — если подать это прямо на
@@ -231,12 +255,19 @@ export class AudioEngine {
     comp.release.value = LIMITER_RELEASE_SEC
     const makeup = ctx.createGain()
     makeup.gain.value = dbToGain(LIMITER_MAKEUP_DB)
+    // Мягкий клип после makeup (A-14): DynamicsCompressor — не true-лимитер,
+    // attack 3 мс пропускает транзиенты, и makeup возвращает пики к 0 dBFS.
+    // WaveShaper с tanh-кривой плавно поджимает только пики, малый сигнал
+    // проходит почти линейно; oversample борется с алиасами от нелинейности.
+    const softClip = ctx.createWaveShaper()
+    softClip.curve = new Float32Array(softClipCurve())
+    softClip.oversample = '4x'
 
-    // Нормализация слушает громкость ДО эквалайзера: иначе подъём баса
-    // автоматически компенсировался бы и эквалайзер боролся бы сам с собой.
-    // Ветка измерения уходит в нулевой гейн, чтобы граф гарантированно
-    // проталкивал через неё сэмплы, но не дублировал звук. Ветку подключает
-    // только applyRouting(): при выключенной нормализации её нет в графе.
+    // Нормализация слушает вход ДО мастер-гейна и ДО эквалайзера: иначе подъём
+    // баса и ползунок громкости компенсировались бы сами собой. Ветка
+    // измерения уходит в нулевой гейн, чтобы граф гарантированно проталкивал
+    // через неё сэмплы, но не дублировал звук. Ветку подключает только
+    // applyRouting(): при выключенной нормализации её нет в графе.
     const normAnalyser = ctx.createAnalyser()
     normAnalyser.fftSize = 2048
     normAnalyser.smoothingTimeConstant = 0.55
@@ -261,9 +292,11 @@ export class AudioEngine {
     tail.connect(trim)
     trim.connect(comp)
     comp.connect(makeup)
-    makeup.connect(ctx.destination)
+    makeup.connect(softClip)
+    softClip.connect(ctx.destination)
 
     this.master = master
+    this.normGain = normGain
     this.normAnalyser = normAnalyser
     this.eqPreamp = eqPreamp
     this.eqNodes = eqNodes
@@ -284,7 +317,7 @@ export class AudioEngine {
       const g = ctx.createGain()
       g.gain.value = i === 0 ? 1 : 0
       src.connect(g)
-      g.connect(master)
+      g.connect(normGain)
 
       el.addEventListener('ended', () => this.onElementEnded(i))
       el.addEventListener('canplay', () => {
@@ -302,7 +335,10 @@ export class AudioEngine {
         if (i === this.active && this.playing) this.setBuffering(true)
       })
       el.addEventListener('playing', () => {
-        if (i === this.active) this.setBuffering(false)
+        if (i !== this.active) return
+        this.setBuffering(false)
+        // трек реально заиграл — серия неудач прервана
+        this.consecutiveFailures = 0
       })
       el.addEventListener('error', () => {
         // Ошибка в неактивном слоте — это сломанная предзагрузка. Если
@@ -327,8 +363,11 @@ export class AudioEngine {
         }
         const code = el.error?.code
         window.undertow.log('audio error', { id: track?.id, code, attempts: this.activeAttempts })
+        // A-16: не листаем бесконечно по кругу (repeat='all' с битым источником)
+        if (!this.noteTrackFailure(track ?? null)) return
         const retry = (): void => {
           this.activeAttempts = 0
+          this.consecutiveFailures = 0
           void this.retryActive(el, track)
         }
         this.handlers.onError(
@@ -346,9 +385,9 @@ export class AudioEngine {
     return ctx
   }
 
-  /** Громкость мастера: перцептивная шкала ползунка + текущий запас нормализации. */
+  /** Громкость мастера: только перцептивная шкала ползунка (без нормализации). */
   private gainFor(volume: number): number {
-    return perceptualVolume(volume) * dbToGain(this.normDb)
+    return perceptualVolume(volume)
   }
 
   /** Громкость 0…1 для «дыхания» подсветки. */
@@ -479,17 +518,19 @@ export class AudioEngine {
    */
   private applyRouting(): void {
     const ctx = this.ctx
-    if (!ctx || !this.master || !this.eqPreamp || !this.normAnalyser) return
+    if (!ctx || !this.master || !this.eqPreamp || !this.normAnalyser || !this.normGain) return
     // master → eqPreamp есть всегда: цепочку EQ и её обход переключает applyEq.
     if (!this.graphBuilt) {
       this.master.connect(this.eqPreamp)
       this.graphBuilt = true
     }
-    // а вот измерительная ветка живёт строго по выключателю нормализации
+    // а вот измерительная ветка живёт строго по выключателю нормализации.
+    // Тапаем normGain, то есть сигнал ДО мастер-гейна: измерение не зависит
+    // от положения ползунка и от собственного коэффициента нормализации.
     const normOn = this.opts.normalization
     if (normOn === this.normAnalyserOn) return
-    if (normOn) this.master.connect(this.normAnalyser)
-    else this.master.disconnect(this.normAnalyser)
+    if (normOn) this.normGain.connect(this.normAnalyser)
+    else this.normGain.disconnect(this.normAnalyser)
     this.normAnalyserOn = normOn
   }
 
@@ -501,10 +542,18 @@ export class AudioEngine {
     const flat = this.eq.gains.every((gain) => gain === 0) && this.eq.preamp === 0
     // Плоский эквалайзер не должен гонять 10 biquad-фильтров в реальном времени.
     const active = on && !flat
-    this.eqPreamp.gain.setTargetAtTime(active ? dbToGain(this.eq.preamp) : 1, now, 0.03)
+    // Авто-трим (A-14): если ручной preamp не задан, берём минус максимальный
+    // подъём полос пресета. «Бас» +6 дБ больше не гонит НЧ в клип.
+    const preampDb = active ? (this.eq.preamp === 0 ? autoPreampDb(this.eq.gains) : this.eq.preamp) : 0
+    this.eqPreamp.gain.setTargetAtTime(active ? dbToGain(preampDb) : 1, now, 0.03)
     this.eqNodes.forEach((filter, i) => {
       filter.gain.setTargetAtTime(active ? this.eq.gains[i] ?? 0 : 0, now, 0.03)
     })
+    // Авто-трим компенсируем makeup-гейном: уровень не падает, а пики
+    // дополнительно ловит мягкий клип после лимитера.
+    if (this.limiterMakeup) {
+      this.limiterMakeup.gain.setTargetAtTime(dbToGain(LIMITER_MAKEUP_DB - preampDb), now, 0.03)
+    }
     if (active === this.eqActive) return
     this.eqPreamp.disconnect()
     if (active) this.eqPreamp.connect(this.eqNodes[0])
@@ -531,6 +580,8 @@ export class AudioEngine {
     this.queue = tracks
     this.index = Math.max(0, Math.min(startIndex, tracks.length - 1))
     this.playing = true
+    // новая очередь — новый отсчёт неудач источника
+    this.consecutiveFailures = 0
     this.shuffleTail = null
     // если перемешивание включено, новая очередь тоже стартует вперемешку
     if (this.shuffled) {
@@ -582,6 +633,8 @@ export class AudioEngine {
       // восстановленная очередь ещё не загружена — play и есть первый запуск
       if (!this.queue[this.index]) return
       this.playing = true
+      // явное действие пользователя обнуляет серию авто-неудач
+      this.consecutiveFailures = 0
       await this.startActive(true)
       return
     }
@@ -589,6 +642,7 @@ export class AudioEngine {
       this.pause()
     } else {
       this.playing = true
+      this.consecutiveFailures = 0
       await this.ctx?.resume()
       if (this.destroyed || !this.playing) return
       // После паузы посреди кроссфейда второй слот мог остаться на позиции
@@ -798,10 +852,13 @@ export class AudioEngine {
     if (!fresh.length) return 0
     this.queue.push(...fresh)
     if (capped && this.queue.length > MAX_QUEUE) {
-      // очередь — не архив: отбрасываем самое старое сыгранное, сохраняя текущий трек
-      const overflow = this.queue.length - MAX_QUEUE
-      this.queue = this.queue.slice(overflow)
-      this.index = Math.max(0, this.index - overflow)
+      // A-13: очередь — не архив, но и играющий трек терять нельзя. С начала
+      // срезаем только сыгранное (не больше, чем стоит до текущего), лишний
+      // хвост режем с конца — иначе при index < overflow из очереди исчезал
+      // именно текущий трек, а index указывал на чужой элемент.
+      const trim = trimQueueOverflow(this.queue.length, this.index, MAX_QUEUE)
+      this.queue = this.queue.slice(trim.drop, trim.drop + trim.keep)
+      this.index = trim.index
     }
     // ручная правка порядка: восстановление перемешанного хвоста больше не актуально
     this.shuffleTail = null
@@ -818,6 +875,7 @@ export class AudioEngine {
       return
     }
     this.playing = true
+    this.consecutiveFailures = 0
     await this.hardSwitch(at)
   }
 
@@ -892,9 +950,16 @@ export class AudioEngine {
     if (!el.src) return
     el.currentTime = Math.max(0, sec)
     // после прыжка старый замер громкости неактуален
-    this.normDb = 0
+    this.resetNormGain()
     // на паузе цикл уже остановлен — обновляем полосу вручную
     this.emitSnapshot(performance.now(), this.playing)
+  }
+
+  /** Сбрасывает накопленный запас нормализации (новый трек, перемотка, рестарт). */
+  private resetNormGain(): void {
+    this.normDb = 0
+    const ctx = this.ctx
+    if (this.normGain && ctx) this.normGain.gain.setTargetAtTime(1, ctx.currentTime, 0.05)
   }
 
   /** Перезапускает текущий трек с чистого листа — после смены варианта подмены. */
@@ -923,17 +988,7 @@ export class AudioEngine {
       this.loadedInfo[this.active] = stream
       this.armLoadTimer(track)
       this.emitQuality(stream.mime, stream.bitrateKbps)
-      this.handlers.onSource(
-        stream.source ??
-          (stream.fallback || stream.variant
-            ? 'youtube'
-            : track.provider === 'yandex'
-              ? 'yandex'
-              : track.provider === 'soundcloud'
-                ? 'soundcloud'
-                : 'youtube'),
-        Boolean(stream.fallback)
-      )
+      this.handlers.onSource(this.sourceOf(stream, track), Boolean(stream.fallback))
       el.currentTime = 0
       this.handlers.onTrackChange(this.displayOf(track))
       this.emitCopy(track)
@@ -1011,15 +1066,31 @@ export class AudioEngine {
         this.loadedId[this.active] = track.id
         this.loadedInfo[this.active] = stream
       } catch (e) {
-        this.handlers.onError(`Не удалось получить звук: ${(e as Error).message}`)
+        // A-15: ошибка resolve раньше оставляла плеер в «играет/грузится» без
+        // кнопки повтора. Теперь эмитим корректное состояние и даём retry.
+        if (this.destroyed || this.queue[this.index]?.id !== track.id) return
+        window.undertow.log('resolve fail', {
+          id: track.id,
+          err: (e as Error).message.slice(0, 120)
+        })
+        this.setBuffering(false)
         this.playing = false
         this.stopLoop()
+        this.emitSnapshot(performance.now(), false)
+        const retry = (): void => {
+          if (this.destroyed) return
+          this.consecutiveFailures = 0
+          this.activeAttempts = 0
+          this.playing = true
+          void this.startActive(true)
+        }
+        this.handlers.onError(`Не удалось получить звук: ${(e as Error).message}`, retry)
         return
       }
     }
 
     el.currentTime = 0
-    this.normDb = 0
+    this.resetNormGain()
     this.activeAttempts = 0
     this.armLoadTimer(track)
     this.handlers.onTrackChange(this.displayOf(track))
@@ -1029,24 +1100,9 @@ export class AudioEngine {
     const info = this.loadedInfo[this.active]
     if (info) {
       this.emitQuality(info.mime, info.bitrateKbps)
-      this.handlers.onSource(
-        info.source ??
-          (info.fallback || info.variant
-            ? 'youtube'
-            : track.provider === 'yandex'
-              ? 'yandex'
-              : track.provider === 'soundcloud'
-                ? 'soundcloud'
-                : 'youtube'),
-        Boolean(info.fallback)
-      )
       this.emitCopy(track)
-    } else {
-      this.handlers.onSource(
-        track.provider === 'yandex' ? 'yandex' : track.provider === 'soundcloud' ? 'soundcloud' : 'youtube',
-        false
-      )
     }
+    this.handlers.onSource(this.sourceOf(info, track), Boolean(info?.fallback))
 
     if (autoplay && wantPlay()) {
       await this.ctx?.resume()
@@ -1100,8 +1156,10 @@ export class AudioEngine {
         void this.retryActive(el, track)
       } else {
         window.undertow.log('load timeout, skip', { id, attempts: this.activeAttempts })
+        if (!this.noteTrackFailure(track)) return
         this.handlers.onError(`«${track.title}» не загрузился, пропускаю`, () => {
           this.activeAttempts = 0
+          this.consecutiveFailures = 0
           void this.retryActive(el, track)
         })
         void this.next()
@@ -1118,6 +1176,20 @@ export class AudioEngine {
     window.undertow.log('retry start', track.id)
     this.retrying = true
     this.clearLoadTimer()
+    // A-02: resolve может идти до 35 секунд — за это время пользователь мог
+    // поставить паузу, сменить трек или очередь. Фиксируем токен и проверяем
+    // его перед play(): иначе звук включался «на паузе», а флаг retrying
+    // залипал, глуша ошибки и watchdog всех следующих треков.
+    const token = this.switchToken
+    const stillWanted = (): boolean =>
+      retryShouldApply({
+        destroyed: this.destroyed,
+        playing: this.playing,
+        token,
+        currentToken: this.switchToken,
+        trackId: track.id,
+        currentId: this.queue[this.index]?.id ?? null
+      })
     // Ошибка может случиться в середине/конце трека. Запоминаем позицию до
     // сброса src, иначе retry всегда начинал бы с 0:00.
     const resumeAt = Number.isFinite(el.currentTime) && el.currentTime > 1 ? el.currentTime : 0
@@ -1127,7 +1199,7 @@ export class AudioEngine {
         35_000,
         'источник не ответил'
       )
-      if (this.destroyed || this.queue[this.index]?.id !== track.id) return
+      if (!stillWanted()) return
       window.undertow.log('retry ok', { id: track.id, mime: stream.mime })
       this.loadInto(el, this.active, stream)
       this.loadedId[this.active] = track.id
@@ -1175,25 +1247,64 @@ export class AudioEngine {
         await Promise.race([seekDone, new Promise((r) => setTimeout(r, 1200))])
         detachSeek?.()
       }
+      // перед play — полная проверка актуальности (пауза/токен/id трека)
+      if (!stillWanted()) return
       void el.play().catch((e) => {
         if (!playInterrupted(e)) this.handlers.onError(`Не играет: ${(e as Error).message}`)
       })
       // даём элементу проглотить события от старого src, прежде чем снова
       // слушать ошибки — иначе один сбой съедает все три попытки
       await new Promise((r) => setTimeout(r, 500))
-      if (this.destroyed || this.queue[this.index]?.id !== track.id) return
-      this.retrying = false
-      this.armLoadTimer(track)
-      this.syncLoop()
     } catch (e) {
-      this.retrying = false
       window.undertow.log('retry FAIL', { id: track.id, err: (e as Error).message })
+      // устаревший ретрай не должен ни тостить, ни листать чужой трек
+      if (!stillWanted()) return
+      if (!this.noteTrackFailure(track)) return
       this.handlers.onError(`«${track.title}»: ${(e as Error).message}`, () => {
         this.activeAttempts = 0
         void this.retryActive(el, track)
       })
       void this.next()
+      return
+    } finally {
+      // флаг снимаем всегда: и при успехе, и при раннем выходе/ошибке
+      this.retrying = false
     }
+    if (!stillWanted()) return
+    this.armLoadTimer(track)
+    this.syncLoop()
+    // прогресс/позиция должны обновиться и после ретрая — их читает SMTC/Discord
+    this.emitSnapshot(performance.now(), this.playing)
+  }
+
+  /**
+   * Учитывает очередной не заигравший трек (A-16).
+   *
+   * Возвращает false, когда серия неудач превысила лимит: тогда движок сам
+   * останавливается и показывает один общий тост вместо бесконечного
+   * error → next → error по кругу при repeat='all'.
+   */
+  private noteTrackFailure(track: Track | null): boolean {
+    this.consecutiveFailures += 1
+    if (this.consecutiveFailures <= 2) return true
+    window.undertow.log('source unavailable', {
+      failures: this.consecutiveFailures,
+      id: track?.id ?? null
+    })
+    this.playing = false
+    this.stopLoop()
+    this.clearLoadTimer()
+    this.setBuffering(false)
+    this.emitSnapshot(performance.now(), false)
+    const retry = (): void => {
+      if (this.destroyed) return
+      this.consecutiveFailures = 0
+      this.activeAttempts = 0
+      this.playing = true
+      void this.startActive(true)
+    }
+    this.handlers.onError('Источник недоступен: несколько треков подряд не заиграли. Попробуйте ещё раз.', retry)
+    return false
   }
 
   private restartCurrent(): void {
@@ -1202,7 +1313,7 @@ export class AudioEngine {
     this.switchToken++
     this.switching = false
     this.playing = true
-    this.normDb = 0
+    this.resetNormGain()
     el.currentTime = 0
     void this.ctx?.resume()
     void el.play().catch((e) => {
@@ -1322,6 +1433,22 @@ export class AudioEngine {
       this.lastQuality = label
       this.handlers.onQuality(label)
     }
+  }
+
+  /**
+   * Источник звука для значка в плеере: сначала то, что реально пришло от
+   * провайдера, иначе — провайдер трека из очереди. Один расчёт на все точки
+   * (старт трека, ретрай, автопереход), чтобы они не расходились.
+   */
+  private sourceOf(
+    info: ResolvedStream | null,
+    track: Track | null
+  ): 'yandex' | 'youtube' | 'local' | 'soundcloud' {
+    if (info?.source) return info.source
+    if (info?.fallback || info?.variant) return 'youtube'
+    if (track?.provider === 'yandex') return 'yandex'
+    if (track?.provider === 'soundcloud') return 'soundcloud'
+    return 'youtube'
   }
 
   /* --------------------------- переключения -------------------------------- */
@@ -1479,6 +1606,10 @@ export class AudioEngine {
       this.active = otherSlot(old)
       this.index = target
       this.switching = false
+      // A-12: новый трек — новый счётчик авто-попыток и свежие данные о
+      // кодеке/источнике; без этого чип показывал предыдущий трек, а
+      // оставшиеся попытки старого трека сокращали ретраи нового.
+      this.activeAttempts = 0
       const ctx = this.ctx
       if (ctx) {
         this.gains[this.active].gain.cancelScheduledValues(ctx.currentTime)
@@ -1487,8 +1618,17 @@ export class AudioEngine {
         this.gains[old].gain.setValueAtTime(0, ctx.currentTime)
       }
       const shown = this.queue[this.index]
+      const info = this.loadedInfo[this.active]
+      if (info) {
+        this.emitQuality(info.mime, info.bitrateKbps)
+        this.handlers.onSource(this.sourceOf(info, shown ?? null), Boolean(info.fallback))
+      } else {
+        this.handlers.onSource(this.sourceOf(null, shown ?? null), false)
+      }
       this.handlers.onTrackChange(shown ? this.displayOf(shown) : null)
       if (shown) this.emitCopy(shown)
+      // прогресс/позиция для SMTC и Discord не должны ждать следующего тика
+      this.emitSnapshot(performance.now(), this.playing)
       this.emitQueue()
       void this.preloadNext()
       if (this.nextIndex() === null) {
@@ -1639,12 +1779,17 @@ export class AudioEngine {
    * Нормализация: целимся в средний RMS -18 dBFS.
    * Тишину не трогаем (иначе поднимем шум между треками), реакция медленная,
    * чтобы не было «дыхания» громкости.
+   *
+   * A-01: измеряем normGain (сигнал до мастер-гейна) и туда же применяем
+   * коэффициент. Благодаря этому контур feed-forward: nextNormalizationDb
+   * получает честный входной RMS, а ползунок громкости не компенсируется.
    */
   private applyNormalization(): void {
     const analyser = this.normAnalyser
     const ctx = this.ctx
     const master = this.master
-    if (!analyser || !ctx || !master) return
+    const normGain = this.normGain
+    if (!analyser || !ctx || !master || !normGain) return
 
     analyser.getFloatTimeDomainData(this.buf as Float32Array<ArrayBuffer>)
     let sum = 0
@@ -1654,6 +1799,7 @@ export class AudioEngine {
 
     if (!this.opts.normalization) {
       this.normDb = 0
+      normGain.gain.setTargetAtTime(1, ctx.currentTime, 0.05)
       master.gain.setTargetAtTime(perceptualVolume(this.opts.volume), ctx.currentTime, 0.05)
       return
     }
@@ -1661,6 +1807,6 @@ export class AudioEngine {
     // шаг к цели и отсечка тишины живут в dsp.ts: их проверяют юнит-тесты
     // без DOM, а движок только применяет результат к графу
     this.normDb = nextNormalizationDb(this.normDb, gainToDb(rms), rms)
-    master.gain.setTargetAtTime(perceptualVolume(this.opts.volume) * dbToGain(this.normDb), ctx.currentTime, 0.2)
+    normGain.gain.setTargetAtTime(dbToGain(this.normDb), ctx.currentTime, 0.2)
   }
 }

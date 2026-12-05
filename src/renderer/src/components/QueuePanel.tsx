@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Track } from '../../../shared/types'
 import { coverAt } from '../covers'
 import type { RepeatMode } from '../audio/engine'
-import { fmtTime } from './TrackList'
+import { fmtTime, tracksCount } from '../format'
 import { IconClose, IconRepeat, IconShuffle, IconTrash, IconWave } from './Icons'
 import { usePanelOrigin } from './usePanelOrigin'
 
-/** Высота строки очереди в CSS (`--queue-row` не задан, row ≈ 48px): окно виртуализации. */
-const ROW_H = 48
+/** Запасная высота строки: фактическую читаем из CSS-переменной `--queue-row`. */
+const FALLBACK_ROW_H = 48
 /** Сколько строк рисуем сверх окна, чтобы прокрутка не показывала пустоту. */
 const OVERSCAN = 6
 
@@ -53,11 +53,31 @@ export default function QueuePanel({
 }: Props) {
   const [dragFrom, setDragFrom] = useState<number | null>(null)
   const [overAt, setOverAt] = useState<number | null>(null)
+  const [rowH, setRowH] = useState(FALLBACK_ROW_H)
   const [window, setWindow] = useState({ start: 0, end: 40 })
   const [moreBusy, setMoreBusy] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   usePanelOrigin(panelRef, '.queue-btn')
+
+  // высоту строки задаёт CSS (`--queue-row`): раньше ROW_H=48 был хардкодом
+  // и расходился с реальной высотой, из-за чего список «уезжал» при прокрутке
+  useLayoutEffect(() => {
+    const el = listRef.current
+    if (!el) return
+    const raw = getComputedStyle(el).getPropertyValue('--queue-row').trim()
+    const parsed = Number.parseFloat(raw)
+    if (Number.isFinite(parsed) && parsed > 0) setRowH(parsed)
+  }, [])
+
+  // Esc закрывает панель, как и остальные поповеры плеера
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [onClose])
 
   const total = queue.length
   // текущий трек всегда в окне: при переключении автопрокрутка не нужна
@@ -66,8 +86,8 @@ export default function QueuePanel({
     if (!el || !total) return
     const update = (): void => {
       const h = el.clientHeight || 400
-      const first = Math.max(0, Math.floor(el.scrollTop / ROW_H) - OVERSCAN)
-      const last = Math.min(total, first + Math.ceil(h / ROW_H) + OVERSCAN * 2)
+      const first = Math.max(0, Math.floor(el.scrollTop / rowH) - OVERSCAN)
+      const last = Math.min(total, first + Math.ceil(h / rowH) + OVERSCAN * 2)
       setWindow({ start: first, end: last })
     }
     update()
@@ -78,22 +98,28 @@ export default function QueuePanel({
       el.removeEventListener('scroll', update)
       ro.disconnect()
     }
-  }, [total])
+  }, [total, rowH])
 
   useEffect(() => {
     // держим играющий трек в окне при смене
     const el = listRef.current
     if (!el || index < 0) return
-    const top = index * ROW_H
+    const top = index * rowH
     if (top < el.scrollTop) el.scrollTop = top
-    else if (top + ROW_H > el.scrollTop + el.clientHeight) el.scrollTop = top + ROW_H - el.clientHeight
-  }, [index])
+    else if (top + rowH > el.scrollTop + el.clientHeight) el.scrollTop = top + rowH - el.clientHeight
+  }, [index, rowH])
 
   const remaining = Math.max(0, queue.length - index - 1)
   const current = index >= 0 ? queue[index] : null
 
   return (
-    <div className="queue-panel" ref={panelRef}>
+    <div
+      className="queue-panel"
+      ref={panelRef}
+      role="dialog"
+      aria-modal="false"
+      aria-label="Очередь воспроизведения"
+    >
       <div className="queue-head">
         <span className={`panel-art${current?.coverUrl ? '' : ' empty'}`}>
           {current?.coverUrl ? (
@@ -113,7 +139,7 @@ export default function QueuePanel({
           </span>
           <b>{current ? current.title : 'Пока пусто'}</b>
           <span className="queue-count">
-            {index >= 0 ? `${remaining} дальше · ${queue.length} всего` : `${queue.length} треков`}
+            {index >= 0 ? `${remaining} дальше · ${queue.length} всего` : tracksCount(queue.length)}
           </span>
         </div>
         <div className="queue-actions">
@@ -147,10 +173,11 @@ export default function QueuePanel({
             onClick={onClear}
             disabled={!queue.length}
             title="Очистить очередь"
+            aria-label="Очистить очередь"
           >
             <IconTrash width={14} height={14} />
           </button>
-          <button className="icon-btn" onClick={onClose} title="Закрыть очередь">
+          <button className="icon-btn" onClick={onClose} title="Закрыть очередь" aria-label="Закрыть очередь">
             <IconClose width={15} height={15} />
           </button>
         </div>
@@ -159,18 +186,19 @@ export default function QueuePanel({
       {queue.length === 0 ? (
         <div className="queue-empty">Очередь пуста — запусти трек из библиотеки или поиска</div>
       ) : (
-        <div className="queue-list" ref={listRef}>
-          <div className="queue-spacer" style={{ height: window.start * ROW_H }} aria-hidden="true" />
+        <div className="queue-list" ref={listRef} role="list" aria-label="Треки в очереди">
+          <div className="queue-spacer" style={{ height: window.start * rowH }} aria-hidden="true" />
           {queue.slice(window.start, window.end).map((t, offset) => {
             const i = window.start + offset
-            const current = i === index
+            const isCurrent = i === index
             const played = index >= 0 && i < index
             return (
               <div
                 key={`${t.id}-${i}`}
-                className={`queue-row${current ? ' current' : ''}${played ? ' played' : ''}${
+                className={`queue-row${isCurrent ? ' current' : ''}${played ? ' played' : ''}${
                   overAt === i && dragFrom !== null && dragFrom !== i ? ' drop' : ''
                 }`}
+                role="listitem"
                 draggable
                 onDragStart={(e) => {
                   setDragFrom(i)
@@ -192,32 +220,61 @@ export default function QueuePanel({
                   setDragFrom(null)
                   setOverAt(null)
                 }}
-                onClick={() => onPlay(i)}
               >
-                <span className="queue-grip" title="Перетащи, чтобы переставить">
+                <span className="queue-grip" title="Перетащи или Alt+↑/↓, чтобы переставить" aria-hidden="true">
                   <i />
                   <i />
                   <i />
                 </span>
-                {t.coverUrl ? <img className="queue-cover" src={coverAt(t.coverUrl, 80)} alt="" loading="lazy" decoding="async" /> : <span className="queue-cover" />}
-                <span className="queue-text">
-                  <span className="queue-name">
-                    {current ? <span className={`eq small${playing ? '' : ' paused'}`}><i /><i /><i /></span> : null}
-                    <span className="queue-name-text">{t.title}</span>
+                <button
+                  className="queue-main"
+                  onClick={() => onPlay(i)}
+                  title={`Играть: ${t.title} — ${t.artist}`}
+                  aria-label={`Играть: ${t.title} — ${t.artist}`}
+                  aria-current={isCurrent ? 'true' : undefined}
+                  onKeyDown={(e) => {
+                    if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      const to = e.key === 'ArrowUp' ? i - 1 : i + 1
+                      if (to >= 0 && to < total) onMove(i, to)
+                    }
+                  }}
+                >
+                  {t.coverUrl ? (
+                    <img
+                      className="queue-cover"
+                      src={coverAt(t.coverUrl, 80)}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                    />
+                  ) : (
+                    <span className="queue-cover" />
+                  )}
+                  <span className="queue-text">
+                    <span className="queue-name">
+                      {isCurrent ? (
+                        <span className={`eq small${playing ? '' : ' paused'}`} aria-hidden="true">
+                          <i />
+                          <i />
+                          <i />
+                        </span>
+                      ) : null}
+                      <span className="queue-name-text">{t.title}</span>
+                    </span>
+                    <span className="queue-artist">
+                      {t.artist}
+                      {t.year ? <span className="track-year inline">{t.year}</span> : null}
+                    </span>
                   </span>
-                  <span className="queue-artist">
-                    {t.artist}
-                    {t.year ? <span className="track-year inline">{t.year}</span> : null}
-                  </span>
-                </span>
-                <span className="queue-time">{fmtTime(t.durationSec)}</span>
+                  <span className="queue-time">{fmtTime(t.durationSec)}</span>
+                </button>
                 <button
                   className="queue-remove"
                   title="Убрать из очереди"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    onRemove(i)
-                  }}
+                  aria-label={`Убрать из очереди: ${t.title}`}
+                  onClick={() => onRemove(i)}
                 >
                   <IconTrash width={13} height={13} />
                 </button>
@@ -226,7 +283,7 @@ export default function QueuePanel({
           })}
           <div
             className="queue-spacer"
-            style={{ height: Math.max(0, total - window.end) * ROW_H }}
+            style={{ height: Math.max(0, total - window.end) * rowH }}
             aria-hidden="true"
           />
         </div>

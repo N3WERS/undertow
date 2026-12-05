@@ -319,8 +319,11 @@ export interface PlayerReport {
   playing: boolean
   title: string | null
   artist: string | null
+  album?: string | null
   source: 'yandex' | 'youtube' | 'local' | 'soundcloud' | null
   position?: number | null
+  durationSec?: number | null
+  coverUrl?: string | null
 }
 
 export type FlowTier = 'hit' | 'recent' | 'deep'
@@ -378,6 +381,12 @@ export interface FlowInfo {
   secondHops: number
 }
 
+/** Результат разбора ссылки YouTube / YouTube Music, вставленной в поиск. */
+export type LinkTarget =
+  | { kind: 'track'; track: Track }
+  /** Готовая страница: плейлист, альбом или артист — открывается как обычная. */
+  | { kind: 'page'; page: BrowsePage }
+
 export interface UndertowApi {
   home(): Promise<Section[]>
   topChart(scope?: ChartScope, force?: boolean): Promise<TopChart>
@@ -406,7 +415,8 @@ export interface UndertowApi {
   downloadsClearFinished(): Promise<DownloadsSnapshot>
   onDownloadsState(cb: (state: DownloadsSnapshot) => void): () => void
   onOfflineProgress(cb: (progress: OfflineProgress) => void): () => void
-  queueGet(): Promise<{ tracks: Track[]; index: number; shuffled: boolean; time: number; savedAt: number } | null>
+  /** main отдаёт SavedQueue: поля `time` нет, есть `savedAt` (MC-22). */
+  queueGet(): Promise<{ tracks: Track[]; index: number; shuffled: boolean; savedAt: number } | null>
   queueSave(state: { tracks: Track[]; index: number; shuffled: boolean }): Promise<void>
   queueClear(): Promise<void>
   flowStart(options?: FlowOptions): Promise<{
@@ -462,8 +472,13 @@ export interface UndertowApi {
   searchYoutube(query: string, limit?: number): Promise<Track[]>
   soundcloudSearch(query: string, limit?: number, offset?: number): Promise<Track[]>
   searchMore(query: string, offset: number, limit?: number): Promise<Track[]>
+  /** Ссылка YouTube / YouTube Music из буфера: трек, плейлист, альбом или артист. */
+  resolveLink(url: string): Promise<LinkTarget>
   resolve(trackId: string, fresh?: boolean, meta?: Track): Promise<ResolvedStream>
-  /** только dev-сборки: в проде каналы не регистрируются */
+  /**
+   * Только dev-сборки. В проде методы есть (контракт preload), но отклоняются
+   * понятной ошибкой, не обращаясь к незарегистрированному каналу (MC-22).
+   */
   debugFileInfo?(trackId: string): Promise<unknown>
   debugYm?(method: string, path: string, body?: string): Promise<unknown>
   state(): Promise<ProviderState>

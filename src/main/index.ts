@@ -11,17 +11,24 @@ import {
   shell,
   Tray
 } from 'electron'
-import type { Rectangle } from 'electron'
+import type { NativeImage, Rectangle } from 'electron'
 import { join } from 'node:path'
 import { startAudioProxy, setLocalRoot } from './audioProxy'
 import { registerIpc } from './ipc'
 import { initUpdater } from './updater'
 import * as presence from './presence'
+import * as smtc from './smtc'
 import { warmFastClient } from './fastStream'
 import * as offline from './offline'
 import * as providers from './providers'
 import { flushLog, log, logPath } from './log'
 import { flushJsonWrites } from './jsonStore'
+import * as library from './library'
+import * as queueStore from './queueStore'
+import * as downloads from './downloads'
+import { killAllYtdlp } from './ytdlp'
+import { flushFlowStores } from './flow'
+import { assertSender, isAppUrl } from './validators'
 
 const BG = '#070a0e'
 const MINI_BG = '#0b0d12'
@@ -45,8 +52,11 @@ interface PlayerReport {
   playing: boolean
   title: string | null
   artist: string | null
+  album: string | null
   source: 'yandex' | 'youtube' | 'local' | 'soundcloud' | null
   position?: number | null
+  durationSec?: number | null
+  coverUrl?: string | null
 }
 
 let win: BrowserWindow | null = null
@@ -55,7 +65,7 @@ let isQuitting = false
 let isMini = false
 let normalBounds: Rectangle | null = null
 let wasMaximized = false
-let player: PlayerReport = { playing: false, title: null, artist: null, source: null }
+let player: PlayerReport = { playing: false, title: null, artist: null, album: null, source: null }
 let closePrompt = false
 /** таймер, который сам снимает «висит диалог закрытия», если рендерер молчит */
 let closePromptTimer: ReturnType<typeof setTimeout> | null = null
@@ -73,9 +83,20 @@ function thumbarDir(): string {
     : join(import.meta.dirname, '../../resources/thumbar')
 }
 
-function thumbarIcon(name: string) {
+/**
+ * Кэш иконок панели задач: `nativeImage.createFromPath` читает PNG с диска,
+ * а раньше вызывался на каждый `player:state` (десятки раз в секунду во время
+ * воспроизведения).
+ */
+const thumbarIconCache = new Map<string, NativeImage>()
+
+function thumbarIcon(name: string): NativeImage {
+  const cached = thumbarIconCache.get(name)
+  if (cached) return cached
   const image = nativeImage.createFromPath(join(thumbarDir(), `${name}.png`))
-  return image.isEmpty() ? nativeImage.createEmpty() : image.resize({ width: 16, height: 16 })
+  const icon = image.isEmpty() ? nativeImage.createEmpty() : image.resize({ width: 16, height: 16 })
+  thumbarIconCache.set(name, icon)
+  return icon
 }
 
 /** Кнопки плеера на панели задач Windows. */
@@ -102,6 +123,14 @@ function openProtocol(raw: string): void {
     return
   }
   showWindow()
+  // MC-16: окно уже есть, но страница ещё грузится (холодный старт, перезагрузка
+  // после падения рендерера). Слать сейчас бессмысленно: подписки в preload/App
+  // ещё не готовы или их вот-вот снесёт перезагрузка — ссылка терялась.
+  // Держим её до did-finish-load, там pendingLink уже разбирается.
+  if (win.webContents.isLoading()) {
+    pendingLink = raw
+    return
+  }
   win.webContents.send('app:link', raw)
 }
 
@@ -165,10 +194,37 @@ function setupMediaKeys(): void {
   bind('MediaPreviousTrack', 'prev')
 }
 
-const trayIconPath = (): string =>
-  app.isPackaged
-    ? join(process.resourcesPath, 'icon.ico')
-    : join(import.meta.dirname, '../../build/icon.ico')
+/**
+ * Иконка приложения для окна/трея.
+ *
+ * В `build/icon.ico` все кадры, включая мелкие, раньше были сжаты PNG-ом
+ * (так умеет Windows-шелл, но Chromium/`nativeImage` такие кадры на части
+ * сборок не декодирует — иконка окна и трей оставались пустыми). Теперь ICO
+ * собран с DIB-кадрами 16…128 (см. `scripts/make-icons.py`), а для рантайма
+ * предпочитаем обычный PNG: `nativeImage` читает его всегда.
+ * Путь запасной — ico: если PNG не доехал из extraResources.
+ */
+function appIconImage(): Electron.NativeImage {
+  const candidates = app.isPackaged
+    ? [join(process.resourcesPath, 'icon.png'), join(process.resourcesPath, 'icon.ico')]
+    : [join(import.meta.dirname, '../../build/window-256.png'), join(import.meta.dirname, '../../build/icon.ico')]
+  for (const path of candidates) {
+    try {
+      const image = nativeImage.createFromPath(path)
+      if (!image.isEmpty()) return image
+    } catch {
+      /* следующий кандидат */
+    }
+  }
+  return nativeImage.createEmpty()
+}
+
+/** 16×16 для трея: Windows сам масштабирует, но лучше дать готовый размер. */
+function trayIconImage(): Electron.NativeImage {
+  const image = appIconImage()
+  if (image.isEmpty()) return nativeImage.createEmpty()
+  return image.resize({ width: 16, height: 16 })
+}
 
 function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
@@ -213,8 +269,25 @@ function dismissClosePrompt(): void {
   if (win && !win.isDestroyed()) win.webContents.send('window:close-dismiss')
 }
 
-function refreshTray(): void {
+/**
+ * Ключ значимого состояния трея. Позиция трека в него не входит: рендерер
+ * шлёт `player:state` на каждый тик, а пересобирать нативное меню и thumbar
+ * на это незачем (MC-23).
+ */
+let trayStateKey = ''
+
+function refreshTray(force = false): void {
   if (!tray) return
+  const key = [
+    player.title ?? '',
+    player.artist ?? '',
+    player.playing ? '1' : '0',
+    player.source ?? '',
+    isMini ? '1' : '0',
+    windowShown() ? '1' : '0'
+  ].join('|')
+  if (!force && key === trayStateKey) return
+  trayStateKey = key
   const title = player.title
     ? clip(`${player.title}${player.artist ? ` — ${player.artist}` : ''}`, 62)
     : 'Undertow'
@@ -266,8 +339,8 @@ function refreshTray(): void {
 function createTray(): void {
   if (tray) return
   try {
-    const image = nativeImage.createFromPath(trayIconPath())
-    tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image.resize({ width: 16, height: 16 }))
+    const image = trayIconImage()
+    tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image)
     tray.on('click', () => (windowShown() ? hideWindow() : showWindow()))
     refreshTray()
   } catch {
@@ -332,14 +405,19 @@ function registerWindowIpc(): void {
   ipcMain.handle('app:env', () => ({ dev: !app.isPackaged, version: app.getVersion() }))
   ipcMain.handle('window:mini-state', () => isMini)
   ipcMain.handle('presence:get', () => presence.getConfig())
-  ipcMain.handle('presence:set', async (_e, next: unknown) =>
-    presence.setConfig((next ?? {}) as { enabled?: boolean })
-  )
+  ipcMain.handle('presence:set', async (e, next: unknown) => {
+    // пишет discord.json — только своё окно
+    if (!assertSender(e)) throw new Error('Запрос отклонён')
+    const enabled = (next as { enabled?: unknown } | null)?.enabled
+    return presence.setConfig(enabled === undefined ? {} : { enabled: Boolean(enabled) })
+  })
   ipcMain.handle('app:startup-get', () => {
     const settings = loginSettings()
     return app.getLoginItemSettings(settings).openAtLogin
   })
-  ipcMain.handle('app:startup-set', (_e, on: unknown) => {
+  ipcMain.handle('app:startup-set', (e, on: unknown) => {
+    // привилегированное действие (запись в реестр автозапуска)
+    if (!assertSender(e)) throw new Error('Запрос отклонён')
     const settings = { ...loginSettings(), openAtLogin: Boolean(on) }
     app.setLoginItemSettings(settings)
     return app.getLoginItemSettings(settings).openAtLogin
@@ -360,6 +438,7 @@ function registerWindowIpc(): void {
       playing: Boolean(report?.playing),
       title: typeof report?.title === 'string' ? report.title : null,
       artist: typeof report?.artist === 'string' ? report.artist : null,
+      album: typeof report?.album === 'string' ? report.album : null,
       source:
         report?.source === 'yandex' ||
         report?.source === 'youtube' ||
@@ -374,6 +453,15 @@ function registerWindowIpc(): void {
       title: player.title,
       artist: player.artist,
       position: typeof report?.position === 'number' ? report.position : null
+    })
+    smtc.update({
+      playing: player.playing,
+      title: player.title,
+      artist: player.artist,
+      album: player.album,
+      position: typeof report?.position === 'number' ? report.position : null,
+      duration: typeof report?.durationSec === 'number' ? report.durationSec : null,
+      coverUrl: typeof report?.coverUrl === 'string' ? report.coverUrl : null
     })
   })
 }
@@ -410,13 +498,11 @@ function placeOnSecondDisplay(window: BrowserWindow): void {
  * Ссылки из поиска/описаний приходят от чужих сервисов. Без этих guard-ов
  * клик по внешней ссылке уводил бы главное окно на произвольный сайт, где
  * уже нет нашего CSP и где можно попытаться дотянуться до preload.
+ *
+ * MC-05: `isAppUrl` живёт в validators и пускает только точный
+ * `renderer/index.html` (в dev — только origin dev-сервера), а не любой
+ * `file://`.
  */
-function isAppUrl(target: string): boolean {
-  const devUrl = process.env['ELECTRON_RENDERER_URL']
-  if (devUrl && target.startsWith(devUrl)) return true
-  return target.startsWith('file://')
-}
-
 function openExternalSafe(raw: string): boolean {
   let url: URL
   try {
@@ -456,11 +542,51 @@ function guardWindow(target: BrowserWindow): void {
   // Вложенные webview не нужны: ни один экран их не создаёт.
   wc.on('will-attach-webview', (event) => event.preventDefault())
 
-  // Рендерер умер (OOM, падение GPU-процесса): окно не должно остаться серым.
+  // MC-17: рендерер умер (OOM, падение GPU-процесса). Безусловный `reload()`
+  // на детерминированном падении давал бесконечный цикл перезагрузок. Считаем
+  // падения за окно времени и после третьего показываем диалог/безопасный
+  // режим вместо нового reload.
+  const crashTimes: number[] = []
+  let crashDialogOpen = false
   wc.on('render-process-gone', (_event, details) => {
     log('renderer gone', details.reason, details.exitCode)
     if (!win || win.isDestroyed()) return
     if (details.reason === 'clean-exit') return
+    const now = Date.now()
+    while (crashTimes.length && now - crashTimes[0] > 30_000) crashTimes.shift()
+    crashTimes.push(now)
+    if (crashTimes.length >= 3) {
+      log('renderer: 3 падения за 30 с — безопасный режим без бесконечного reload')
+      if (crashDialogOpen) return
+      crashDialogOpen = true
+      void dialog
+        .showMessageBox({
+          type: 'error',
+          title: 'Undertow',
+          message: 'Окно приложения несколько раз подряд завершилось с ошибкой.',
+          detail:
+            'Перезагрузить окно? Если проблема повторяется, закройте приложение и пришлите лог: ' +
+            logPath(),
+          buttons: ['Перезагрузить окно', 'Закрыть приложение'],
+          defaultId: 0,
+          cancelId: 1,
+          noLink: true
+        })
+        .then((answer) => {
+          crashDialogOpen = false
+          if (answer.response === 0) {
+            crashTimes.length = 0
+            if (win && !win.isDestroyed()) win.webContents.reload()
+            return
+          }
+          isQuitting = true
+          app.quit()
+        })
+        .catch(() => {
+          crashDialogOpen = false
+        })
+      return
+    }
     win.webContents.reload()
   })
 }
@@ -481,8 +607,13 @@ function applyCsp(): void {
   if (dev) media.push(dev.replace('http://', 'ws://'), dev)
   const policy = [
     "default-src 'self'",
-    // React в dev подгружает HMR-клиент и eval'ит source maps
-    dev ? `script-src 'self' 'unsafe-inline' ${dev}` : "script-src 'self' 'unsafe-inline'",
+    // React в dev подгружает HMR-клиент и eval'ит source maps, поэтому
+    // unsafe-inline/unsafe-eval живут только в dev-ветке. В проде
+    // script-src 'self' без unsafe-inline — иначе CSP не защищает от
+    // инъекции inline-скрипта (MC-07).
+    dev
+      ? `script-src 'self' 'unsafe-inline' 'unsafe-eval' ${dev}`
+      : "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob: https:",
     `media-src ${media.join(' ')}`,
@@ -508,6 +639,14 @@ function applyCsp(): void {
       }
     })
   })
+
+  // MC-06: приложению не нужны камера/микрофон/геолокация/уведомления.
+  // Без явного deny-all решение зависело от версии Electron; теперь любой
+  // запрос разрешения и любая проверка разрешения отклоняются.
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false)
+  })
+  session.defaultSession.setPermissionCheckHandler(() => false)
 }
 
 function createWindow(): void {
@@ -519,7 +658,7 @@ function createWindow(): void {
     show: false,
     backgroundColor: BG,
     title: 'Undertow',
-    icon: app.isPackaged ? join(process.resourcesPath, 'icon.ico') : join(import.meta.dirname, '../../build/icon.ico'),
+    icon: appIconImage(),
     titleBarStyle: 'hidden',
     titleBarOverlay: { color: BG, symbolColor: '#8b9cb0', height: 46 },
     autoHideMenuBar: true,
@@ -538,6 +677,9 @@ function createWindow(): void {
   })
 
   placeOnSecondDisplay(win)
+  // Явно фиксируем иконку окна: на Windows это иконка кнопки на панели задач.
+  const windowIcon = appIconImage()
+  if (!windowIcon.isEmpty()) win.setIcon(windowIcon)
   win.once('ready-to-show', () => {
     if (startHidden) win?.hide()
     else win?.show()
@@ -567,9 +709,9 @@ function createWindow(): void {
     if (!isQuitting) hideWindow()
   })
   win.on('moved', () => snapMiniToEdges())
-  win.on('show', refreshTray)
-  win.on('hide', refreshTray)
-  win.on('restore', refreshTray)
+  win.on('show', () => refreshTray(true))
+  win.on('hide', () => refreshTray(true))
+  win.on('restore', () => refreshTray(true))
 
   // В dev полезно видеть консоль рендерера в терминале
   win.webContents.on('console-message', (event) => {
@@ -670,7 +812,14 @@ if (!singleInstance) {
       createWindow()
       createTray()
       initUpdater()
-      void presence.init()
+      // Необязательные подсистемы не должны ронять запуск и не должны
+      // превращаться в «фатальную ошибку» через unhandledRejection (MC-15).
+      void presence.init().catch((e: unknown) => {
+        log('presence init failed:', e instanceof Error ? e.message : String(e))
+      })
+      void smtc.start().catch((e: unknown) => {
+        log('smtc start failed:', e instanceof Error ? e.message : String(e))
+      })
 
       // Быстрый InnerTube-клиент греем в фоне: первый resolve не должен
       // платить за создание сессии, но и запуск окна задерживать нельзя.
@@ -693,19 +842,61 @@ if (!singleInstance) {
     .catch((e: unknown) => reportFatal('whenReady', e))
 }
 
+/**
+ * MC-02: единый сброс состояния на выходе.
+ *
+ * `flushJsonWrites` дожидается только уже поставленных в очередь записей, а
+ * дебаунс-таймеры library (250 мс), queueStore (500 мс) и downloads (2.5 с)
+ * на `before-quit` не срабатывали вовсе — последний лайк/очередь/статус
+ * загрузки терялись. Здесь сначала принудительно флашим модули (каждый сам
+ * отменяет свой таймер), затем ждём очереди jsonStore и буфер лога.
+ */
+async function flushAll(): Promise<void> {
+  try {
+    library.flush()
+  } catch (e) {
+    log('flushAll: library', e instanceof Error ? e.message : String(e))
+  }
+  try {
+    queueStore.flush()
+  } catch (e) {
+    log('flushAll: queueStore', e instanceof Error ? e.message : String(e))
+  }
+  // S10: сессия и вкус «Течения» тоже копятся в дебаунсе — иначе последние
+  // прослушанные/пропущенные треки не попадут на диск перед выходом.
+  try {
+    flushFlowStores()
+  } catch (e) {
+    log('flushAll: flow', e instanceof Error ? e.message : String(e))
+  }
+  await Promise.allSettled([downloads.flush(), flushLog()])
+  // скачанные/библиотечные записи могли встать в очередь только что
+  await flushJsonWrites()
+  await flushLog()
+}
+
 app.on('before-quit', (event) => {
   isQuitting = true
+  // F16/A-07-контракт: дочерние процессы yt-dlp не должны переживать main.
+  try {
+    killAllYtdlp()
+  } catch (e) {
+    log('killAllYtdlp failed:', e instanceof Error ? e.message : String(e))
+  }
+  smtc.stop()
   globalShortcut.unregisterAll()
   if (tray) {
     tray.destroy()
     tray = null
   }
-  // Не теряем последние записи: дожидаемся очередей JSON-хранилищ и буфера лога.
-  if (!quitFlushed) {
-    event.preventDefault()
-    quitFlushed = true
-    void Promise.allSettled([flushJsonWrites(), flushLog()]).finally(() => app.exit(0))
-  }
+  // QC-02: до завершения flush процесс не должен выйти — даже если пользователь
+  // нажал «Выход» повторно (второй before-quit). Завершаем только через app.exit.
+  event.preventDefault()
+  if (quitFlushed) return
+  quitFlushed = true
+  // Страховка: сбой файловой системы не должен оставить приложение висеть навсегда.
+  const watchdog = new Promise<void>((resolve) => setTimeout(resolve, 5000))
+  void Promise.race([flushAll(), watchdog]).finally(() => app.exit(0))
 })
 
 app.on('window-all-closed', () => {

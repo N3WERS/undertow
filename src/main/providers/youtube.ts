@@ -7,13 +7,13 @@
  *  - аудио-URL          — быстрый InnerTube (IOS) с fallback на yt-dlp.
  */
 import type { Innertube } from 'youtubei.js'
-import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
 import { ytFormats, ytSearch } from '../ytdlp'
 import { probeStream, registerStreamFallback } from '../audioProxy'
 import { fastAudio } from '../fastStream'
 import { log } from '../log'
+import { ErrorCodes, ProviderError } from '../errors'
 import { readJson, writeJson } from '../jsonStore'
 import { LruCache, ttlFromExpire } from '../../shared/lru'
 import { dedupeBy, depthFor, paginate } from '../../shared/paginate'
@@ -202,6 +202,29 @@ function toTrack(item: ParserItem): Track | null {
   }
 }
 
+/**
+ * S1: элемент списка YouTube Music узнаём по ФОРМЕ, а не по
+ * `constructor?.name`. Раньше здесь было сравнение с `MusicResponsiveListItem` /
+ * `MusicTwoRowItem`: после обновления youtubei.js имена классов менялись или
+ * минифицировались, и каталог/поиск/страницы молча становились пустыми.
+ *
+ * Признаки формы, которые реально используются:
+ *  - `item_type` (song/video/album/artist/playlist);
+ *  - `video_id`/`id` + `title`/`name`;
+ *  - `flex_columns` — колонки карточки.
+ */
+function looksLikeMusicItem(node: Record<string, unknown>): boolean {
+  const itemType = typeof node.item_type === 'string' ? node.item_type : ''
+  const hasVideo = typeof node.video_id === 'string' && node.video_id.length > 0
+  const hasFlex = Array.isArray(node.flex_columns)
+  const named = typeof node.name === 'string' || typeof node.title === 'string'
+  // Основные признаки строки/карточки каталога: video_id + колонки.
+  if (hasVideo && (hasFlex || itemType)) return true
+  if (!itemType) return false
+  if (hasFlex) return true
+  return named && (typeof node.id === 'string' || typeof node.playlist_id === 'string')
+}
+
 /** Обходит дерево ответа и вытаскивает все элементы списков музыки. */
 function collectItems(node: unknown, out: ParserItem[] = [], depth = 0): ParserItem[] {
   if (!node || typeof node !== 'object' || depth > 12) return out
@@ -209,12 +232,12 @@ function collectItems(node: unknown, out: ParserItem[] = [], depth = 0): ParserI
     for (const n of node) collectItems(n, out, depth + 1)
     return out
   }
-  const name = (node as object).constructor?.name
-  if (name === 'MusicResponsiveListItem' || name === 'MusicTwoRowItem') {
-    out.push(node as ParserItem)
+  const obj = node as Record<string, unknown>
+  if (looksLikeMusicItem(obj)) {
+    out.push(obj as ParserItem)
     return out
   }
-  for (const v of Object.values(node as Record<string, unknown>)) {
+  for (const v of Object.values(obj)) {
     if (v && typeof v === 'object') collectItems(v, out, depth + 1)
   }
   return out
@@ -237,37 +260,99 @@ export interface YmSearchAll {
   playlists: YmPlaylistRef[]
 }
 
+/*
+ * S22: короткий кэш поиска по нормализованному запросу. Каждый поиск — это
+ * четыре InnerTube-запроса; при переходах «Главная ↔ поиск» они повторялись.
+ */
+const SEARCH_ALL_TTL = 5 * 60_000
+const searchAllCache = new LruCache<YmSearchAll>({ max: 60, ttlMs: SEARCH_ALL_TTL })
+
+function normalizeQuery(query: string): string {
+  return query
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function emptySearchAll(): YmSearchAll {
+  return { tracks: [], albums: [], artists: [], playlists: [] }
+}
+
+/** S1: счётчики распознанных элементов — чтобы пустая выдача не была «тихой». */
+function logParser(kind: string, query: string, counters: Record<string, number>): void {
+  log('yt parser:', kind, `query=${query}`, JSON.stringify(counters))
+}
+
 export async function musicSearchAll(query: string): Promise<YmSearchAll> {
   const q = query.trim()
-  if (!q) return { tracks: [], albums: [], artists: [], playlists: [] }
+  if (!q) return emptySearchAll()
+  const key = normalizeQuery(q)
+  const cached = searchAllCache.get(key)
+  if (cached) return cached
   const yt = await client()
+  // S1: ошибки по типам поиска не глотаем молча — считаем их и пишем в лог.
+  let failed = 0
+  const attempt = <T,>(job: Promise<T>): Promise<T | null> =>
+    job.catch((e: unknown) => {
+      failed += 1
+      log('yt parser: запрос поиска не удался', e instanceof Error ? e.message.slice(0, 160) : String(e))
+      return null
+    })
   const [songs, albums, artists, playlists] = await Promise.all([
-    yt.music.search(q, { type: 'song' }).catch(() => null),
-    yt.music.search(q, { type: 'album' }).catch(() => null),
-    yt.music.search(q, { type: 'artist' }).catch(() => null),
-    yt.music.search(q, { type: 'playlist' }).catch(() => null)
+    attempt(yt.music.search(q, { type: 'song' })),
+    attempt(yt.music.search(q, { type: 'album' })),
+    attempt(yt.music.search(q, { type: 'artist' })),
+    attempt(yt.music.search(q, { type: 'playlist' }))
   ])
+  // Ни один раздел не ответил — это сбой источника, а не «ничего не найдено».
+  if (failed === 4) {
+    throw new ProviderError(
+      ErrorCodes.PARSER,
+      'YouTube Music временно недоступен: не ответил ни один раздел поиска'
+    )
+  }
+  const rawSongs = collectItems(songs)
+  const rawAlbums = collectItems(albums)
+  const rawArtists = collectItems(artists)
+  const rawPlaylists = collectItems(playlists)
   const tracks = dedupe(
-    collectItems(songs)
+    rawSongs
       .map((item) => musicTrack(item, undefined, { artist: undefined, artistId: undefined }))
       .filter((t): t is Track => t !== null && t.playable)
   ).slice(0, 24)
   const albumRefs = dedupe(
-    collectItems(albums)
+    rawAlbums
       .map(albumRefOf)
       .filter((a): a is YmAlbumRef => a !== null)
   ).slice(0, 12)
   const artistRefs = dedupe(
-    collectItems(artists)
+    rawArtists
       .map(artistRefOf)
       .filter((a): a is YmArtistRef => a !== null)
   ).slice(0, 12)
   const playlistRefs = dedupe(
-    collectItems(playlists)
+    rawPlaylists
       .map(playlistRefOf)
       .filter((p): p is YmPlaylistRef => p !== null)
   ).slice(0, 12)
-  return { tracks, albums: albumRefs, artists: artistRefs, playlists: playlistRefs }
+  const counters = {
+    songsRaw: rawSongs.length,
+    songs: tracks.length,
+    albums: albumRefs.length,
+    artists: artistRefs.length,
+    playlists: playlistRefs.length,
+    failed
+  }
+  // Пишем только деградацию: в норме поиск не должен засорять лог.
+  if (!tracks.length && !albumRefs.length && !artistRefs.length && !playlistRefs.length) {
+    logParser('пустая выдача поиска', q, counters)
+  } else if (rawSongs.length && !tracks.length) {
+    logParser('строки песен не распознаны', q, counters)
+  }
+  const result: YmSearchAll = { tracks, albums: albumRefs, artists: artistRefs, playlists: playlistRefs }
+  searchAllCache.set(key, result)
+  return result
 }
 
 function playlistRefOf(item: ParserItem): YmPlaylistRef | null {
@@ -310,8 +395,85 @@ export async function musicPlaylist(id: string): Promise<{
   }
 }
 
+/* ----------------------- ссылки из буфера обмена ------------------------ */
+
+/** Первый `browseId` в ответе InnerTube (для `/navigation/resolve_url`). */
+function firstBrowseId(node: unknown, depth = 0): string | null {
+  if (!node || typeof node !== 'object' || depth > 10) return null
+  const obj = node as Record<string, unknown>
+  if (typeof obj.browseId === 'string' && obj.browseId) return obj.browseId
+  for (const value of Object.values(obj)) {
+    const found = firstBrowseId(value, depth + 1)
+    if (found) return found
+  }
+  return null
+}
+
+/**
+ * Трек по id видео — для ссылок, вставленных в поиск.
+ *
+ * Метаданные берём из `getBasicInfo` (дешёвый запрос без ссылок на звук):
+ * название, канал, длительность и обложку. Плеер потом сам разрешит поток.
+ */
+export async function videoTrack(videoId: string): Promise<Track> {
+  const yt = await client()
+  const info = await yt.getBasicInfo(videoId)
+  const basic = (info.basic_info ?? {}) as unknown as Record<string, unknown>
+  const title = text(basic.title) || 'Видео YouTube'
+  const artist = text(basic.author)
+  const duration = typeof basic.duration === 'number' && basic.duration > 0 ? basic.duration : null
+  const thumbnails = basic.thumbnail ?? basic.thumbnails
+  return {
+    id: `yt:${videoId}`,
+    provider: 'youtube',
+    title,
+    artist,
+    artistId: text(basic.channel_id) || undefined,
+    durationSec: duration,
+    coverUrl: bigCover(image({ thumbnails })),
+    kind: 'video',
+    playable: true
+  }
+}
+
+/**
+ * id канала по ссылке или `@handle`: InnerTube сам разрешает любой URL
+ * (`/navigation/resolve_url`), поэтому не нужно угадывать формат ссылки.
+ */
+export async function channelIdOf(url: string): Promise<string | null> {
+  const yt = await client()
+  const res = (await yt.actions.execute('/navigation/resolve_url', { url })) as unknown
+  const data = (res as { data?: unknown }).data ?? res
+  const browseId = firstBrowseId(data)
+  return browseId && looksLikeChannel(browseId) ? browseId : null
+}
+
+/**
+ * id альбома (`MPREb…`) по аудио-плейлисту альбома (`OLAK5uy…`).
+ *
+ * Так делится альбом из YouTube Music: в ссылке нет id альбома, но первый же
+ * элемент плейлиста несёт ссылку на настоящую страницу альбома.
+ */
+export async function albumIdOfPlaylist(playlistId: string): Promise<string | null> {
+  const yt = await client()
+  const page = (await yt.music.getPlaylist(playlistId)) as unknown as { contents?: unknown[] }
+  for (const item of page.contents ?? []) {
+    const album = (item as { album?: { id?: unknown } }).album
+    const id = album && typeof album.id === 'string' ? album.id : ''
+    if (id.startsWith('MPREb_')) return id
+  }
+  return null
+}
+
+/** S22: «Обзор» кэшируем на 10 минут; force сбрасывает (кнопка «обновить»). */
+const EXPLORE_TTL = 10 * 60_000
+const exploreCache = new LruCache<Section[]>({ max: 4, ttlMs: EXPLORE_TTL })
+
 /** Лента «Обзор»: Новые альбомы и синглы / В тренде / Новые клипы. */
-export async function explore(): Promise<Section[]> {
+export async function explore(force = false): Promise<Section[]> {
+  if (force) exploreCache.clear()
+  const cached = exploreCache.get('home')
+  if (cached) return cached
   const yt = await client()
   const res = (await yt.music.getExplore()) as unknown as { sections?: ParserItem[] }
   const sections: Section[] = []
@@ -325,6 +487,15 @@ export async function explore(): Promise<Section[]> {
     const layout: Section['layout'] = items.some((t) => t.playable) && items[0].kind === 'song' ? 'list' : 'grid'
     sections.push({ id: `explore-${i}`, title, layout, items })
   }
+  // S1: пустой/нераспознанный «Обзор» — это деградация источника, а не
+  // «на главной просто нет рекомендаций». Логируем счётчики и сообщаем наверх.
+  if (!sections.length) {
+    logParser('пустой Обзор', '', {
+      sections: Array.isArray(res.sections) ? res.sections.length : 0
+    })
+    throw new ProviderError(ErrorCodes.PARSER, 'YouTube Music не отдал ленту «Обзор»')
+  }
+  exploreCache.set('home', sections)
   return sections
 }
 
@@ -354,13 +525,13 @@ const searchCache = new LruCache<{ depth: number; tracks: Track[] }>({
   ttlMs: SEARCH_CACHE_TTL
 })
 
-async function searchDeep(query: string, depth: number): Promise<Track[]> {
+async function searchDeep(query: string, depth: number, signal?: AbortSignal): Promise<Track[]> {
   // Кэш по запросу, а не по глубине: если уже лежит выдача не короче нужной,
   // повторный yt-dlp не запускаем (иначе догрузка страницы N+1 стоила бы процесса).
   const cached = searchCache.get(query)
   if (cached && cached.depth >= depth) return cached.tracks
 
-  const raw = await ytSearch(query, depth)
+  const raw = await ytSearch(query, depth, signal)
   const tracks = raw
     .filter((e) => !e.isLive && (e.duration == null || e.duration <= 20 * 60))
     .map((e) => ({
@@ -379,9 +550,10 @@ async function searchDeep(query: string, depth: number): Promise<Track[]> {
   return tracks
 }
 
-export async function search(query: string, limit = 24): Promise<Track[]> {
+/** S4: необязательный `signal` — поиск тоже должен отменяться при смене трека. */
+export async function search(query: string, limit = 24, signal?: AbortSignal): Promise<Track[]> {
   const want = Math.max(1, Math.floor(limit) || 1)
-  const tracks = await searchDeep(query, depthFor(0, want, want, SEARCH_MAX))
+  const tracks = await searchDeep(query, depthFor(0, want, want, SEARCH_MAX), signal)
   return tracks.slice(0, want)
 }
 
@@ -450,12 +622,24 @@ function pumpResolves(): void {
   }
 }
 
-function withResolveSlot<T>(priority: number, fn: () => Promise<T>, key?: string): Promise<T> {
+function withResolveSlot<T>(priority: number, fn: () => Promise<T>, key?: string, signal?: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ProviderError(ErrorCodes.ABORTED, 'resolve отменён'))
+      return
+    }
+    // S4: отмена должна снимать задачу ИЗ ОЧЕРЕДИ, а не ждать, пока она
+    // начнётся: иначе слот MAX_RESOLVES освобождается только после запуска.
+    const onAbort = (): void => {
+      const at = resolveQueue.indexOf(task)
+      if (at >= 0) resolveQueue.splice(at, 1)
+      reject(new ProviderError(ErrorCodes.ABORTED, 'resolve отменён'))
+    }
     const task: ResolveTask = {
       priority,
       key,
       run: async () => {
+        signal?.removeEventListener('abort', onAbort)
         try {
           resolve(await fn())
         } catch (e) {
@@ -463,7 +647,8 @@ function withResolveSlot<T>(priority: number, fn: () => Promise<T>, key?: string
         }
       }
     }
-    task.cancel = reject
+    task.cancel = onAbort
+    signal?.addEventListener('abort', onAbort, { once: true })
     const at = resolveQueue.findIndex((t) => t.priority < priority)
     if (at < 0) resolveQueue.push(task)
     else resolveQueue.splice(at, 0, task)
@@ -547,15 +732,22 @@ async function pickCandidate(
   })
 }
 
-async function resolveSlow(videoId: string, trackId: string, signal?: AbortSignal): Promise<ResolvedStream> {
+async function resolveSlow(
+  videoId: string,
+  trackId: string,
+  signal?: AbortSignal,
+  priority = 1
+): Promise<ResolvedStream> {
   // Первый клиент — обычный web. Если все его узлы мертвы, пробуем
   // альтернативные клиенты: они получают другой набор CDN-адресов.
   const clients: (string | undefined)[] = [undefined, 'web_safari', 'tv']
+  // S4: приоритет yt-dlp: пользовательский резолв (priority > 0) важнее прогрева.
+  const ytdlpPriority = priority > 0 ? 0 : 1
   for (const client of clients) {
-    if (signal?.aborted) throw new Error('resolve отменён')
+    if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'resolve отменён')
     try {
       const t0 = Date.now()
-      const candidates = await ytFormats(videoId, client)
+      const candidates = await ytFormats(videoId, client, signal, ytdlpPriority)
       log('yt candidates', videoId, client || 'default', candidates.length, Date.now() - t0 + 'ms')
       if (!candidates.length) continue
       const best = await pickCandidate(candidates, signal)
@@ -584,10 +776,11 @@ async function resolveSlow(videoId: string, trackId: string, signal?: AbortSigna
       saveStreamCacheSoon()
       return stream
     } catch (e) {
+      if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'resolve отменён')
       log('yt resolve err', videoId, client || 'default', e instanceof Error ? e.message.slice(0, 140) : String(e))
     }
   }
-  throw new Error('Не удалось получить рабочий поток')
+  throw new ProviderError(ErrorCodes.YTDLP, 'Не удалось получить рабочий поток')
 }
 
 const fastFallbackPending = new Set<string>()
@@ -610,18 +803,49 @@ function isFastUrl(url: string): boolean {
 function startFastFallback(videoId: string, trackId: string, fastUrl: string): void {
   if (fastFallbackPending.has(trackId)) return
   fastFallbackPending.add(trackId)
-  const slow = withResolveSlot(1, () => resolveSlow(videoId, trackId), trackId)
+  const slow = withResolveSlot(1, () => resolveSlow(videoId, trackId, undefined, 1), trackId)
   registerStreamFallback(fastUrl, slow.then((s) => s.url))
   void slow
     .catch((e) => log('fast fallback err', videoId, e instanceof Error ? e.message.slice(0, 120) : String(e)))
     .finally(() => fastFallbackPending.delete(trackId))
 }
 
-export async function resolveStream(trackId: string, fresh = false, priority = 1): Promise<ResolvedStream> {
+/** Оборачивает промис отменой: fastAudio не принимает сигнал, но задерживать слот нельзя. */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(new ProviderError(ErrorCodes.ABORTED, 'resolve отменён'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(new ProviderError(ErrorCodes.ABORTED, 'resolve отменён'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    )
+  })
+}
+
+/**
+ * S4: необязательные `priority`/`signal`. `signal` доходит до yt-dlp (через
+ * resolveSlow → ytFormats), снимает задачу из очереди и освобождает слот
+ * MAX_RESOLVES на любом пути — включая отмену и таймаут.
+ */
+export async function resolveStream(
+  trackId: string,
+  fresh = false,
+  priority = 1,
+  signal?: AbortSignal
+): Promise<ResolvedStream> {
   loadStreamCache()
   // 4.5/4.11: fresh означает «ссылка протухла» (403/410) — старая запись в
   // кэше заведомо не годится, иначе пере-резолв вернул бы ту же ссылку.
   if (fresh) streamCache.delete(trackId)
+  if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'resolve отменён')
   const cached = cacheEntry(trackId)
   if (cached) {
     // Старая быстрая ссылка в кэше: полный URL мог не успеть сохраниться.
@@ -632,7 +856,7 @@ export async function resolveStream(trackId: string, fresh = false, priority = 1
     return cached.stream
   }
   const pending = resolving.get(trackId)
-  if (pending) return pending
+  if (pending) return abortable(pending, signal)
 
   const job = withResolveSlot(priority, async () => {
     const videoId = videoIdOf(trackId)
@@ -640,7 +864,7 @@ export async function resolveStream(trackId: string, fresh = false, priority = 1
     // Быстрый InnerTube-путь только для интерактивного запроса. Прогрев
     // очереди остаётся на yt-dlp, чтобы не плодить фоновые процессы.
     if (!fresh && priority > 0) {
-      const fast = await fastAudio(videoId, 1200)
+      const fast = await abortable(fastAudio(videoId, 1200), signal)
       if (fast) {
         const stream: ResolvedStream = {
           url: fast.url,
@@ -658,8 +882,8 @@ export async function resolveStream(trackId: string, fresh = false, priority = 1
       }
     }
 
-    return resolveSlow(videoId, trackId)
-  }, trackId)
+    return resolveSlow(videoId, trackId, signal, priority)
+  }, trackId, signal)
   resolving.set(trackId, job)
   try {
     return await job
@@ -872,8 +1096,15 @@ export async function relatedTracks(videoId: string, limit = 40): Promise<Track[
         return musicTrack(typeof id === 'string' ? { ...row, id } : row)
       })
       .filter((t): t is Track => t !== null && t.playable && t.id !== `yt:${videoId}`)
+    // S1: пустой Up next — частая деградация YouTube Music, раньше о ней не
+    // было ни строчки в логе, и «Течение» выглядело просто пустым.
+    if (rows.length && !tracks.length) {
+      logParser('строки Up next не распознаны', videoId, { rows: rows.length })
+    }
     return dedupe(tracks).slice(0, limit)
-  } catch {
+  } catch (e) {
+    // (в) пустой результат оставляем, но причину фиксируем в логе.
+    log('yt related: ошибка Up next', videoId, e instanceof Error ? e.message.slice(0, 160) : String(e))
     return []
   }
 }
@@ -1069,6 +1300,14 @@ export async function musicArtist(ref: { id?: string; name?: string }): Promise<
   }
 
   const tracks = rows.map((r) => musicTrack(r)).filter((t): t is Track => t !== null)
+  // S1: счётчики распознанного — по ним видно деградацию схемы YouTube Music.
+  if (!tracks.length) {
+    logParser('страница артиста без треков', id, {
+      sections: sections.length,
+      shelfRows: (shelf?.contents ?? []).length,
+      rows: rows.length
+    })
+  }
   const albums: YmAlbumRef[] = []
   const related: YmArtistRef[] = []
   for (const sec of sections) {
@@ -1079,7 +1318,6 @@ export async function musicArtist(ref: { id?: string; name?: string }): Promise<
       if (artist) related.push(artist)
     }
   }
-
   const value: YmArtistProfile = {
     id,
     name: text((page.header as { title?: unknown })?.title) || ref.name || 'Артист',
@@ -1088,7 +1326,8 @@ export async function musicArtist(ref: { id?: string; name?: string }): Promise<
     albums: dedupe(albums),
     related: dedupe(related)
   }
-  artistCache.set(id, value)
+  // Пустую страницу не кэшируем: иначе один сбой схемы залипнет на 30 минут.
+  if (tracks.length || value.albums.length) artistCache.set(id, value)
   return value
 }
 
@@ -1166,7 +1405,9 @@ async function searchAlbum(ref: { artist?: string; title: string }): Promise<YmA
   let res: unknown
   try {
     res = await yt.music.search(query, { type: 'album' })
-  } catch {
+  } catch (e) {
+    // S1(в): пустой результат оставляем, причину — в лог.
+    log('yt album search: ошибка', query.slice(0, 80), e instanceof Error ? e.message.slice(0, 140) : String(e))
     return null
   }
   const refs = collectItems(res as ParserItem[])
@@ -1229,7 +1470,8 @@ export async function musicAlbumOfTrack(ref: {
   let res: unknown
   try {
     res = await yt.music.search(first ? `${first} ${clean}` : clean, { type: 'song' })
-  } catch {
+  } catch (e) {
+    log('yt album-of-track: ошибка поиска', clean.slice(0, 80), e instanceof Error ? e.message.slice(0, 140) : String(e))
     return null
   }
 
@@ -1296,7 +1538,9 @@ export async function albumYear(title: string, artist?: string): Promise<string 
       .sort((a, b) => b.score - a.score)[0]
     yearCache.set(key, best?.year ?? null)
     return best?.year ?? null
-  } catch {
+  } catch (e) {
+    // S1(в): год необязателен, но причину промаха фиксируем в логе.
+    log('yt album year: ошибка', title.slice(0, 80), e instanceof Error ? e.message.slice(0, 140) : String(e))
     yearCache.set(key, null)
     return null
   }

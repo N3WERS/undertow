@@ -23,7 +23,23 @@ export function useDownloads(): DownloadsSnapshot {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }
 
-window.undertow.onDownloadsState((next) => emit(next))
+let initialized = false
+
+/**
+ * Подписка на состояние загрузок и первичный запрос списка.
+ * Вызывается из `initStores()` в main.tsx, а не на импорте модуля: иначе
+ * подписку нельзя снять (dev/HMR давал дубли слушателей и лишний IPC).
+ */
+export function initDownloads(): () => void {
+  if (initialized) return () => undefined
+  initialized = true
+  const off = window.undertow.onDownloadsState((next) => emit(next))
+  void refreshDownloads()
+  return () => {
+    initialized = false
+    off()
+  }
+}
 
 export function refreshDownloads(): Promise<void> {
   if (loading) return loading

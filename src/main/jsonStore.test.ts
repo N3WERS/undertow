@@ -59,6 +59,28 @@ describe('jsonStore: запись', () => {
     assert.deepEqual(order, [1, 2])
     fs.rmSync(dir, { recursive: true, force: true })
   })
+
+  it('ошибка записи доходит до вызывающего (не глотается)', async () => {
+    const { dir, file } = tmpFile()
+    // путь «внутри» обычного файла: mkdir/rename гарантированно падают
+    const impossible = path.join(file, 'nested', 'state.json')
+    fs.writeFileSync(file, 'x', 'utf8')
+    await assert.rejects(() => writeJson(impossible, { n: 1 }))
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('writeJsonSync не перетирает более новую queued-запись', async () => {
+    const { dir, file } = tmpFile()
+    await writeJson(file, { n: 1 })
+    // ставим в очередь «более новую» запись и сразу же зовём синхронную:
+    // они должны выполниться в порядке вызова, последняя операция побеждает
+    const queued = writeJson(file, { n: 3 })
+    writeJsonSync(file, { n: 2 })
+    await queued
+    await flushJsonWrites()
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { n: 2 })
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
 })
 
 describe('jsonStore: чтение', () => {

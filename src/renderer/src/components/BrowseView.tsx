@@ -63,7 +63,7 @@ export default function BrowseView({
   const genreArtist = page
     ? kind === 'artist'
       ? page.title
-      : page.tracks[0]?.artist ?? page.subtitle.split('·')[0]?.trim() ?? ''
+      : (page.tracks[0]?.artist ?? page.subtitle?.split('·')[0]?.trim() ?? '')
     : ''
   const firstYmId = page?.tracks[0]
   const trackYmId =

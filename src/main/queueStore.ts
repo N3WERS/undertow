@@ -16,7 +16,8 @@ import { app } from 'electron'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Track } from './providers/types'
-import { readJson, writeJson } from './jsonStore'
+import { enqueue, readJson, writeJson } from './jsonStore'
+import { log } from './log'
 
 const FILE_VERSION = 1 as const
 const MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000
@@ -145,8 +146,12 @@ export function flush(): void {
   const data = state
   if (!data) return
   // jsonStore сам сериализует записи по файлу: клики по следующему треку
-  // не могут обогнать предыдущую запись и записать устаревший индекс
-  void writeJson(filePath(), data)
+  // не могут обогнать предыдущую запись и записать устаревший индекс.
+  // Снимок на момент вызова: сериализация в очереди не должна читать уже
+  // изменённый state.
+  void writeJson(filePath(), structuredClone(data)).catch((e: unknown) =>
+    log('queueStore: не удалось сохранить очередь', e instanceof Error ? e.message : String(e))
+  )
 }
 
 /** Полная замена сохранённой очереди (при изменении состава). */
@@ -176,7 +181,12 @@ export function load(): SavedQueue | null {
   return { tracks: data.tracks, index: data.index, shuffled: data.shuffled, savedAt: data.at }
 }
 
-/** Очистить очередь: удаляем файл, чтобы следующий запуск не «воскрешал» её. */
+/**
+ * Очистить очередь. Удаление файла выполняется **в той же очереди записей**:
+ * иначе уже поставленная `writeJson(state)` могла отработать после `rmSync` и
+ * «воскресить» очередь на диске. После очистки `state` — null, поэтому
+ * последующие flush ничего не пишут.
+ */
 export function clear(): void {
   state = null
   loaded = true
@@ -184,10 +194,10 @@ export function clear(): void {
     clearTimeout(saveTimer)
     saveTimer = null
   }
-  try {
+  void enqueue(filePath(), () => {
     rmSync(filePath(), { force: true })
     rmSync(`${filePath()}.bak`, { force: true })
-  } catch {
-    /* ignore */
-  }
+  }).catch((e: unknown) =>
+    log('queueStore: не удалось очистить очередь', e instanceof Error ? e.message : String(e))
+  )
 }

@@ -1,4 +1,5 @@
 import type { ReleaseItem } from '../../../shared/types'
+import { fmtDateTime } from '../format'
 import { IconPlay, IconRefresh, IconSpark } from './Icons'
 
 interface Data {
@@ -91,12 +92,7 @@ function ageDays(date?: string): number | null {
 
 function updatedLabel(ts: number): string {
   if (!ts) return ''
-  return new Date(ts).toLocaleString('ru-RU', {
-    day: 'numeric',
-    month: 'long',
-    hour: '2-digit',
-    minute: '2-digit'
-  })
+  return fmtDateTime(ts)
 }
 
 export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, onPlay }: Props) {

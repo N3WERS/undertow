@@ -1,6 +1,6 @@
 {
   "name": "undertow",
-  "version": "0.8.4",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "description": "Undertow — personal music streaming client",
@@ -14,8 +14,9 @@
     "check": "npm run typecheck && npm run lint && npm test",
     "build": "npm run typecheck && electron-vite build",
     "preview": "electron-vite preview",
-    "dist": "npm run typecheck && npm run build:helper && npm run zapret:manifest && electron-vite build && electron-builder --win --publish never",
+    "dist": "npm run typecheck && npm run build:helper && npm run zapret:manifest && electron-vite build && electron-builder --win --publish never && npm run verify:release -- --artifacts --bundle",
     "dist:dir": "npm run typecheck && npm run build:helper && npm run zapret:manifest && electron-vite build && electron-builder --win --dir",
+    "verify:release": "node --experimental-strip-types scripts/verify-release.ts",
     "build:helper": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-helper.ps1",
     "zapret:manifest": "node --experimental-strip-types scripts/zapret-manifest.ts",
     "lint": "oxlint src"
@@ -63,6 +64,14 @@
       {
         "from": "build/icon.ico",
         "to": "icon.ico"
+      },
+      {
+        "from": "build/window-256.png",
+        "to": "icon.png"
+      },
+      {
+        "from": "build/tray-16.png",
+        "to": "tray.png"
       },
       {
         "from": "resources/zapret",

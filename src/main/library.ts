@@ -14,6 +14,7 @@ import { app } from 'electron'
 import { join } from 'node:path'
 import type { Track } from './providers/types'
 import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
+import { log } from './log'
 
 export interface LikedEntry {
   track: Track
@@ -145,10 +146,14 @@ export function loadLibrary(file: string): LibraryState {
 /**
  * Пишет библиотеку, если состояние не заблокировано испорченным файлом.
  * `false` — запись пропущена: подменять живой файл пустым кэшем нельзя.
+ * Ошибка записи (EPERM/EBUSY после ретраев) доходит до `flush` через
+ * отклонённый промис и попадает в лог — молча терять лайки нельзя.
  */
 export function saveLibrary(file: string, state: LibraryState): boolean {
   if (state.blocked) return false
-  void writeJson(file, state.data)
+  void writeJson(file, state.data).catch((e: unknown) =>
+    log('library: не удалось сохранить', e instanceof Error ? e.message : String(e))
+  )
   return true
 }
 
@@ -168,11 +173,25 @@ function scheduleSave(): void {
   }, 250)
 }
 
-/** Сохранение на диск: атомарно, через jsonStore (tmp + fsync + `.bak`). */
+/**
+ * Сохранение на диск: атомарно, через jsonStore (tmp + fsync + `.bak`).
+ * Снимок фиксируется на момент вызова, а `updatedAt` выставляется только после
+ * успешной записи — раньше он обновлялся до неё, и UI видел «сохранено» при
+ * реальной ошибке файловой системы.
+ */
 export function flush(): void {
+  if (!cache) return
   const data = load()
-  if (!saveLibrary(filePath(), { data, blocked })) return
-  updatedAt = Date.now()
+  if (blocked) return
+  const snapshot = structuredClone(data)
+  void writeJson(filePath(), snapshot).then(
+    () => {
+      updatedAt = Date.now()
+    },
+    (e: unknown) => {
+      log('library: не удалось сохранить', e instanceof Error ? e.message : String(e))
+    }
+  )
 }
 
 /* --------------------------------- лайки --------------------------------- */

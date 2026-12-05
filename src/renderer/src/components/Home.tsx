@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ChartScope, Section, TopChart, Track } from '../../../shared/types'
-import TrackList, { fmtTime } from './TrackList'
+import TrackList from './TrackList'
+import { fmtDayLong, fmtTime } from '../format'
 import { IconClose, IconPlay, IconSpark } from './Icons'
 
 interface Props {
@@ -200,10 +201,7 @@ function ChartHero({
   onHover?: (track: Track) => void
 }) {
   const top = chart.items.slice(0, 3)
-  const date = new Date(chart.updatedAt).toLocaleDateString('ru-RU', {
-    day: 'numeric',
-    month: 'long'
-  })
+  const date = fmtDayLong(chart.updatedAt)
   return (
     <section
       id="home-chart"

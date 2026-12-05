@@ -1,10 +1,10 @@
 /**
- * РџРѕРёСЃРє С‚РѕРіРѕ Р¶Рµ С‚СЂРµРєР° РІ РЇРЅРґРµРєСЃРµ РїРѕ РјРµС‚Р°РґР°РЅРЅС‹Рј YouTube Music.
+ * Поиск того же трека в Яндексе по метаданным YouTube Music.
  *
- * РќСѓР¶РµРЅ РґР»СЏ РїСЂР°РІРёР»Р° В«РјРµС‚Р°РґР°РЅРЅС‹Рµ Рё РєР°С‚Р°Р»РѕРі вЂ” YouTube Music, Р·РІСѓРє вЂ” РЇРЅРґРµРєСЃ,
- * РµСЃР»Рё РµСЃС‚СЊ РџР»СЋСЃВ». РџРµСЂРІС‹Р№ Р·Р°РїСѓСЃРє С‚СЂРµРєР° СЃС‚РѕРёС‚ РѕРґРёРЅ РїРѕРёСЃРє РІ РЇРЅРґРµРєСЃРµ, РґР°Р»СЊС€Рµ
- * РїР°СЂР° Р»РµР¶РёС‚ РІ `ym-map.json`. РћС‚СЂРёС†Р°С‚РµР»СЊРЅС‹Р№ СЂРµР·СѓР»СЊС‚Р°С‚ С‚РѕР¶Рµ РєСЌС€РёСЂСѓРµС‚СЃСЏ, С‡С‚РѕР±С‹
- * РЅРµ РёСЃРєР°С‚СЊ Р·Р°РЅРѕРІРѕ С‚СЂРµРєРё, РєРѕС‚РѕСЂС‹С… РІ РЇРЅРґРµРєСЃРµ РЅРµС‚.
+ * Нужен для правила «метаданные и каталог — YouTube Music, звук — Яндекс,
+ * если есть Плюс». Первый запуск трека стоит один поиск в Яндексе, дальше
+ * пара лежит в `ym-map.json`. Отрицательный результат тоже кэшируется, чтобы
+ * не искать заново треки, которых в Яндексе нет.
  */
 import { app } from 'electron'
 import path from 'node:path'
@@ -34,8 +34,13 @@ const NEG_TTL = 3 * 24 * 60 * 60 * 1000
 const MAX_ENTRIES = 4000
 const MAX_DELTA = 8
 
-const BAD_VERSION =
-  /(remix|slowed|sped ?up|nightcore|8d|reverb|cover|acoustic|piano|instrumental|karaoke|tribute|РјРёРЅСѓСЃ|\blive\b|\bextended\b|rework|bootleg|mashup)/i
+/**
+ * S18: файл был повреждён двойной перекодировкой (UTF-8 → cp1251 → UTF-8):
+ * вместо «минус» стояло `РјРёРЅСѓСЃ`, и минусовки переставали отсекаться.
+ * Экспортируем регулярку, чтобы тест ловил такую регрессию снова.
+ */
+export const BAD_VERSION =
+  /(remix|slowed|sped ?up|nightcore|8d|reverb|cover|acoustic|piano|instrumental|karaoke|tribute|минус|\blive\b|\bextended\b|rework|bootleg|mashup)/i
 
 let cache: MapFile | null = null
 
@@ -61,18 +66,18 @@ function load(): MapFile {
 
 function save(): void {
   if (!cache) return
-  // jsonStore: РѕС‡РµСЂРµРґСЊ Р·Р°РїРёСЃРµР№ РїРѕ С„Р°Р№Р»Сѓ, СѓРЅРёРєР°Р»СЊРЅС‹Р№ tmp, fsync Рё `.bak`
+  // jsonStore: очередь записей по файлу, уникальный tmp, fsync и `.bak`.
   void writeJson(filePath(), cache)
 }
 
-/** Р“РѕС‚РѕРІР°СЏ РїР°СЂР° РёР· РєСЌС€Р°: РµС‘ РјРѕР¶РЅРѕ РІРєР»СЋС‡РёС‚СЊ Р±РµР· РѕР¶РёРґР°РЅРёСЏ РїРѕРёСЃРєР°. */
+/** Готовая пара из кэша: её можно включить без ожидания поиска. */
 export function cached(track: Track): string | null {
   const saved = load()[track.id]
   if (!saved || 'miss' in saved) return null
   return Date.now() - saved.at < POS_TTL ? saved.ymId : null
 }
 
-export async function toYandex(token: string, track: Track): Promise<string | null> {
+export async function toYandex(token: string, track: Track, signal?: AbortSignal): Promise<string | null> {
   const key = track.id
   const map = load()
   const saved = map[key]
@@ -87,10 +92,10 @@ export async function toYandex(token: string, track: Track): Promise<string | nu
 
   let found: Scored | null = null
   try {
-    const candidates = await yandex.search(token, query, 12)
+    const candidates = await yandex.search(token, query, 12, signal)
     found = pick(track, candidates)
   } catch {
-    // СЃРµС‚СЊ РёР»Рё РЇРЅРґРµРєСЃ РёРєРЅСѓР»Рё: РЅРµ РєСЌС€РёСЂСѓРµРј РїСЂРѕРјР°С…, РїРѕРїСЂРѕР±СѓРµРј РІ СЃР»РµРґСѓСЋС‰РёР№ СЂР°Р·
+    // Сеть или Яндекс икнули: не кэшируем промах, попробуем в следующий раз.
     return null
   }
 
@@ -110,11 +115,11 @@ export async function toYandex(token: string, track: Track): Promise<string | nu
 }
 
 /**
- * РџРѕСЂРѕРі РґР»СЏ РїР°СЂС‹ В«С‚СЂРµРє YouTube в†” С‚СЂРµРє РЇРЅРґРµРєСЃР°В».
+ * Порог для пары «трек YouTube ↔ трек Яндекса».
  *
- * Р”Р»РёС‚РµР»СЊРЅРѕСЃС‚Рё Сѓ РЇРЅРґРµРєСЃР° Рё YouTube РѕР±С‹С‡РЅРѕ СЃРѕРІРїР°РґР°СЋС‚ СЃРµРєСѓРЅРґР°-РІ-СЃРµРєСѓРЅРґСѓ, РїРѕСЌС‚РѕРјСѓ
- * РґРѕРїСѓСЃРє РјР°Р»РµРЅСЊРєРёР№, Р° С‚РµРєСЃС‚РѕРІС‹Рµ РІРѕСЂРѕС‚Р° СЃС‚СЂРѕРіРёРµ: РїР°СЂР° РєСЌС€РёСЂСѓРµС‚СЃСЏ РЅР° 90 РґРЅРµР№ Рё
- * РѕРїСЂРµРґРµР»СЏРµС‚, С‡С‚Рѕ РёРјРµРЅРЅРѕ Р±СѓРґРµС‚ РёРіСЂР°С‚СЊ, вЂ” РѕС€РёР±РєР° Р·РґРµСЃСЊ РґРѕСЂРѕР¶Рµ Р»РёС€РЅРµРіРѕ РїРѕРёСЃРєР°.
+ * Длительности у Яндекса и YouTube обычно совпадают секунда-в-секунду, поэтому
+ * допуск маленький, а текстовые ворота строгие: пара кэшируется на 90 дней и
+ * определяет, что именно будет играть, — ошибка здесь дороже лишнего поиска.
  */
 const MATCH_OPTIONS: MatchOptions = {
   strict: 0.88,
@@ -123,7 +128,7 @@ const MATCH_OPTIONS: MatchOptions = {
   textFloor: 0.6,
   titleWeight: 0.7
 }
-/** РСЃРїРѕР»РЅРёС‚РµР»СЊ РґРѕР»Р¶РµРЅ РїРѕРґС‚РІРµСЂРґРёС‚СЊСЃСЏ С…РѕС‚СЏ Р±С‹ С‡Р°СЃС‚РёС‡РЅРѕ (Р±С‹Р»Рѕ `artistHit >= 0.33`). */
+/** Исполнитель должен подтвердиться хотя бы частично (было `artistHit >= 0.33`). */
 const MIN_ARTIST = 0.33
 
 interface Scored extends Track {
@@ -145,8 +150,8 @@ function pick(want: Track, list: Track[]): Scored | null {
       MATCH_OPTIONS
     )
     if (!ok) continue
-    // РСЃРїРѕР»РЅРёС‚РµР»СЊ СЃСЂР°РІРЅРёРІР°РµРј РѕС‚РґРµР»СЊРЅРѕ: isMatch СЃРјРѕС‚СЂРёС‚ РЅР° РЅР°Р·РІР°РЅРёРµ Рё СЃСѓРјРјСѓ,
-    // Р° В«С‚Рѕ Р¶Рµ РЅР°Р·РІР°РЅРёРµ Сѓ С‡СѓР¶РѕРіРѕ РёСЃРїРѕР»РЅРёС‚РµР»СЏВ» вЂ” С‚РёРїРёС‡РЅР°СЏ РїРѕРґРјРµРЅР°.
+    // Исполнителя сравниваем отдельно: isMatch смотрит на название и сумму,
+    // а «то же название у чужого исполнителя» — типичная подмена.
     if (score.artist < MIN_ARTIST) continue
 
     const delta =

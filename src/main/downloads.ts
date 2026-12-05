@@ -8,6 +8,7 @@
 import { app } from 'electron'
 import path from 'node:path'
 import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
+import { log } from './log'
 import * as offline from './offline'
 import * as providers from './providers'
 import type { ResolvedStream, Track } from './providers/types'
@@ -38,6 +39,12 @@ export interface DownloadsSnapshot {
 
 const CONCURRENCY = 2
 const INDEX_VERSION = 1
+/** Сколько завершённых записей храним в индексе: дальше вытесняем самые старые. */
+const HISTORY_LIMIT = 200
+/** Дебаунс записи при смене статуса (пачка изменений — одна запись). */
+const PERSIST_STATUS_DELAY = 250
+/** Прогресс пишется реже статуса: он меняется сотнями раз за загрузку. */
+const PERSIST_PROGRESS_DELAY = 2500
 let loaded = false
 let items: DownloadItem[] = []
 let paused = false
@@ -54,6 +61,7 @@ export function cancelRunning(id: string): boolean {
 }
 const listeners = new Set<(snapshot: DownloadsSnapshot) => void>()
 let persistTimer: ReturnType<typeof setTimeout> | null = null
+let persistMode: 'status' | 'progress' | null = null
 
 function indexFile(): string {
   return path.join(app.getPath('userData'), 'downloads.json')
@@ -74,20 +82,67 @@ function snapshot(): DownloadsSnapshot {
   }
 }
 
-function emit(): void {
+/**
+ * Оставляет не больше `limit` завершённых записей: история загрузок не должна
+ * расти вечно. Активные (queued/downloading) не вытесняются никогда.
+ */
+export function pruneHistory(list: DownloadItem[], limit = HISTORY_LIMIT): DownloadItem[] {
+  const finished = list.filter(
+    (item) => item.status === 'done' || item.status === 'error' || item.status === 'canceled'
+  )
+  if (finished.length <= limit) return list
+  const removable = [...finished]
+    .sort((a, b) => (a.finishedAt ?? a.addedAt) - (b.finishedAt ?? b.addedAt))
+    .slice(0, finished.length - limit)
+  const drop = new Set(removable)
+  return list.filter((item) => !drop.has(item))
+}
+
+/**
+ * Рассылает снимок слушателям и планирует запись индекса.
+ * `status` — смена статуса (пишем почти сразу), `progress` — прогресс
+ * (плановая запись раз в 2.5 с, чтобы не сериализовать массив сотни раз).
+ */
+function emit(mode: 'status' | 'progress' = 'status'): void {
+  items = pruneHistory(items)
   const state = snapshot()
   for (const listener of listeners) listener(state)
-  // прогресс приходит сотнями событий; пишем индекс не чаще раза в 300 мс
-  if (persistTimer) return
+  if (persistTimer) {
+    // Уже запланированная запись не хуже: статус важнее, поэтому ускоряем.
+    if (mode !== 'status' || persistMode === 'status') return
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+  persistMode = mode
   persistTimer = setTimeout(() => {
     persistTimer = null
+    persistMode = null
     void persist()
-  }, 300)
+  }, mode === 'status' ? PERSIST_STATUS_DELAY : PERSIST_PROGRESS_DELAY)
 }
 
 /** Снимок на момент записи: jsonStore сам сериализует записи по файлу. */
 function persist(): Promise<void> {
-  return writeJson(indexFile(), { v: INDEX_VERSION, paused, items })
+  items = pruneHistory(items)
+  return writeJson(indexFile(), { v: INDEX_VERSION, paused, items: structuredClone(items) })
+}
+
+/**
+ * Немедленная запись индекса (вызывается на выходе приложения). Отменяет
+ * дебаунс, чтобы последние статусы не потерялись.
+ */
+export async function flush(): Promise<void> {
+  if (!loaded) return
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+  persistMode = null
+  try {
+    await persist()
+  } catch (e) {
+    log('downloads: не удалось сохранить индекс', e instanceof Error ? e.message : String(e))
+  }
 }
 
 
@@ -109,17 +164,19 @@ export async function init(): Promise<void> {
   if (result.corrupt && result.corruptRaw) quarantineCorrupt(indexFile(), result.corruptRaw)
   const json = result.value
   paused = Boolean(json.paused)
-  items = (Array.isArray(json.items) ? json.items : [])
-    .filter((item) => item?.track?.id)
-    .map((item) => ({
-      ...item,
-      status:
-        item.status === 'downloading'
-          ? 'queued'
-          : item.status === 'done' && (item.bytes ?? 0) > 0
-            ? 'done'
-            : item.status
-    }))
+  items = pruneHistory(
+    (Array.isArray(json.items) ? json.items : [])
+      .filter((item) => item?.track?.id)
+      .map((item) => ({
+        ...item,
+        status:
+          item.status === 'downloading'
+            ? 'queued'
+            : item.status === 'done' && (item.bytes ?? 0) > 0
+              ? 'done'
+              : item.status
+      }))
+  )
   pump()
 }
 
@@ -252,7 +309,8 @@ async function run(item: DownloadItem): Promise<void> {
           current.total = progress.total
           current.percent = progress.percent
           current.error = progress.error
-          emit()
+          // прогресс — не повод сериализовать индекс на каждое событие
+          emit('progress')
         },
         ctrl.signal
       )

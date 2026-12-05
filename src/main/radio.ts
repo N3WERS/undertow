@@ -48,9 +48,10 @@ interface Session {
 }
 
 /**
- * 4.9: сессии больше не живут вечно. Раньше каждый открытый артист оставлял
- * в памяти пулы треков и кэши — по сотне прослушанных артистов это десятки
- * мегабайт. Теперь у сессии есть время последнего касания и жёсткий лимит.
+ * 4.9/MC-19: сессии больше не живут вечно, и теперь это **сессии**, а не
+ * alias-ключи. Раньше на каждый ключ создавался свой `SessionEntry` со своим
+ * `touchedAt`: активную сессию убивало истечение первого alias-ключа, а лимит
+ * `MAX_SESSIONS` считал ключи, а не сессии.
  */
 interface SessionEntry {
   session: Session
@@ -62,36 +63,62 @@ interface SessionEntry {
 const SESSION_TTL_MS = 30 * 60_000
 const MAX_SESSIONS = 12
 
+/** id сессии → запись. Лимит и TTL считаются по этому Map. */
 const sessions = new Map<string, SessionEntry>()
+/** alias-ключ (yandex:… / local:…) → id сессии. */
+const aliases = new Map<string, string>()
+let nextSessionId = 1
+
+function removeSession(id: string): void {
+  const entry = sessions.get(id)
+  if (!entry) return
+  for (const key of entry.keys) {
+    if (aliases.get(key) === id) aliases.delete(key)
+  }
+  sessions.delete(id)
+}
 
 /** Убирает протухшие сессии; вызывается на каждом обращении. */
 function sweepSessions(now = Date.now()): void {
-  for (const [key, entry] of sessions) {
-    if (now - entry.touchedAt > SESSION_TTL_MS) {
-      for (const alias of entry.keys) sessions.delete(alias)
-    }
+  for (const [id, entry] of sessions) {
+    if (now - entry.touchedAt > SESSION_TTL_MS) removeSession(id)
   }
   if (sessions.size <= MAX_SESSIONS) return
   // Всё ещё много — выкидываем самые старые сессии (по одной).
   const ordered = [...sessions.entries()].sort((a, b) => a[1].touchedAt - b[1].touchedAt)
-  for (const [key, entry] of ordered) {
+  for (const [id] of ordered) {
     if (sessions.size <= MAX_SESSIONS) break
-    for (const alias of entry.keys) sessions.delete(alias)
-      void key
+    removeSession(id)
   }
 }
 
 function registerSession(key: string, session: Session, extraKeys: string[] = []): void {
   sweepSessions()
   const keys = new Set<string>([key, ...extraKeys])
-  for (const k of keys) sessions.set(k, { session, keys, touchedAt: Date.now() })
+  // повторный запуск радио того же артиста заменяет старую сессию, а не копит
+  // две записи под одним ключом
+  for (const alias of keys) {
+    const existing = aliases.get(alias)
+    if (existing) removeSession(existing)
+  }
+  const id = `s${nextSessionId++}`
+  sessions.set(id, { session, keys, touchedAt: Date.now() })
+  for (const alias of keys) aliases.set(alias, id)
+  // жёсткий лимит держим сразу после вставки, а не только при следующем обращении
+  sweepSessions()
 }
 
 function sessionFor(...keys: string[]): Session | null {
   sweepSessions()
   for (const key of keys) {
-    const entry = sessions.get(key)
-    if (!entry) continue
+    const id = aliases.get(key)
+    if (!id) continue
+    const entry = sessions.get(id)
+    if (!entry) {
+      aliases.delete(key)
+      continue
+    }
+    // touchedAt обновляется один раз на сессию — любой alias продлевает её жизнь
     entry.touchedAt = Date.now()
     return entry.session
   }
@@ -106,11 +133,31 @@ function unregisterSession(ref: Ref): void {
     keys.add(localKey(id))
   }
   if (ref.name) keys.add(localKey(ref.name))
+  const removed = new Set<string>()
   for (const key of keys) {
-    const entry = sessions.get(key)
-    if (!entry) continue
-    for (const alias of entry.keys) sessions.delete(alias)
+    const sessionId = aliases.get(key)
+    if (!sessionId || removed.has(sessionId)) continue
+    removed.add(sessionId)
+    removeSession(sessionId)
   }
+}
+
+/**
+ * Диагностика утечек: число сессий и alias-ключей (в норме ключей не меньше,
+ * чем сессий). Используется тестами и `sessionCount`.
+ */
+export function sessionAliasCount(): number {
+  return aliases.size
+}
+
+/** Только для тестов: регистрирует пустую сессию под набором alias-ключей. */
+export function __testRegisterSession(keys: string[]): void {
+  registerSession(keys[0] ?? 'test', emptySession('local', 'test'), keys.slice(1))
+}
+
+/** Только для тестов: сдвигает время sweep, чтобы проверить TTL. */
+export function __testSweepSessions(now: number): void {
+  sweepSessions(now)
 }
 
 const normalizeId = (id?: string): string =>
@@ -235,18 +282,14 @@ export async function similar(
   if (out.length < 18) {
     const ref = { id: track.artistId, name: track.artist }
     try {
-      // 4.9: start()/startLocal() регистрируют сессию, которую этот вызов
-      // никогда не читает (similar() возвращает копию треков). Раньше такие
-      // сессии копились в памяти после каждого «похожего». Теперь забираем
-      // треки и сразу снимаем сессию с учёта.
+      // S11: эфемерный запуск — сессия не регистрируется, поэтому активное
+      // радио этого же артиста не затирается и не требует unregisterSession.
       const artistRadio =
         track.provider === 'yandex' && token && track.artistId
-          ? await start(token, track.artistId)
-          : await startLocal(ref)
+          ? await start(token, track.artistId, { ephemeral: true })
+          : await startLocal(ref, { ephemeral: true })
       add(artistRadio.tracks.slice(0, 40))
-      unregisterSession(ref)
     } catch {
-      unregisterSession(ref)
       /* без радио артиста останутся только точечные похожие */
     }
   }
@@ -256,7 +299,20 @@ export async function similar(
 
 /* --------------------------------- Яндекс -------------------------------- */
 
-export async function start(token: string, artistId: string): Promise<{ title: string; tracks: Track[] }> {
+/**
+ * S11: `ephemeral` — не регистрировать сессию. Нужно для `similar()`: он только
+ * забирает треки и сессию всё равно не читает, а регистрация затирала активное
+ * радио того же артиста (registerSession вытесняет прежнюю сессию по alias).
+ */
+interface StartOptions {
+  ephemeral?: boolean
+}
+
+export async function start(
+  token: string,
+  artistId: string,
+  opts: StartOptions = {}
+): Promise<{ title: string; tracks: Track[] }> {
   const id = String(artistId)
   const [info, own] = await Promise.all([
     yandex.artistPage(token, id).catch(() => null),
@@ -282,7 +338,7 @@ export async function start(token: string, artistId: string): Promise<{ title: s
     session.used,
     Math.floor(Math.random() * Math.max(1, pages.length))
   )
-  registerSession(yandexKey(id), session)
+  if (!opts.ephemeral) registerSession(yandexKey(id), session)
 
   return { title: `Радио ${name}`, tracks: [...seed, ...mixed] }
 }
@@ -380,7 +436,10 @@ async function expand(session: Session): Promise<boolean> {
   return pools.length > 0
 }
 
-export async function startLocal(ref: { id?: string; name?: string }): Promise<{ title: string; tracks: Track[] }> {
+export async function startLocal(
+  ref: { id?: string; name?: string },
+  opts: StartOptions = {}
+): Promise<{ title: string; tracks: Track[] }> {
   const profile = await youtube.musicArtist({ id: ref.id, name: ref.name })
   const seed = variedSeed(profile.tracks, localKey(profile.id), SEED_TRACKS)
 
@@ -396,7 +455,9 @@ export async function startLocal(ref: { id?: string; name?: string }): Promise<{
   for (const n of neighbours) session.known.add(n.id)
   session.ring = 1
 
-  registerSession(localKey(profile.id), session, ref.name ? [localKey(ref.name)] : [])
+  if (!opts.ephemeral) {
+    registerSession(localKey(profile.id), session, ref.name ? [localKey(ref.name)] : [])
+  }
 
   draw(session, FIRST_FILL - seed.length)
   const rest = takeFromPending(session, FIRST_FILL - seed.length)
@@ -430,9 +491,11 @@ export async function more(token: string | null, ref: Ref): Promise<Track[]> {
   const session = sessionFor(...keys)
 
   if (!session) {
-    // сессию потеряли (перезапуск): начинаем заново, лишнее отфильтрует очередь
-    if (token && id) return (await start(token, id)).tracks
-    if (name || id) return (await startLocal(ref)).tracks
+    // сессию потеряли (перезапуск): начинаем заново. В очередь отдаём только
+    // порцию дозаправки (S11): раньше сюда уезжали все 90 треков старта, и
+    // «Показать ещё» удваивало очередь.
+    if (token && id) return (await start(token, id)).tracks.slice(0, REFILL)
+    if (name || id) return (await startLocal(ref)).tracks.slice(0, REFILL)
     return []
   }
 
@@ -455,7 +518,7 @@ export function isActive(ref: Ref): boolean {
   if (id) keys.push(yandexKey(id), localKey(id))
   if (ref.name) keys.push(localKey(ref.name))
   sweepSessions()
-  return keys.some((key) => sessions.has(key))
+  return keys.some((key) => aliases.has(key))
 }
 
 /** Сколько сессий сейчас в памяти — для диагностики утечек (4.9). */

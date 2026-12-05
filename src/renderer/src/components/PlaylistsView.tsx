@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Playlist, PlaylistSummary, Track } from '../../../shared/types'
 import TrackList from './TrackList'
+import ConfirmDialog from './ConfirmDialog'
 import { IconDownload, IconPlay, IconWave, IconX } from './Icons'
 import { enqueueDownloads } from '../downloads'
+import { tracksCount } from '../format'
+import { useLatestRequest } from '../hooks/useLatestRequest'
 
 interface Props {
   canImport: boolean
@@ -45,9 +48,17 @@ export default function PlaylistsView({
   const [items, setItems] = useState<PlaylistSummary[] | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
   const [playlist, setPlaylist] = useState<Playlist | null>(null)
+  /** состояние открытия: ошибка не должна оставлять вечное «Открываю плейлист…» */
+  const [openState, setOpenState] = useState<{ loading: boolean; error: string | null }>({
+    loading: false,
+    error: null
+  })
+  const [confirmRemove, setConfirmRemove] = useState(false)
   const [title, setTitle] = useState('')
   const [newTitle, setNewTitle] = useState('')
   const [busy, setBusy] = useState(false)
+  // номер запроса: клик по A, затем B — поздний ответ A не должен затереть B
+  const { begin: beginOpen, isCurrent: isCurrentOpen } = useLatestRequest()
 
   const reload = useCallback(async () => {
     try {
@@ -61,17 +72,34 @@ export default function PlaylistsView({
     void reload()
   }, [reload])
 
-  const open = useCallback(async (id: string) => {
-    setSelected(id)
-    setPlaylist(null)
-    try {
-      const data = await window.undertow.playlist(id)
-      setPlaylist(data)
-      setTitle(data?.title ?? '')
-    } catch {
+  const open = useCallback(
+    async (id: string) => {
+      const seq = beginOpen()
+      setSelected(id)
       setPlaylist(null)
-    }
-  }, [])
+      setOpenState({ loading: true, error: null })
+      try {
+        const data = await window.undertow.playlist(id)
+        if (!isCurrentOpen(seq)) return
+        setPlaylist(data)
+        setTitle(data?.title ?? '')
+        setOpenState({ loading: false, error: data ? null : 'Плейлист не найден' })
+      } catch (e) {
+        if (!isCurrentOpen(seq)) return
+        setPlaylist(null)
+        setOpenState({ loading: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+    [beginOpen, isCurrentOpen]
+  )
+
+  const closeSelected = useCallback(() => {
+    // отсекаем ответы закрытого плейлиста
+    beginOpen()
+    setSelected(null)
+    setPlaylist(null)
+    setOpenState({ loading: false, error: null })
+  }, [beginOpen])
 
   const create = async () => {
     const name = newTitle.trim()
@@ -109,13 +137,17 @@ export default function PlaylistsView({
 
   const removePlaylist = async () => {
     if (!playlist) return
-    if (!window.confirm(`Удалить плейлист «${playlist.title}»? Треки останутся в библиотеке.`)) return
-    await window.undertow.playlistRemove(playlist.id)
-    setSelected(null)
-    setPlaylist(null)
-    await reload()
-    onToast('Плейлист удалён')
-    onChanged?.()
+    const target = playlist
+    setConfirmRemove(false)
+    try {
+      await window.undertow.playlistRemove(target.id)
+      closeSelected()
+      await reload()
+      onToast('Плейлист удалён')
+      onChanged?.()
+    } catch (e) {
+      onToast((e as Error).message, 'error')
+    }
   }
 
   const importYandex = async () => {
@@ -148,28 +180,49 @@ export default function PlaylistsView({
 
   const reorder = async (from: number, to: number) => {
     if (!playlist) return
-    const next = [...playlist.tracks]
+    const target = playlist
+    const next = [...target.tracks]
     const [row] = next.splice(from, 1)
     next.splice(to, 0, row)
-    setPlaylist({ ...playlist, tracks: next })
-    const saved = await window.undertow.playlistReorder(playlist.id, from, to)
-    if (saved) setPlaylist(saved)
+    setPlaylist({ ...target, tracks: next })
+    try {
+      const saved = await window.undertow.playlistReorder(target.id, from, to)
+      if (saved) setPlaylist(saved)
+    } catch (e) {
+      // откатываем оптимистичное состояние: перестановка не сохранилась
+      setPlaylist(target)
+      onToast((e as Error).message, 'error')
+    }
   }
 
   const removeTrack = async (track: Track) => {
     if (!playlist) return
-    const saved = await window.undertow.playlistRemoveTrack(playlist.id, track.id)
-    if (saved) setPlaylist(saved)
-    await reload()
+    try {
+      const saved = await window.undertow.playlistRemoveTrack(playlist.id, track.id)
+      if (saved) setPlaylist(saved)
+      await reload()
+    } catch (e) {
+      onToast((e as Error).message, 'error')
+    }
   }
 
   if (selected && !playlist) {
     return (
       <div className="scroll playlists-page">
-        <button className="back-link" onClick={() => setSelected(null)}>
+        <button className="back-link" onClick={closeSelected}>
           ← все плейлисты
         </button>
-        <div className="empty">Открываю плейлист…</div>
+        {openState.error ? (
+          <div className="empty" role="alert">
+            <b>Не удалось открыть плейлист</b>
+            {openState.error}
+            <button className="ghost-btn" onClick={() => void open(selected)}>
+              Повторить
+            </button>
+          </div>
+        ) : (
+          <div className="empty">Открываю плейлист…</div>
+        )}
       </div>
     )
   }
@@ -177,7 +230,7 @@ export default function PlaylistsView({
   if (selected && playlist) {
     return (
       <div className="scroll playlists-page">
-        <button className="back-link" onClick={() => setSelected(null)}>
+        <button className="back-link" onClick={closeSelected}>
           ← все плейлисты
         </button>
         <div className="page-head playlist-head">
@@ -194,8 +247,7 @@ export default function PlaylistsView({
               aria-label="Название плейлиста"
             />
             <p>
-              {playlist.count} {playlist.count === 1 ? 'трек' : playlist.count < 5 ? 'трека' : 'треков'} ·
-              перетаскивайте строки, чтобы менять порядок
+              {tracksCount(playlist.count)} · перетаскивайте строки (или Alt+↑/↓), чтобы менять порядок
             </p>
           </div>
           <div className="playlist-actions">
@@ -228,7 +280,7 @@ export default function PlaylistsView({
             <button className="ghost-btn" onClick={() => void exportPlaylists()}>
               экспорт
             </button>
-            <button className="ghost-btn danger" onClick={() => void removePlaylist()}>
+            <button className="ghost-btn danger" onClick={() => setConfirmRemove(true)}>
               <IconX width={13} height={13} />
               удалить
             </button>
@@ -259,6 +311,17 @@ export default function PlaylistsView({
             Добавляйте треки из любого списка кнопкой «в плейлист» рядом с очередью.
           </div>
         )}
+
+        {confirmRemove ? (
+          <ConfirmDialog
+            title="Удалить плейлист?"
+            text={`«${playlist.title}» будет удалён. Сами треки останутся в библиотеке.`}
+            confirmLabel="Удалить"
+            danger
+            onConfirm={() => void removePlaylist()}
+            onCancel={() => setConfirmRemove(false)}
+          />
+        ) : null}
       </div>
     )
   }
@@ -311,7 +374,7 @@ export default function PlaylistsView({
                 )}
               </div>
               <div className="playlist-card-title">{p.title}</div>
-              <div className="playlist-card-sub">{p.count} треков</div>
+              <div className="playlist-card-sub">{tracksCount(p.count)}</div>
             </button>
           ))}
         </div>

@@ -33,6 +33,7 @@ export default function Sidebar({ view, onChange, state }: Props) {
       key={id}
       className={`nav-item${view === id ? ' active' : ''}`}
       onClick={() => onChange(id)}
+      aria-current={view === id ? 'page' : undefined}
     >
       <span className="nav-icon">
         <Icon />

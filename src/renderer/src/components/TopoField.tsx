@@ -188,13 +188,25 @@ export default function TopoField({ started = false, playing = false }: Props): 
   const rootRef = useRef<HTMLDivElement>(null)
   const [hidden, setHidden] = useState(() => typeof document !== 'undefined' && document.hidden)
   const [inView, setInView] = useState(true)
+  // системная настройка «меньше движения»: SMIL-анимацию не запускаем вовсе
+  const [reduced, setReduced] = useState(
+    () => typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
 
-  const active = started && playing && !hidden && inView
+  const active = started && playing && !hidden && inView && !reduced
 
   useEffect(() => {
     const onVisibility = () => setHidden(document.hidden)
     document.addEventListener('visibilitychange', onVisibility)
     return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [])
+
+  useEffect(() => {
+    if (typeof matchMedia === 'undefined') return
+    const media = matchMedia('(prefers-reduced-motion: reduce)')
+    const onChange = () => setReduced(media.matches)
+    media.addEventListener('change', onChange)
+    return () => media.removeEventListener('change', onChange)
   }, [])
 
   // «Течение» не должно рисоваться, когда герой ушёл за пределы экрана:

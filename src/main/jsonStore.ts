@@ -120,21 +120,47 @@ export function quarantineCorrupt(file: string, raw: string | null | undefined):
   }
 }
 
-/** Сериализованные записи: две параллельные записи в один файл идут строго по очереди. */
+/**
+ * Сериализованные записи: две параллельные записи в один файл идут строго по
+ * очереди. Ошибка записи **доходит до вызывающего** (промис отклоняется): тихо
+ * проглоченный `EPERM` на Windows раньше означал «пользователь видит сохранено,
+ * а на диске старая ревизия».
+ */
 export function enqueue(file: string, task: () => void): Promise<void> {
   const previous = queues.get(file) ?? Promise.resolve()
-  const next = previous.then(task, task).catch((e: unknown) => {
+  // предыдущая запись могла упасть — следующая всё равно должна выполниться
+  const result = previous.then(task, task)
+  queues.set(file, result)
+  // у вызывающих не всегда есть await (многие модули пишут fire-and-forget):
+  // без этого обработчика отклонение стало бы unhandledRejection и уронило main
+  result.catch((e: unknown) => {
     log('jsonStore: ошибка записи', path.basename(file), e instanceof Error ? e.message : String(e))
   })
-  queues.set(file, next)
-  void next.finally(() => {
-    if (queues.get(file) === next) queues.delete(file)
-  })
-  return next
+  const cleanup = (): void => {
+    if (queues.get(file) === result) queues.delete(file)
+  }
+  void result.then(cleanup, cleanup)
+  return result
+}
+
+/** Короткая синхронная пауза (backoff для повторной записи). */
+function sleepSync(ms: number): void {
+  try {
+    // Atomics.wait блокирует только текущий поток — как и сама запись файла.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    // SharedArrayBuffer недоступен — повторяем без паузы
+  }
+}
+
+/** Windows: rename поверх открытого антивирусом/индексатором файла даёт EPERM/EBUSY. */
+function isTransientWriteError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES'
 }
 
 /** Атомарная запись: уникальный tmp → fsync → `.bak` → rename поверх цели. */
-function writeAtomic(file: string, data: string): void {
+function writeAtomicOnce(file: string, data: string): void {
   const dir = path.dirname(file)
   fs.mkdirSync(dir, { recursive: true })
   const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`)
@@ -164,9 +190,25 @@ function writeAtomic(file: string, data: string): void {
   }
 }
 
+const WRITE_ATTEMPTS = 5
+
+/** Запись с ретраями на транзиентные ошибки Windows (каждый раз — свой tmp). */
+function writeAtomic(file: string, data: string): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      writeAtomicOnce(file, data)
+      return
+    } catch (e) {
+      if (!isTransientWriteError(e) || attempt >= WRITE_ATTEMPTS - 1) throw e
+      sleepSync(25 * 2 ** attempt)
+    }
+  }
+}
+
 /**
  * Атомарно пишет JSON: временный файл → fsync → rename поверх цели, старая
- * ревизия уезжает в `.bak`. Возвращает промис, который резолвится после записи.
+ * ревизия уезжает в `.bak`. Возвращает промис, который резолвится после записи
+ * и **отклоняется** при ошибке — вызывающий обязан решить, что показать UI.
  */
 export function writeJson(file: string, value: unknown, pretty = false): Promise<void> {
   return enqueue(file, () => {
@@ -174,12 +216,30 @@ export function writeJson(file: string, value: unknown, pretty = false): Promise
   })
 }
 
-/** Синхронная версия для случая «сохранить на выходе приложения». */
+/**
+ * Синхронная запись. Если в очереди уже есть запись этого файла, синхронная
+ * запись обогнала бы её и оставила на диске устаревшую ревизию — поэтому в
+ * таком случае задача ставится в ту же очередь (writeJsonSync больше не
+ * перетирает более новую queued-запись).
+ */
 export function writeJsonSync(file: string, value: unknown, pretty = false): void {
-  writeAtomic(file, pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value))
+  const data = pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value)
+  if (queues.has(file)) {
+    void enqueue(file, () => writeAtomic(file, data)).catch(() => undefined)
+    return
+  }
+  writeAtomic(file, data)
 }
 
-/** Дожидается всех незавершённых записей (вызывается на `before-quit`). */
+/**
+ * Дожидается всех незавершённых записей (вызывается на `before-quit`).
+ * Ошибки уже доставлены вызывающим через отклонённые промисы — здесь они не
+ * должны мешать выходу.
+ */
 export async function flushJsonWrites(): Promise<void> {
-  await Promise.all([...queues.values()].map((p) => p.catch(() => {})))
+  // Пока ждём, модули могут поставить новые записи (например, downloads.flush
+  // между итерациями), поэтому повторяем, пока очередь не опустеет.
+  for (let round = 0; round < 20 && queues.size > 0; round += 1) {
+    await Promise.all([...queues.values()].map((p) => p.catch(() => undefined)))
+  }
 }

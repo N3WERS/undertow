@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  autoPreampDb,
   crossfadeCurves,
   dbToGain,
   gainToDb,
@@ -10,6 +11,8 @@ import {
   nextNormalizationDb,
   perceptualVolume,
   SILENCE_FLOOR_DB,
+  softClipCurve,
+  softClipSample,
   TARGET_RMS_DB
 } from './dsp.ts'
 
@@ -80,5 +83,41 @@ describe('crossfadeCurves', () => {
 describe('лимитер', () => {
   it('входной трим и компенсация взаимно сокращаются по уровню', () => {
     assert.ok(Math.abs(dbToGain(LIMITER_INPUT_TRIM_DB) * dbToGain(LIMITER_MAKEUP_DB) - 1) < 1e-9)
+  })
+
+  it('мягкий клип пропускает малый сигнал и поджимает пики (A-14)', () => {
+    // около нуля кривая почти линейна: тихий материал не «утягивается»
+    assert.ok(Math.abs(softClipSample(0.05) - 0.05) < 1e-3)
+    assert.ok(Math.abs(softClipSample(-0.05) + 0.05) < 1e-3)
+    // на полной шкале выход ниже 0 dBFS — запас от клиппинга
+    assert.ok(softClipSample(1) < 0.95)
+    assert.ok(softClipSample(1) > 0.9)
+    // нечётная функция и монотонность
+    assert.ok(Math.abs(softClipSample(-0.7) + softClipSample(0.7)) < 1e-9)
+    assert.ok(softClipSample(0.8) > softClipSample(0.4))
+  })
+
+  it('таблица WaveShaper симметрична и не выходит за ±1', () => {
+    const curve = softClipCurve(129)
+    assert.equal(curve.length, 129)
+    for (let i = 0; i < curve.length; i++) {
+      assert.ok(curve[i]! > -1 && curve[i]! < 1)
+      assert.ok(Math.abs(curve[i]! + curve[curve.length - 1 - i]!) < 1e-6)
+    }
+    assert.ok(curve[64]! === 0)
+  })
+})
+
+describe('autoPreampDb (авто-трим EQ)', () => {
+  it('берёт минус максимальный подъём полос', () => {
+    assert.equal(autoPreampDb([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 0)
+    // пресет «Бас»: максимум +6 → preamp −6
+    assert.equal(autoPreampDb([6, 5, 3, 1, 0, 0, 0, 0, 0, 0]), -6)
+    assert.equal(autoPreampDb([-12, -5, 0, 0]), 0)
+  })
+
+  it('не уходит ниже −12 дБ и терпит мусор', () => {
+    assert.equal(autoPreampDb([18, 3]), -12)
+    assert.equal(autoPreampDb([Number.NaN, -3]), 0)
   })
 })

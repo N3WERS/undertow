@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { resolveOfflineFile, validateOfflineEntry } from './offline.ts'
+import * as offline from './offline.ts'
 import type { OfflineEntry } from './providers/types.ts'
 
 function tmpDir(): string {
@@ -91,5 +92,79 @@ describe('offline: валидация записи индекса', () => {
     assert.equal(validateOfflineEntry(null, root), false)
     assert.equal(validateOfflineEntry('строка', root), false)
     fs.rmSync(root, { recursive: true, force: true })
+  })
+})
+
+describe('offline.save: single-flight и порядок удаления (MC-10/A-18)', () => {
+  it('параллельные save одного трека качают файл один раз', async () => {
+    const track = {
+      id: `sf-${Date.now()}`,
+      title: 'Трек',
+      artist: 'Артист',
+      provider: 'youtube' as const,
+      durationSec: 180,
+      kind: 'song' as const,
+      playable: true
+    }
+    const stream = {
+      url: 'https://example.test/audio.m4a',
+      mime: 'audio/mp4',
+      ttlMs: 60_000,
+      source: 'youtube' as const
+    }
+    const originalFetch = globalThis.fetch
+    let calls = 0
+    globalThis.fetch = (async () => {
+      calls += 1
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      return new Response(Buffer.alloc(30_000), {
+        status: 200,
+        headers: { 'content-type': 'audio/mp4', 'content-length': '30000' }
+      })
+    }) as typeof fetch
+    try {
+      const [first, second] = await Promise.all([offline.save(track, stream), offline.save(track, stream)])
+      assert.equal(calls, 1, 'second save должен присоединиться к первому')
+      assert.equal(first.file, second.file)
+      assert.ok(first.bytes >= 30_000)
+      // remove удаляет сначала файл, потом запись индекса
+      assert.equal(await offline.remove(track.id), true)
+      assert.equal(await offline.entryFor(track.id), null)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  it('битый (недокачанный) ответ не попадает в индекс', async () => {
+    const track = {
+      id: `short-${Date.now()}`,
+      title: 'Трек',
+      artist: 'Артист',
+      provider: 'youtube' as const,
+      durationSec: 180,
+      kind: 'song' as const,
+      playable: true
+    }
+    const stream = {
+      url: 'https://example.test/short.m4a',
+      mime: 'audio/mp4',
+      ttlMs: 60_000,
+      source: 'youtube' as const
+    }
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async () =>
+      new Response(Buffer.alloc(25_000), {
+        status: 200,
+        headers: { 'content-type': 'audio/mp4', 'content-length': '30000' }
+      })) as typeof fetch
+    try {
+      await assert.rejects(() => offline.save(track, stream))
+      assert.equal(await offline.entryFor(track.id), null)
+      // незавершённых .part не остаётся
+      const leftovers = fs.readdirSync(offline.localRoot()).filter((name) => name.endsWith('.part'))
+      assert.deepEqual(leftovers, [])
+    } finally {
+      globalThis.fetch = originalFetch
+    }
   })
 })

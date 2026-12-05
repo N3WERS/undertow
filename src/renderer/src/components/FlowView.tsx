@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { FlowAnchor, FlowInfo, FlowOptions, FlowRoute, FlowStats, LastFlowInfo, Track } from '../../../shared/types'
-import { fmtTime } from './TrackList'
+import { fmtTime } from '../format'
 import { IconPause, IconPlay, IconPlus, IconRefresh, IconWave } from './Icons'
 import TopoField from './TopoField'
 

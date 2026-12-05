@@ -121,13 +121,26 @@ export default function Settings({
   const toggleDpi = async (next: boolean) => {
     setDpiBusy(true)
     try {
-      onDpi(await window.undertow.dpiSet(next))
-      localStorage.setItem('undertow.dpi', next ? 'on' : 'off')
-      onToast(
-        next
-          ? 'Обход DPI включён — YouTube должен открываться заметно быстрее'
-          : 'Обход DPI выключен'
-      )
+      const status = await window.undertow.dpiSet(next)
+      onDpi(status)
+      // Запоминаем выбор: App.tsx при следующем запуске сам поднимет обход,
+      // если он был включён (в режиме службы — без окон и UAC). Пишем только
+      // фактический результат, чтобы настройка не разошлась с реальностью.
+      const active = status.state === 'on'
+      localStorage.setItem('undertow.dpi', active ? 'on' : 'off')
+      if (active === next) {
+        onToast(
+          next
+            ? 'Обход DPI включён — YouTube должен открываться заметно быстрее'
+            : 'Обход DPI выключен'
+        )
+      } else {
+        onToast(
+          next
+            ? `Обход DPI не включился${status.error ? `: ${status.error}` : ''}`
+            : 'Обход DPI остался включён'
+        )
+      }
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e), 'error')
       await refreshDpi()

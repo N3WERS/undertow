@@ -191,23 +191,29 @@ export async function downloadUpdate(): Promise<UpdateState> {
   return getUpdateState()
 }
 
-export function installUpdate(): void {
+/**
+ * Запускает установку скачанного обновления. Возвращает `true`, только если
+ * установщик реально запущен: IPC не должен рапортовать успех безусловно
+ * (MC-12). Повторный вызов во время установки — `false`.
+ */
+export function installUpdate(): boolean {
   // Двойной клик/повторный IPC не должен запускать второй установщик:
   // quitAndInstall() синхронно спавнит NSIS, но окно ещё живёт пару секунд.
   if (installing) {
     log('update install: already in progress, ignored')
-    return
+    return false
   }
-  if (!app.isPackaged) return
+  if (!app.isPackaged) return false
   if (state.status !== 'downloaded') {
     log('update install: nothing downloaded, status=', state.status)
-    return
+    return false
   }
   installing = true
   log('update install: starting', state.version ?? '')
   try {
     // false — не тихо (установщик покажет окно), true — запустить приложение после установки
     autoUpdater.quitAndInstall(false, true)
+    return true
   } catch (e) {
     installing = false
     const message = e instanceof Error ? e.message : String(e)
@@ -217,5 +223,6 @@ export function installUpdate(): void {
       error: `Не удалось запустить установку обновления: ${message}`,
       progress: 0
     })
+    return false
   }
 }

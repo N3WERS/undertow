@@ -1,5 +1,5 @@
 /**
- * Жанры артистов для «Течения по жанрам».
+ * Жанры артиста для чипа на странице артиста (S20: жанровый поток не подключён).
  *
  * Жанр в музыкальных API есть только на уровне артиста/альбома, поэтому
  * рулим артистами, а не отдельными треками. Источников два, гибрид:
@@ -9,18 +9,13 @@
  *     отдаёт слуги вроде `foreignrap`, зато это сам Яндекс.
  *
  * Всё сводится к фиксированным корзинам (`BUCKETS`), чтобы в чипах не
- * появлялись «Зимние праздники». Список жанров динамический: показываем
- * только те корзины, которые реально встречаются в библиотеке, и сортируем
- * по весу артистов.
+ * появлялись «Зимние праздники».
  *
- * Кэш: `%APPDATA%/Undertow/genres.json`, живёт 120 дней. Тегируются только
- * верхние 48 артистов по весу — этого хватает и для чипов, и для семян.
+ * Кэш: `%APPDATA%/Undertow/genres.json`, живёт 120 дней.
  */
 import { app } from 'electron'
 import path from 'node:path'
 import { readJson, writeJson } from './jsonStore'
-import { snapshot } from './library'
-import { artistWeights } from './browse'
 import { getYandexToken } from './store'
 import * as yandex from './providers/yandex'
 
@@ -93,14 +88,15 @@ const BUCKETS: Bucket[] = [
 
 const BUCKET_BY_ID = new Map(BUCKETS.map((b) => [b.id, b]))
 
-export interface GenreInfo {
-  id: string
-  name: string
-  /** сколько артистов из библиотеки помечено этим жанром */
-  artists: number
-  /** суммарный вес (лайк = 3, прослушивание = 1) */
-  weight: number
-}
+/**
+ * Жанр конкретного артиста для чипа на странице артиста.
+ *
+ * S20: жанровый поток («Течение по жанрам») так и не был подключён, поэтому
+ * мёртвые экспорты `ensure/list/known/matches/nameOf` удалены — остался
+ * единственный используемый путь: `forArtist` для чипа в шапке страницы.
+ */
+const TTL_MS = 120 * 24 * 60 * 60 * 1000
+const CACHE_VERSION = 4
 
 export interface GenreTag {
   id: string
@@ -118,14 +114,7 @@ interface CacheFile {
   artists: Record<string, Entry>
 }
 
-const TTL_MS = 120 * 24 * 60 * 60 * 1000
-const CACHE_VERSION = 4
-/** сколько артистов библиотеки тегировать (сверху по весу) */
-const MAX_TAG = 120
-const PARALLEL = 5
-
 let cache: Map<string, Entry> | null = null
-let pending: Promise<void> | null = null
 let dirty = false
 
 function cachePath(): string {
@@ -182,21 +171,6 @@ function fresh(entry: Entry | undefined): boolean {
   return Boolean(entry && Date.now() - entry.at < TTL_MS)
 }
 
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<void> {
-  let next = 0
-  const workers = Array.from({ length: Math.min(limit, items.length) || 1 }, async () => {
-    while (next < items.length) {
-      const i = next++
-      try {
-        await fn(items[i])
-      } catch {
-        /* один артист не должен ломать остальные */
-      }
-    }
-  })
-  await Promise.all(workers)
-}
-
 /* -------------------------------- источники ------------------------------- */
 
 interface ItunesAlbum {
@@ -239,18 +213,7 @@ async function itunesGenres(name: string): Promise<string[]> {
   return [best[0]]
 }
 
-/** Числовые id Яндекса из библиотеки: по ним жанр приходит без поиска. */
-function yandexIds(): Map<string, string> {
-  const out = new Map<string, string>()
-  const lib = snapshot()
-  for (const t of [...lib.likes, ...lib.history]) {
-    if (t.provider !== 'yandex' || !t.artistId || !/^\d+$/.test(t.artistId)) continue
-    const name = (t.artists?.[0]?.name ?? t.artist ?? '').split(',')[0].trim()
-    if (name && !out.has(key(name))) out.set(key(name), t.artistId)
-  }
-  return out
-}
-
+/** Один артист: гибрид iTunes + Яндекс, результат кладётся в общий кэш. */
 async function tagOne(name: string, ymId: string | undefined, token: string | null): Promise<Entry> {
   const [fromItunes, fromYandex] = await Promise.all([
     itunesGenres(name).catch(() => [] as string[]),
@@ -268,62 +231,8 @@ async function tagOne(name: string, ymId: string | undefined, token: string | nu
 
 /* --------------------------------- публичное ------------------------------- */
 
-/**
- * Загружает кэш и дозаполняет жанры верхних артистов библиотеки.
- * При отсутствии сети просто остаются уже известные теги.
- */
-export async function ensure(): Promise<void> {
-  loadFile()
-  if (pending) return pending
-  pending = (async () => {
-    const weights = artistWeights().slice(0, MAX_TAG)
-    const ids = yandexIds()
-    const token = getYandexToken()
-    const todo = weights.filter((w) => !fresh(cache?.get(key(w.name)))).map((w) => w.name)
-    if (!todo.length) return
-    await mapLimit(todo, PARALLEL, async (name) => {
-      const entry = await tagOne(primary(name), ids.get(key(name)), token)
-      if (!cache) cache = new Map()
-      const previous = cache.get(key(name))
-      // не затираем хорошие теги пустым ответом сети
-      if (entry.genres.length || !previous?.genres.length) {
-        cache.set(key(name), entry)
-        dirty = true
-      }
-    })
-    saveFile()
-  })()
-  try {
-    await pending
-  } finally {
-    pending = null
-  }
-}
-
-/** Жанры, которые реально есть в библиотеке, сверху — самые «весомые». */
-export function list(): GenreInfo[] {
-  loadFile()
-  const byGenre = new Map<string, GenreInfo>()
-  for (const w of artistWeights()) {
-    const entry = cache?.get(key(w.name))
-    if (!entry?.genres.length) continue
-    for (const id of entry.genres) {
-      const bucket = BUCKET_BY_ID.get(id)
-      if (!bucket) continue
-      const row = byGenre.get(id) ?? { id, name: bucket.name, artists: 0, weight: 0 }
-      row.artists++
-      row.weight += w.score
-      byGenre.set(id, row)
-    }
-  }
-  // один артист — это ещё не жанр, а вот два уже дают поток с соседями
-  return [...byGenre.values()]
-    .filter((g) => g.artists >= 2)
-    .sort((a, b) => b.weight - a.weight)
-    .slice(0, 8)
-}
-
-export function nameOf(id: string): string {
+/** Человеческое название корзины по её id (внутренний хелпер чипа). */
+function nameOf(id: string): string {
   return BUCKET_BY_ID.get(id)?.name ?? id
 }
 
@@ -335,10 +244,9 @@ function tagsOf(ids: string[] | undefined): GenreTag[] {
 }
 
 /**
- * Жанр конкретного артиста для шапки страницы. В отличие от `ensure()` not
- * привязан к библиотеке: если тега нет — спрашиваем iTunes (и Яндекс, если
- * известен его id). Результат кладём в тот же кэш, поэтому повторно сеть
- * не дёргается.
+ * Жанр конкретного артиста для шапки страницы. Если тега нет — спрашиваем
+ * iTunes (и Яндекс, если известен его id). Результат кладём в общий кэш,
+ * поэтому повторно сеть не дёргается.
  */
 export async function forArtist(name: string, yandexId?: string): Promise<GenreTag[]> {
   loadFile()
@@ -354,16 +262,4 @@ export async function forArtist(name: string, yandexId?: string): Promise<GenreT
     saveFile()
   }
   return tagsOf(cache.get(k)?.genres)
-}
-
-/** Жанр известен (есть хотя бы один тег) — иначе артист считается неизвестным. */
-export function known(name: string): boolean {
-  loadFile()
-  return Boolean(cache?.get(key(name))?.genres.length)
-}
-
-/** Артист помечен этим жанром. Неизвестные сюда не попадают — см. known(). */
-export function matches(name: string, genre: string): boolean {
-  loadFile()
-  return Boolean(cache?.get(key(name))?.genres.includes(genre))
 }

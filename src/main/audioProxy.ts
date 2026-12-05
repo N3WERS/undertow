@@ -106,9 +106,15 @@ function isStaleStatus(code: number): boolean {
   return STALE_CODES.has(code)
 }
 
-/** Записывает в кэш «эта ссылка мёртвая» — по ней больше не ходим. */
+/**
+ * Записывает в кэш «эта ссылка мёртвая» — по ней больше не ходим.
+ *
+ * A-10: ownerOf здесь НЕ удаляем. reResolveStale ищет трек по ownerOf.get(url),
+ * поэтому удаление делало превентивный re-resolve невозможным: любая ссылка,
+ * помеченная markDead, уже не находила свой трек, и быстрый путь «ссылка
+ * мёртвая → сразу свежий URL» не срабатывал. Запись вытеснится LRU/пере-резолвом.
+ */
 function markDead(url: string): void {
-  ownerOf.delete(url)
   deadUrls.set(url, true)
 }
 
@@ -157,7 +163,80 @@ function sanitizeMime(value: string | null): string | null {
 
 /** первые 1 МиБ быстрой ссылки; дальше подставляем полный yt-dlp-URL */
 const FAST_CHUNK = 1024 * 1024
-const fallbacks = new Map<string, { promise: Promise<string>; expires: number }>()
+
+/**
+ * Опознавательные признаки формата в googlevideo-ссылке.
+ *
+ * A-03: первые 1 МиБ идут с быстрой IOS-ссылки, остальное — с независимо
+ * добытой yt-dlp-ссылки. Если это разные itag/размеры файла, на границе 1 МиБ
+ * получается склейка двух разных потоков. Сверяем то, что видно прямо в URL.
+ */
+interface FastStreamIdentity {
+  itag: number | null
+  clen: number | null
+}
+
+interface FallbackEntry {
+  promise: Promise<string>
+  expires: number
+  /** признаки быстрой ссылки — по ним проверяем, что полная ссылка про тот же файл */
+  fast: FastStreamIdentity
+}
+
+const fallbacks = new Map<string, FallbackEntry>()
+
+function identityOfUrl(url: URL): FastStreamIdentity {
+  const itag = Number(url.searchParams.get('itag'))
+  const clen = Number(url.searchParams.get('clen'))
+  return {
+    itag: Number.isFinite(itag) && itag > 0 ? itag : null,
+    clen: Number.isFinite(clen) && clen > 0 ? clen : null
+  }
+}
+
+/** Разбирает itag/clen из ссылки на поток (нет параметров — null'ы). */
+export function parseStreamIdentity(url: string): FastStreamIdentity {
+  try {
+    return identityOfUrl(new URL(url))
+  } catch {
+    return { itag: null, clen: null }
+  }
+}
+
+/**
+ * Причина не склеивать fast-поток с полным или null, если признаки совместимы.
+ * Если хотя бы одна сторона не сообщила itag/clen, склейка разрешается — это не
+ * хуже прежнего поведения (там проверок не было вовсе).
+ */
+export function streamMismatchReason(fast: FastStreamIdentity, full: FastStreamIdentity): string | null {
+  if (fast.itag !== null && full.itag !== null && fast.itag !== full.itag) {
+    return `itag ${fast.itag}≠${full.itag}`
+  }
+  if (fast.clen !== null && full.clen !== null && fast.clen !== full.clen) {
+    return `clen ${fast.clen}≠${full.clen}`
+  }
+  return null
+}
+
+/** Полный размер файла из ответа апстрима (Content-Range/Content-Length). */
+function responseTotalBytes(up: IncomingMessage): number | null {
+  const range = up.headers['content-range']
+  if (typeof range === 'string') {
+    const m = /^bytes\s+\d+-\d+\/(\d+)$/i.exec(range.trim())
+    if (m) {
+      const total = Number(m[1])
+      return Number.isFinite(total) && total > 0 ? total : null
+    }
+  }
+  if ((up.statusCode ?? 0) === 200) {
+    const length = up.headers['content-length']
+    if (typeof length === 'string') {
+      const total = Number(length)
+      return Number.isFinite(total) && total > 0 ? total : null
+    }
+  }
+  return null
+}
 
 let server: Server | null = null
 let secret = ''
@@ -338,7 +417,9 @@ export function registerStreamFallback(fastUrl: string, fullUrl: Promise<string>
       throw e
     })
   promise.catch(() => {})
-  fallbacks.set(key, { promise, expires: Date.now() + 4 * 60 * 60_000 })
+  // Признаки быстрой ссылки фиксируем сейчас: дальше по ключу уже не понять,
+  // какой именно itag/размер относится к первому МиБ (A-03).
+  fallbacks.set(key, { promise, expires: Date.now() + 4 * 60 * 60_000, fast: parseStreamIdentity(fastUrl) })
   if (fallbacks.size > 512) {
     const oldest = [...fallbacks.entries()].sort((a, b) => a[1].expires - b[1].expires)[0]
     if (oldest) fallbacks.delete(oldest[0])
@@ -381,6 +462,17 @@ function boundOpenRange(range: string | undefined, upstream: URL): string | unde
   const start = Number(m[1])
   if (fullEnd !== null && start <= fullEnd) return `bytes=${start}-${fullEnd}`
   return `bytes=${start}-${start + 1048575}`
+}
+
+/**
+ * Начинается ли запрошенный диапазон за концом файла (если размер известен из
+ * clen). Такой запрос заведомо даст 416, поэтому после пере-резолва лучше
+ * сразу вернуть 502 — движок сделает fresh-резолв с нуля.
+ */
+function rangePastEnd(range: string | undefined, upstream: URL): boolean {
+  const clen = Number(upstream.searchParams.get('clen'))
+  if (!Number.isFinite(clen) || clen <= 0) return false
+  return rangeStart(range) >= clen
 }
 
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -453,6 +545,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   try {
     const rangeHeader = req.headers.range
     let range = boundOpenRange(rangeHeader, upstream)
+    /** признаки fast-части, если для этого запроса склеивали бы два потока */
+    let fastPart: FastStreamIdentity | null = null
     const fallback = fallbacks.get(keyOf(upstream.href))
     if (fallback && fallback.expires > Date.now()) {
       const start = rangeStart(rangeHeader)
@@ -481,10 +575,36 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
           if (fullUrl.protocol !== 'https:' || !hostAllowed(fullUrl.hostname)) {
             throw new Error('fallback на неразрешённый хост')
           }
+          // A-03: не склеиваем разные форматы. Fast-ссылка выбиралась по max
+          // bitrate, yt-dlp-ссылка — по своей эвристике; при разных itag/clen
+          // на границе 1 МиБ Chromium видел несовпадающий total size и рвал
+          // декодирование. Честнее 502: движок сделает fresh-резолв (fresh=true
+          // идёт сразу в yt-dlp, мимо быстрого пути).
+          const mismatch = streamMismatchReason(fallback.fast, identityOfUrl(fullUrl))
+          if (mismatch) {
+            log('proxy fallback mismatch', upstream.hostname, mismatch)
+            if (!res.headersSent) {
+              res.writeHead(502, { 'X-Undertow-Stream-Mismatch': '1', 'Content-Type': 'text/plain' })
+              res.end('fast/slow stream mismatch')
+            }
+            return
+          }
           upstream = fullUrl
           range = rangeHeader
+          fastPart = fallback.fast
         } catch (e) {
           log('proxy fallback miss', upstream.hostname, e instanceof Error ? e.message : String(e))
+          // A-04: за пределами первого МиБ быстрая ссылка гарантированно
+          // отвечает 403. Раньше после 8-секундного таймаута клиенту всё равно
+          // отдавали fast-ссылку — гарантированная ошибка элемента. Теперь для
+          // start >= 1 МиБ сразу 502, чтобы движок сделал fresh-резолв.
+          if (start >= FAST_CHUNK) {
+            if (!res.headersSent) {
+              res.writeHead(502, { 'X-Undertow-Fallback-Miss': '1', 'Content-Type': 'text/plain' })
+              res.end('fallback miss')
+            }
+            return
+          }
           range = boundFastRange(rangeHeader)
         }
       } else {
@@ -504,6 +624,20 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
     let source = up
     if (!source) throw new Error('upstream не открылся')
+    // A-03: даже если URL yt-dlp не содержал clen, сверяем фактический размер
+    // полного файла из Content-Range с размером быстрой части.
+    if (fastPart && fastPart.clen !== null) {
+      const total = responseTotalBytes(source)
+      if (total !== null && total !== fastPart.clen) {
+        source.resume()
+        log('proxy fallback size mismatch', upstream.hostname, total, fastPart.clen)
+        if (!res.headersSent) {
+          res.writeHead(502, { 'X-Undertow-Stream-Mismatch': '1', 'Content-Type': 'text/plain' })
+          res.end('fast/slow stream size mismatch')
+        }
+        return
+      }
+    }
     // 4.5: 403/410/404 от CDN — почти всегда протухшая подпись, а не битый
     // трек. Запоминаем URL мёртвым и один раз пере-резолвим, отдавая клиенту
     // свежую ссылку. Если не вышло — честно возвращаем код апстрима, чтобы
@@ -520,6 +654,15 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       markDead(upstream.href)
       try {
         upstream = new URL(freshUrl)
+        // A-20: range считался от СТАРОЙ ссылки (её clen). У свежего URL
+        // размер/формат могут быть другими — пересчитываем диапазон от него,
+        // иначе просим хвост за концом файла и получаем 416/обрезку.
+        range = boundOpenRange(rangeHeader, upstream)
+        if (rangePastEnd(range, upstream)) {
+          log('proxy fresh range beyond end', upstream.hostname)
+          if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' }).end()
+          return
+        }
         up = await openUpstream(upstream, range, ctrl.signal, 0)
         source = up
       } catch (e) {
@@ -687,7 +830,13 @@ export async function probeStream(
     status = up.statusCode ?? 0
     if (!status || status >= 400) {
       up.resume()
-
+      // A-09: раньше здесь был ранний выход, а markDead стоял ниже в ветке
+      // «status < 400, но данных мало» — до неё 403/410 не доходили, и probe
+      // никогда не помечал протухшую ссылку мёртвой. Переносим сюда.
+      if (isStaleStatus(status)) {
+        log('probe stale', host, 'status=' + status)
+        markDead(url)
+      }
       log('probe dead', host, 'status=' + (status || 'none'), '0B', Date.now() - started + 'ms')
       return false
     }
@@ -717,13 +866,6 @@ export async function probeStream(
       })
     })
     const ok = got >= 1024
-    // 4.5: 403/410 при проверке означает «подпись ссылки протухла», а не
-    // «узел медленный». Помечаем её мёртвой, чтобы следующий resolve не взял
-    // её из кэша и сразу достал свежую.
-    if (!ok && isStaleStatus(status)) {
-      log('probe stale', host, 'status=' + status)
-      markDead(url)
-    }
     if (!ok) log('probe dead', host, 'status=' + status, got + 'B', Date.now() - started + 'ms', error)
     return ok
   } catch (e) {

@@ -1,9 +1,15 @@
 /**
  * Запуск тестов в одном процессе.
  *
- * `node --test` в этом окружении падает (`spawn EPERM` — sandbox запрещает
- * спавн дочерних процессов), поэтому тесты импортируются напрямую: встроенный
- * `node:test` исполняет зарегистрированные `describe/it` в конце работы процесса.
+ * Зачем свой раннер вместо `node --test`: тестам нужны два нестандартных
+ * поведения, которые нельзя задать флагами CLI:
+ *  1. резолв расширений — исходники импортируют друг друга без `.ts`;
+ *  2. подмена `electron` на заглушку — иначе импорт main-модулей падает на
+ *     CommonJS-пакете Electron в чистом node.
+ * Node's built-in test runner загружает каждый файл в отдельном процессе и эти
+ * хуки не переиспользует, поэтому файлы импортируются напрямую в один процесс:
+ * встроенный `node:test` исполняет зарегистрированные `describe/it` в конце
+ * работы процесса.
  *
  * Запуск: npm test
  */
@@ -23,7 +29,7 @@ const ELECTRON_STUB = [
   // userData во временном каталоге: модули логирования/JSON при записи дёргают
   // app.getPath, и глобальный throw из таймера ломал бы прогон тестов
   'const tmp = (process.env.TEMP || process.env.TMPDIR || ".").replace(/[\\\\/]+$/, "");',
-  'const app = { getPath: (name) => name === "userData" ? tmp + "/undertow-test-stub" : tmp, isPackaged: false };',
+  'const app = { getPath: (name) => name === "userData" ? tmp + "/undertow-test-stub" : tmp, getVersion: () => "0.0.0-test", isPackaged: false };',
   'export { app };',
   'export const safeStorage = { isEncryptionAvailable: () => false };',
   'export const ipcMain = { handle: noop, on: noop, removeHandler: noop };',

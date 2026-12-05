@@ -22,6 +22,7 @@ import { pipeline } from 'node:stream/promises'
 import type { ResolvedStream, Track } from './providers/types'
 import { ytDownload } from './ytdlp'
 import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
+import { log } from './log'
 import {
   absoluteOffset,
   isMasterPlaylist,
@@ -63,9 +64,22 @@ export interface OfflineProgress {
 /** Потолок на скачивание одного файла по прямой ссылке (4.11). */
 const FETCH_TIMEOUT_MS = 10 * 60_000
 
+/**
+ * MC-11: максимальный размер одной локальной копии. Аудиофайл такого размера
+ * (512 МБ) заведомо аномален; всё, что больше, — ошибка CDN или подмена ответа.
+ */
+const MAX_OFFLINE_BYTES = 512 * 1024 * 1024
+
 const INDEX_VERSION = 1
 let loaded = false
+let initPromise: Promise<void> | null = null
 let entries = new Map<string, OfflineEntry>()
+/**
+ * Single-flight по id трека: IPC и очередь загрузок могут одновременно
+ * попросить сохранить один и тот же трек. Второй вызов ждёт первый, а не
+ * пишет в тот же `.part` параллельно (раньше это давало смешанные байты).
+ */
+const saving = new Map<string, Promise<OfflineEntry>>()
 let dir = ''
 
 function rootDir(): string {
@@ -132,9 +146,22 @@ function writeIndex(): Promise<void> {
 }
 
 export async function init(): Promise<void> {
+  // `loaded` выставляется только после создания каталога и чтения индекса:
+  // раньше параллельный save() мог увидеть loaded=true и писать в ещё не
+  // существующий каталог.
   if (loaded) return
-  loaded = true
+  if (!initPromise) {
+    initPromise = doInit().catch((e: unknown) => {
+      initPromise = null
+      throw e
+    })
+  }
+  await initPromise
+}
+
+async function doInit(): Promise<void> {
   await ensureDir()
+  await cleanupPartials()
   const result = readJson<{ v?: number; items?: OfflineEntry[] }>(indexPath(), {
     fallback: { v: INDEX_VERSION, items: [] },
     validate: (value) => {
@@ -156,6 +183,24 @@ export async function init(): Promise<void> {
   entries = next
   // в файле были записи, которых больше нет на диске (или они небезопасны)
   if (next.size !== (result.value.items ?? []).length) await writeIndex()
+  loaded = true
+}
+
+/**
+ * Подчищает незавершённые загрузки от прошлого запуска: `.part`-файлы
+ * бесполезны (в индекс они не попадают) и только занимают место.
+ */
+async function cleanupPartials(): Promise<void> {
+  try {
+    const names = await fsp.readdir(rootDir())
+    await Promise.all(
+      names
+        .filter((name) => name.endsWith('.part'))
+        .map((name) => fsp.rm(path.join(rootDir(), name), { force: true }).catch(() => undefined))
+    )
+  } catch {
+    // каталога ещё нет или он недоступен — не мешаем запуску
+  }
 }
 
 export async function list(): Promise<OfflineSnapshot> {
@@ -261,14 +306,21 @@ async function downloadHls(
 
   // master → выбираем вариант по битрейту, с которым трек пришёл из резолва
   let playlist = first
+  // A-06: относительные URI сегментов медиа-плейлиста считаются от URL
+  // ВАРИАНТА, а не master — иначе все сегменты уезжали на неверный адрес.
+  let playlistUrl = url
   if (isMasterPlaylist(first)) {
     const variant = selectVariant(parseMasterPlaylist(first, url), bitrateKbps ? bitrateKbps * 1000 : null)
     if (!variant) throw new Error('В HLS master-плейлисте нет вариантов')
     playlist = (await runCurl(variant.url, 30_000)).toString('utf8')
+    playlistUrl = variant.url
   }
-  const media = parseMediaPlaylist(playlist, url)
+  const media = parseMediaPlaylist(playlist, playlistUrl)
   if (media.encrypted) throw new Error('HLS-поток зашифрован — сохранение не поддерживается')
   if (!media.segments.length) throw new Error('В HLS-плейлисте нет сегментов')
+  // A-17: без #EXT-X-ENDLIST плейлист — live, его конец неизвестен; сохранять
+  // «на лету» нельзя, получим обрезанный файл.
+  if (!media.endList) throw new Error('HLS-плейлист не завершён — сохранение live-потока не поддерживается')
 
   const expected = bitrateKbps
     ? Math.round((media.durationSec * bitrateKbps * 1000) / 8)
@@ -279,11 +331,29 @@ async function downloadHls(
   // #EXT-X-BYTERANGE: реальное смещение считается по цепочке, а не по одному
   // тегу — у SoundCloud продолжения идут вообще без `@offset`.
   let prevRange: HlsRange | null = null
+  // A-17: один сетевой сбой на сегменте раньше рушил всю загрузку. Теперь
+  // три попытки с backoff; отмена пользователем прерывает сразу.
   const fetchPart = async (part: HlsSegment, timeout = 45_000): Promise<Buffer> => {
     if (signal?.aborted) throw new Error('сохранение отменено')
     const offset = part.range ? absoluteOffset(prevRange, part.range) : null
-    if (part.range) prevRange = { length: part.range.length, offset }
-    return part.range ? runCurl(part.url, timeout, rangeHeader(offset, part.range.length)) : runCurl(part.url, timeout)
+    let lastError: unknown = new Error('сегмент не скачался')
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (signal?.aborted) throw new Error('сохранение отменено')
+      try {
+        const data = part.range
+          ? await runCurl(part.url, timeout, rangeHeader(offset, part.range.length))
+          : await runCurl(part.url, timeout)
+        // цепочку смещений двигаем только после успешной попытки
+        if (part.range) prevRange = { length: part.range.length, offset }
+        return data
+      } catch (e) {
+        lastError = e
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)))
+        }
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError))
   }
 
   prevRange = null
@@ -296,7 +366,7 @@ async function downloadHls(
     await fsp.writeFile(target, Buffer.alloc(0))
   }
 
-  prevRange = media.init?.range ? { length: media.init.range.length, offset: media.init.range.offset } : null
+  // prevRange уже отражает init-сегмент: fetchPart двигает цепочку на успехе
   for (const segment of media.segments) {
     const chunk = await fetchPart(segment)
     await fsp.appendFile(target, chunk)
@@ -320,10 +390,12 @@ export async function remove(id: string): Promise<boolean> {
   await init()
   const entry = entries.get(id)
   if (!entry) return false
+  // Сначала файл, потом индекс: если запись индекса упадёт, `entryFor` всё
+  // равно не найдёт файл и не отдаст плееру несуществующую копию.
+  const removed = await removeFile(entry.file)
   entries.delete(id)
   await writeIndex()
-  await removeFile(entry.file)
-  return true
+  return removed
 }
 
 /** Удаляет все сохранённые копии. */
@@ -339,8 +411,30 @@ export async function clearAll(): Promise<number> {
 /**
  * Скачивает уже разрешённый поток. Разрешение ссылки делает вызывающая
  * сторона (providers), чтобы здесь не было циклического импорта.
+ *
+ * MC-10: один и тот же трек могут одновременно сохранять IPC-канал и очередь
+ * загрузок — второй вызов ждёт первый (single-flight), а не пишет в тот же
+ * временный файл. Каждая попытка получает свой `.part`.
  */
-export async function save(
+export function save(
+  track: Track,
+  stream: ResolvedStream,
+  onProgress?: (progress: OfflineProgress) => void,
+  signal?: AbortSignal
+): Promise<OfflineEntry> {
+  const id = String(track?.id ?? '')
+  if (!id) return Promise.reject(new Error('некорректный трек: нет id'))
+  const inFlight = saving.get(id)
+  if (inFlight) return inFlight
+  let task: Promise<OfflineEntry>
+  task = saveOnce(track, stream, onProgress, signal).finally(() => {
+    if (saving.get(id) === task) saving.delete(id)
+  })
+  saving.set(id, task)
+  return task
+}
+
+async function saveOnce(
   track: Track,
   stream: ResolvedStream,
   onProgress?: (progress: OfflineProgress) => void,
@@ -355,7 +449,9 @@ export async function save(
   const hash = createHash('sha1').update(track.id).digest('hex').slice(0, 20)
   let file = `${hash}.${ext}`
   let target = path.join(rootDir(), file)
-  const tmp = `${target}.part`
+  // Уникальный `.part` на попытку: даже если single-flight когда-нибудь
+  // обойдут, две загрузки не будут писать в один файл.
+  const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.part`
 
   const report = (received: number, total: number, status: OfflineProgress['status'], error?: string) => {
     onProgress?.({
@@ -385,17 +481,29 @@ export async function save(
     })
     if (!res.ok || !res.body) throw new Error(`Сервер отдал ${res.status}`)
     size = Number(res.headers.get('content-length') ?? 0) || 0
+    // MC-11: потолок на одну локальную копию. Без него подменённый/сбойный CDN
+    // мог забить диск за время до таймаута (10 минут).
+    if (size > MAX_OFFLINE_BYTES) {
+      throw new Error(`Файл слишком большой для локальной копии: ${Math.round(size / 1048576)} МБ`)
+    }
     report(0, size, 'downloading')
 
     const meter = new Transform({
       transform(chunk: Buffer, _enc, cb) {
         bytes += chunk.length
+        if (bytes > MAX_OFFLINE_BYTES) {
+          cb(new Error('Файл слишком большой для локальной копии'))
+          return
+        }
         report(bytes, size, 'downloading')
         cb(null, chunk)
       }
     })
     await pipeline(Readable.fromWeb(res.body as never), meter, fs.createWriteStream(tmp))
     if (bytes < 20_000) throw new Error('Файл получился слишком маленьким')
+    // A-17: сервер сообщил размер — сверяемся с ним, а не только с порогом
+    // «20 КБ». Недокачанный ответ иначе попадал в индекс как готовая копия.
+    if (size > 0 && bytes < size) throw new Error(`Файл скачался не полностью: ${bytes} из ${size} байт`)
     return { bytes, total: size }
   }
 
@@ -424,10 +532,8 @@ export async function save(
         received = got.bytes
         total = got.bytes
       } catch (e) {
-        console.log(
-          '[offline] yt-dlp не скачал, пробую прямую ссылку:',
-          e instanceof Error ? e.message : String(e)
-        )
+        // не консоль: main пишет в один лог с редакцией секретов (log.ts)
+        log('[offline] yt-dlp не скачал, пробую прямую ссылку:', e instanceof Error ? e.message : String(e))
         const leftovers = (await fsp.readdir(rootDir())).filter((f) => f.startsWith(`${hash}.dl`))
         await Promise.all(leftovers.map((f) => fsp.rm(path.join(rootDir(), f), { force: true }).catch(() => undefined)))
         const got = await fetchToFile()

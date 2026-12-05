@@ -4,6 +4,7 @@ import { IconCheck, IconDisc, IconDownload, IconHeart, IconListPlus, IconNote, I
 import { removeOffline, saveTrack, useOffline } from '../offline'
 import ArtistLine from './ArtistLine'
 import { coverAt } from '../covers'
+import { fmtTime } from '../format'
 
 interface Props {
   tracks: Track[]
@@ -115,14 +116,6 @@ function sourcePill(track: Track): { cls: string; label: string; title: string }
   return { cls: 'youtube', label: 'YT', title: 'Источник: YouTube' }
 }
 
-export function fmtTime(sec: number | null): string {
-  if (sec == null || !Number.isFinite(sec)) return '—'
-  const m = Math.floor(sec / 60)
-  const s = Math.floor(sec % 60)
-  if (m >= 60) return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-  return `${m}:${String(s).padStart(2, '0')}`
-}
-
 export default function TrackList({
   tracks,
   currentId,
@@ -151,9 +144,9 @@ export default function TrackList({
   const list = limit ? tracks.slice(0, limit) : tracks
   const [dragging, setDragging] = useState<number | null>(null)
   const offline = useOffline()
-  // Перетаскивание и маленькие списки оставляем обычными: виртуализация
-  // нужна только там, где строк действительно много.
-  const virtual = list.length >= VIRTUAL_MIN && !limit && !onReorder
+  // Виртуализация работает и с drag&drop: перестановка считается по индексам
+  // полного массива, а окно просто рисует видимые строки.
+  const virtual = list.length >= VIRTUAL_MIN && !limit
   const { listRef, start, end } = useVirtualRange(list.length, virtual)
   const visible = virtual ? list.slice(start, end) : list
   const step = ROW_HEIGHT + ROW_GAP
@@ -161,8 +154,7 @@ export default function TrackList({
     <div
       ref={listRef}
       className={`tracks${ranked ? ' ranked' : ''}${onSelect ? ' selectable' : ''}${virtual ? ' virtual' : ''}`}
-      role={onSelect ? 'listbox' : 'list'}
-      aria-multiselectable={onSelect ? true : undefined}
+      role="list"
       aria-label={`Треки: ${list.length}`}
       style={virtual ? { height: list.length * step - ROW_GAP } : undefined}
     >
@@ -180,10 +172,10 @@ export default function TrackList({
         return (
           <div
             key={`${t.id}-${i}`}
-            role={onSelect ? 'option' : 'button'}
-            aria-selected={onSelect ? Boolean(selection?.has(t.id)) : undefined}
-            aria-label={t.playable ? `${t.title} — ${t.artist}` : `${t.title} — ${t.artist}, недоступен`}
-            tabIndex={0}
+            // Строка — не интерактивный виджет: внутри неё настоящие кнопки
+            // (лайк/скачать/в плейлист). Клик мышью работает по всей строке,
+            // клавиатура — через кнопку-индекс и колонку действий.
+            role="listitem"
             className={`track${ranked ? ' ranked' : ''}${isCurrent ? ' playing' : ''}${
               t.playable ? '' : ' locked'
             }${dragging === i ? ' dragging' : ''}${selection?.has(t.id) ? ' selected' : ''}`}
@@ -214,13 +206,6 @@ export default function TrackList({
                 : undefined
             }
             onDragEnd={onReorder ? () => setDragging(null) : undefined}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault()
-                if (onSelect) onSelect(t, e.shiftKey)
-                else activate()
-              }
-            }}
           >
             {onSelect ? (
               <button
@@ -236,7 +221,31 @@ export default function TrackList({
               </button>
             ) : null}
 
-            <span className="track-idx">
+            <button
+              className="track-idx"
+              title={
+                t.playable
+                  ? onReorder
+                    ? 'Играть; Alt+↑/↓ — переставить'
+                    : 'Играть'
+                  : 'Недоступен'
+              }
+              aria-label={t.playable ? `Играть: ${t.title} — ${t.artist}` : `${t.title} — ${t.artist}, недоступен`}
+              onClick={(e) => {
+                e.stopPropagation()
+                if (onSelect) onSelect(t, e.shiftKey)
+                else activate()
+              }}
+              onKeyDown={(e) => {
+                // клавиатурная перестановка: drag&drop остаётся для мыши
+                if (onReorder && e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  const to = e.key === 'ArrowUp' ? i - 1 : i + 1
+                  if (to >= 0 && to < list.length) onReorder(i, to)
+                }
+              }}
+            >
               {isCurrent ? (
                 <span className={`eq${playing ? '' : ' paused'}`}>
                   <i />
@@ -251,7 +260,7 @@ export default function TrackList({
                   <span className="glyph">{t.playable ? <IconPlay width={13} height={13} /> : <IconNote width={13} height={13} />}</span>
                 </>
               )}
-            </span>
+            </button>
 
             {t.coverUrl ? (
               <img className="track-cover" src={coverAt(t.coverUrl, 80)} alt="" loading="lazy" decoding="async" />

@@ -6,6 +6,8 @@
  *  - токен есть, Плюса нет         → только YouTube (никаких 30-секундных превью);
  *  - токен есть и Плюс активен     → Яндекс основной, YouTube дополняет.
  */
+import { app } from 'electron'
+import path from 'node:path'
 import * as fallback from '../fallback'
 import * as offline from '../offline'
 import { proxifyLocal } from '../audioProxy'
@@ -13,6 +15,7 @@ import * as library from '../library'
 import type { LibrarySnapshot } from '../library'
 import { getYandexToken, setYandexToken } from '../store'
 import { ytdlpInfo } from '../ytdlp'
+import { readJson, writeJson } from '../jsonStore'
 import * as youtube from './youtube'
 import * as yandex from './yandex'
 import * as soundcloud from './soundcloud'
@@ -26,7 +29,8 @@ import * as yandexMatch from '../yandexMatch'
 import * as youtubeImport from '../youtubeImport'
 import * as lyrics from '../lyrics'
 import { log } from '../log'
-import { ErrorCodes, isProviderError } from '../errors'
+import { ErrorCodes, ProviderError, isProviderError, isYandexAuthError } from '../errors'
+import { userMessage } from './types'
 import type { BrowsePage, ResolvedStream, Section, Track } from '../../shared/types'
 
 export interface ProviderState {
@@ -57,10 +61,25 @@ let yandexLogin: string | null = null
 let yandexUid: number | null = null
 let yandexError: string | null = null
 let checkedAt = 0
+/**
+ * S5/S7: расшифрованный токен держим в памяти. `getYandexToken()` синхронно
+ * читает файл и делает DPAPI-decrypt; на каждом резолве трека это лишние
+ * задержки. Обновляется только через функции ниже и при перепроверке.
+ * (Кэш в store.ts добавляет зона A — здесь важен сам факт, что горячие пути
+ * не читают диск заново.)
+ */
+let yandexTokenCache: string | null = null
+/** TTL перепроверки: невалидный токен проверяем чаще, живой — реже. */
+const RECHECK_INVALID_MS = 5 * 60_000
+const RECHECK_VALID_MS = 30 * 60_000
+/** S4: общий дедлайн резолва звука на трек. */
+const RESOLVE_DEADLINE_MS = 7_500
 
-/** Перепроверяет токен и подписку. Вызывается при старте и после сохранения токена. */
+/** Проверяет токен и подписку. Вызывается при старте и после сохранения токена. */
 async function refreshYandexInner(): Promise<void> {
+  // S7: единственное место, где токен читается с диска; дальше он закэширован.
   const token = getYandexToken()
+  yandexTokenCache = token
   yandexValid = false
   yandexPlus = false
   yandexLogin = null
@@ -79,8 +98,63 @@ async function refreshYandexInner(): Promise<void> {
       yandexError = 'Плюс не активен — Яндекс отключён, работает только YouTube'
     }
   } catch (e) {
-    yandexError = e instanceof Error ? e.message : String(e)
+    // S24: в UI отдаём понятную фразу, техническую оставляем в логе.
+    yandexError = userMessage(e)
+    log('yandex: проверка токена не прошла', e instanceof Error ? e.message : String(e))
   }
+}
+
+/**
+ * S5: 401/403 из любого запроса гасит Яндекс до следующей перепроверки.
+ * Раньше отозванный токен оставался «подключённым» в настройках, а каждый
+ * `ym:`-резолв сначала тратил сетевой запрос в никуда.
+ */
+function noteYandexAuthFailure(error: unknown): boolean {
+  if (!isYandexAuthError(error)) return false
+  yandexValid = false
+  yandexPlus = false
+  yandexUid = null
+  yandexError = userMessage(error)
+  checkedAt = Date.now()
+  log('yandex: доступ отозван (401/403) — Яндекс отключён до перепроверки')
+  return true
+}
+
+/**
+ * S24: на границе провайдеров техническую ошибку прячем в лог, а наружу
+ * отдаём понятный русский текст с тем же кодом. ipc/UI получают нормальную
+ * фразу, а в app.log остаётся исходная причина.
+ */
+function friendly(error: unknown): ProviderError {
+  const code = error instanceof ProviderError ? error.code : ErrorCodes.YTDLP
+  const status = error instanceof ProviderError ? error.status : undefined
+  if (!(error instanceof ProviderError) || error.code === ErrorCodes.YTDLP) {
+    log('provider error:', error instanceof Error ? error.message : String(error))
+  }
+  return new ProviderError(code, userMessage(error), status)
+}
+
+/**
+ * Обёртка над промисом с отменой по внешнему сигналу (S4): резолв не должен
+ * держать слот очереди, если трек уже переключили.
+ */
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(new ProviderError(ErrorCodes.ABORTED, 'Резолв отменён'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(new ProviderError(ErrorCodes.ABORTED, 'Резолв отменён'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    )
+  })
 }
 
 export async function getState(): Promise<ProviderState> {
@@ -95,7 +169,7 @@ export async function getState(): Promise<ProviderState> {
       engine: info?.kind ?? null
     },
     yandex: {
-      hasToken: Boolean(getYandexToken()),
+      hasToken: Boolean(yandexTokenCache),
       valid: yandexValid,
       login: yandexLogin,
       hasPlus: yandexPlus,
@@ -118,6 +192,7 @@ export async function saveYandexToken(token: string): Promise<ProviderState> {
   // работает: пользователь получает предупреждение, а не «сохранилось, а
   // после перезапуска потерялось».
   const persisted = setYandexToken(trimmed)
+  yandexTokenCache = trimmed
   yandexValid = true
   yandexLogin = account.login
   yandexUid = account.uid
@@ -127,12 +202,17 @@ export async function saveYandexToken(token: string): Promise<ProviderState> {
     log('yandex: токен не сохранён на диск — шифрование недоступно')
   }
   checkedAt = Date.now()
+  // S17: смена аккаунта — сбрасываем «липкий» статус lossless и старые ссылки.
+  yandex.resetLossless()
+  yandex.dropStreamCache()
   return getState()
 }
 
 export async function clearYandexToken(): Promise<ProviderState> {
   setYandexToken(null)
   yandex.dropStreamCache()
+  yandex.resetLossless()
+  yandexTokenCache = null
   yandexValid = false
   yandexPlus = false
   yandexLogin = null
@@ -154,9 +234,20 @@ export function refreshYandex(): Promise<void> {
 }
 
 /**
+ * S7: горячие вызовы не читают токен с диска на каждый резолв. Кэш обновляют
+ * refreshYandexInner/saveYandexToken/clearYandexToken.
+ */
+function yandexToken(): string | null {
+  return yandexTokenCache
+}
+
+/**
  * При старте рендерер параллельно зовёт home/search/library/resolve. Проверка
  * состояния может быть ещё в процессе — тогда просто ждём её, иначе получалось
  * «проверка идёт, а флаги ещё старые» и часть вызовов работала будто без Плюса.
+ *
+ * S5: при невалидном токене не дёргаем Яндекс чаще TTL — иначе каждый резолв
+ * `ym:`-трека тратит запрос на заведомо отозванный токен.
  */
 async function ensureYandexChecked(): Promise<void> {
   if (refreshing) {
@@ -165,7 +256,9 @@ async function ensureYandexChecked(): Promise<void> {
     })
     return
   }
-  if (checkedAt) return
+  const age = checkedAt ? Date.now() - checkedAt : Number.POSITIVE_INFINITY
+  const ttl = yandexValid ? RECHECK_VALID_MS : RECHECK_INVALID_MS
+  if (checkedAt && age < ttl) return
   await refreshYandex().catch(() => {
     /* ошибки уже в yandexError */
   })
@@ -175,7 +268,7 @@ function yandexReady(): boolean {
   // отладочный выключатель: UNDERTOW_NO_YANDEX=1 имитирует отключённый Яндекс,
   // не трогая сохранённый токен (нужно, чтобы проверять подмену на YouTube)
   if (process.env.UNDERTOW_NO_YANDEX === '1') return false
-  return yandexValid && yandexPlus && Boolean(getYandexToken())
+  return yandexValid && yandexPlus && Boolean(yandexTokenCache)
 }
 
 /* ------------------------------- библиотека ------------------------------ */
@@ -199,10 +292,13 @@ export async function likeTrack(track: Track, liked: boolean): Promise<LikeResul
   }
 
   try {
-    await yandex.setLike(getYandexToken() as string, yandexUid, track.id.replace(/^ym:/, ''), liked)
+    await yandex.setLike(yandexToken() as string, yandexUid, track.id.replace(/^ym:/, ''), liked)
     return { liked, syncError: null }
   } catch (e) {
-    return { liked, syncError: e instanceof Error ? e.message : String(e) }
+    noteYandexAuthFailure(e)
+    log('like: Яндекс не принял лайк', e instanceof Error ? e.message : String(e))
+    // S24: в UI — понятная фраза, техническая деталь осталась в логе.
+    return { liked, syncError: userMessage(e) }
   }
 }
 
@@ -326,26 +422,34 @@ export interface ImportResult {
  */
 export async function importYandexLikes(): Promise<ImportResult> {
   if (!yandexReady() || !yandexUid) throw new Error('Яндекс не подключён — импортировать нечего')
-  const token = getYandexToken() as string
+  const token = yandexToken() as string
 
-  const remote = await yandex.likedTracks(token, yandexUid)
-  const dates = new Map(remote.map((r) => [r.id, r.likedAt]))
-  const entries: youtubeImport.ImportEntry[] = []
+  try {
+    const remote = await yandex.likedTracks(token, yandexUid)
+    const dates = new Map(remote.map((r) => [r.id, r.likedAt]))
+    const entries: youtubeImport.ImportEntry[] = []
 
-  for (let i = 0; i < remote.length; i += 100) {
-    const batch = remote.slice(i, i + 100).map((m) => m.id)
-    const found = await yandex.tracksByIds(token, batch)
-    for (const f of found) entries.push({ track: f.track, likedAt: dates.get(f.id) || Date.now() })
-  }
+    for (let i = 0; i < remote.length; i += 100) {
+      const batch = remote.slice(i, i + 100).map((m) => m.id)
+      const found = await yandex.tracksByIds(token, batch)
+      for (const f of found) entries.push({ track: f.track, likedAt: dates.get(f.id) || Date.now() })
+    }
 
-  const result = await youtubeImport.importTracks(entries, { limit: 0, concurrency: 6 })
-  return {
-    imported: result.imported,
-    total: remote.length,
-    localTotal: library.likedIds().length,
-    searched: result.searched,
-    skipped: result.skipped,
-    remaining: result.remaining
+    // S13: не больше трёх yt-dlp одновременно — иначе большая библиотека
+    // запускает десятки процессов и троттлит YouTube. Общий семафор ytdlp
+    // дополнительно ограничивает всё приложение.
+    const result = await youtubeImport.importTracks(entries, { limit: 0, concurrency: 3 })
+    return {
+      imported: result.imported,
+      total: remote.length,
+      localTotal: library.likedIds().length,
+      searched: result.searched,
+      skipped: result.skipped,
+      remaining: result.remaining
+    }
+  } catch (e) {
+    noteYandexAuthFailure(e)
+    throw friendly(e)
   }
 }
 
@@ -431,22 +535,25 @@ export async function home(force = false): Promise<Section[]> {
   const sections: Section[] = []
 
   if (yandexReady()) {
-    const token = getYandexToken() as string
+    const token = yandexToken() as string
 
     // сначала личные подборки из библиотеки, ленте остаёмся фолбэком
     try {
       if (force) recommend.invalidate()
       sections.push(...(await recommend.build({ token, force })))
     } catch (e) {
-      yandexError = e instanceof Error ? e.message : String(e)
-      console.error('[recommend]', yandexError)
+      // S24: в состоянии — понятная фраза, техническая деталь — только в лог.
+      yandexError = userMessage(e)
+      log('[recommend]', e instanceof Error ? e.message : String(e))
     }
 
     if (sections.length < 2) {
       try {
         sections.push(...(await yandex.home(token)))
       } catch (e) {
-        yandexError = e instanceof Error ? e.message : String(e)
+        noteYandexAuthFailure(e)
+        yandexError = userMessage(e)
+        log('[yandex] лента:', e instanceof Error ? e.message : String(e))
       }
     }
   }
@@ -458,7 +565,7 @@ export async function home(force = false): Promise<Section[]> {
   }
 
   try {
-    const yt = await youtube.explore()
+    const yt = await youtube.explore(force)
     // при персональных подборках хватает одной секции YouTube для свежести
     sections.push(...(sections.length ? yt.slice(0, 2) : yt))
   } catch (e) {
@@ -470,6 +577,61 @@ export async function home(force = false): Promise<Section[]> {
   return recommend.applyPrefs(sections)
 }
 
+/* ------------------- S23: маркер «проверено, года нет» -------------------- */
+
+/**
+ * У части яндекс-треков года нет вовсе. Раньше enrichLibrary считал такой
+ * трек неполным и перезапрашивал его при каждом запуске (до 800 id за раз).
+ * Теперь «проверено, года нет» запоминается с отметкой времени и повторный
+ * запрос не делается, пока маркер не протухнет.
+ */
+const ENRICH_FILE = 'ym-enrich.json'
+const ENRICH_VERSION = 1
+const ENRICH_NO_YEAR_TTL = 30 * 24 * 60 * 60_000
+const ENRICH_LIMIT = 5000
+
+interface EnrichMarksFile {
+  v: number
+  checked: Record<string, number>
+}
+
+let enrichMarks: Map<string, number> | null = null
+
+function enrichMarksPath(): string {
+  return path.join(app.getPath('userData'), ENRICH_FILE)
+}
+
+function loadEnrichMarks(): Map<string, number> {
+  if (enrichMarks) return enrichMarks
+  const result = readJson<Partial<EnrichMarksFile>>(enrichMarksPath(), {
+    fallback: {},
+    validate: (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+  })
+  enrichMarks = new Map()
+  const checked = result.value?.checked
+  if (checked && typeof checked === 'object') {
+    for (const [id, at] of Object.entries(checked)) {
+      if (typeof at === 'number' && Number.isFinite(at)) enrichMarks.set(id, at)
+    }
+  }
+  return enrichMarks
+}
+
+function saveEnrichMarks(): void {
+  const map = loadEnrichMarks()
+  if (map.size > ENRICH_LIMIT) {
+    const oldest = [...map.entries()].sort((a, b) => a[1] - b[1]).slice(0, map.size - ENRICH_LIMIT)
+    for (const [id] of oldest) map.delete(id)
+  }
+  void writeJson(enrichMarksPath(), { v: ENRICH_VERSION, checked: Object.fromEntries(map) })
+}
+
+/** Трек уже проверяли, и года у него нет (маркер ещё свежий). */
+function markedNoYear(trackId: string): boolean {
+  const at = loadEnrichMarks().get(trackId)
+  return typeof at === 'number' && Date.now() - at < ENRICH_NO_YEAR_TTL
+}
+
 /**
  * Дозаполняет библиотеку метаданными из Яндекса: старые записи хранились без
  * списка исполнителей (и без artistId), из-за чего у них не работали ссылки.
@@ -477,7 +639,7 @@ export async function home(force = false): Promise<Section[]> {
  */
 export async function enrichLibrary(): Promise<LibrarySnapshot> {
   await ensureYandexChecked()
-  const token = getYandexToken()
+  const token = yandexToken()
   const snap = library.snapshot()
   if (!token || !yandexReady()) return snap
 
@@ -485,32 +647,50 @@ export async function enrichLibrary(): Promise<LibrarySnapshot> {
   for (const t of [...snap.likes, ...snap.history]) {
     if (t.provider !== 'yandex') continue
     // трек считается полным, если есть исполнители и либо id альбома,
-    // либо альбома у него нет вовсе
-    if (t.artistId && t.artists?.length && (t.albumId || !t.album) && t.year) continue
+    // либо альбома у него нет вовсе; S23 — «года нет» тоже считается полным
+    if (t.artistId && t.artists?.length && (t.albumId || !t.album) && (t.year || markedNoYear(t.id))) continue
     missing.push(t.id.replace(/^ym:/, ''))
   }
   const ids = [...new Set(missing)].slice(0, 800)
   if (!ids.length) return snap
 
   const patches = new Map<string, library.TrackPatch>()
-  for (let i = 0; i < ids.length; i += 100) {
-    const metas = await yandex
-      .tracksMeta(token, ids.slice(i, i + 100))
-      .catch(() => [] as Awaited<ReturnType<typeof yandex.tracksMeta>>)
-    for (const m of metas) {
-      patches.set(`ym:${m.id}`, {
-        artistId: m.artistId,
-        artists: m.artists,
-        album: m.albumTitle,
-        year: m.year ? String(m.year) : undefined,
-        albumId: m.albumId,
-        coverUrl: m.coverUrl
-      })
+  const answered = new Set<string>()
+  const noYear = new Set<string>()
+  let stopped = false
+  for (let i = 0; i < ids.length && !stopped; i += 100) {
+    try {
+      const metas = await yandex.tracksMeta(token, ids.slice(i, i + 100))
+      for (const m of metas) {
+        answered.add(String(m.id))
+        if (!m.year) noYear.add(`ym:${m.id}`)
+        patches.set(`ym:${m.id}`, {
+          artistId: m.artistId,
+          artists: m.artists,
+          album: m.albumTitle,
+          year: m.year ? String(m.year) : undefined,
+          albumId: m.albumId,
+          coverUrl: m.coverUrl
+        })
+      }
+    } catch (e) {
+      if (noteYandexAuthFailure(e)) stopped = true
+      log('[library] enrich батч не удался:', e instanceof Error ? e.message : String(e))
     }
   }
 
+  // S23: всё, что запрашивали и не получили года, помечаем проверенным.
+  const marks = loadEnrichMarks()
+  const now = Date.now()
+  for (const id of ids) {
+    const trackId = `ym:${id}`
+    // ответа по id нет (удалён/недоступен) или год не пришёл — больше не дёргаем
+    if (!answered.has(id) || noYear.has(trackId)) marks.set(trackId, now)
+  }
+  if (ids.length) saveEnrichMarks()
+
   const changed = library.patchTracks(patches)
-  if (changed) console.log('[library] обогащено треков:', changed)
+  if (changed) log('[library] обогащено треков:', changed)
   return library.snapshot()
 }
 
@@ -544,7 +724,7 @@ export async function backfillDurations(limit = 240): Promise<number> {
     changed += library.patchTracks(patches)
   }
   if (changed) {
-    console.log('[library] дозаполнены длительности:', changed)
+    log('[library] дозаполнены длительности:', changed)
     recommend.invalidate()
   }
   return changed
@@ -608,18 +788,34 @@ export async function searchAll(query: string): Promise<SearchAll> {
   if (!term) return { tracks: [], albums: [], artists: [], playlists: [] }
   // Весь каталог — YouTube Music, чтобы трек, альбом и артист были из одного
   // источника. Яндекс тут только источник звука, когда подключён Плюс.
-  const music = await youtube
-    .musicSearchAll(term)
-    .catch(() => ({ tracks: [] as Track[], albums: [], artists: [], playlists: [] }))
-  let tracks: Track[] = music.tracks.map((t, index) => ({
+  // S1/S24: если каталог не ответил, пробуем обычный поиск yt-dlp; если и он
+  // пуст — это сбой источника, а не «ничего не найдено», и пользователь
+  // получает понятное сообщение.
+  const empty: SearchAll = { tracks: [], albums: [], artists: [], playlists: [] }
+  let catalogError: unknown = null
+  const music = await youtube.musicSearchAll(term).catch((e: unknown) => {
+    catalogError = e
+    log('search: каталог YouTube Music не ответил', e instanceof Error ? e.message : String(e))
+    return null
+  })
+  let tracks: Track[] = (music?.tracks ?? []).map((t, index) => ({
     ...t,
     catalog: true,
     catalogRank: index,
     official: !youtube.DERIVATIVE_TITLE.test(`${t.title} ${t.artist}`)
   }))
+  let deepError: unknown = null
   if (!tracks.length) {
-    tracks = await youtube.search(term, 20).catch(() => [] as Track[])
+    tracks = await youtube.search(term, 20).catch((e: unknown) => {
+      deepError = e
+      log('search: yt-dlp-поиск не удался', e instanceof Error ? e.message : String(e))
+      return [] as Track[]
+    })
   }
+  if (!music && !tracks.length) {
+    throw friendly(catalogError ?? deepError ?? new Error('Каталог источника недоступен'))
+  }
+  if (!music) return { ...empty, tracks: tracks.slice(0, 30) }
   return {
     tracks: tracks.slice(0, 30),
     albums: music.albums,
@@ -686,11 +882,14 @@ export async function importYandexPlaylists(): Promise<{
   titles: string[]
 }> {
   await ensureYandexChecked()
-  const token = getYandexToken()
+  const token = yandexToken()
   if (!token || !yandexReady() || !yandexUid) {
     throw new Error('Импорт плейлистов доступен при подключённом Яндексе с Плюсом')
   }
-  const remote = await yandex.userPlaylists(token, yandexUid)
+  const remote = await yandex.userPlaylists(token, yandexUid).catch((e: unknown) => {
+    noteYandexAuthFailure(e)
+    throw friendly(e)
+  })
   const existing = new Set(playlists.list().map((p) => p.title.toLowerCase()))
   const titles: string[] = []
   let skipped = 0
@@ -749,7 +948,7 @@ export interface PageRef {
  */
 export async function artistPage(ref: PageRef): Promise<BrowsePage> {
   await ensureYandexChecked()
-  const token = getYandexToken()
+  const token = yandexToken()
   const id = ref.id ? String(ref.id) : ''
   // id с YouTube (`UC…`, `yt-artist:…`) Яндексу отдавать нельзя: он отвечает
   // 200 и пустой страницей «Артист», из-за чего ссылка вела в пустоту
@@ -758,7 +957,8 @@ export async function artistPage(ref: PageRef): Promise<BrowsePage> {
       const page = await yandex.artistPage(token, id)
       if (page.tracks.length || page.albums?.length || page.related?.length) return page
     } catch (e) {
-      if (!ref.name) throw e
+      noteYandexAuthFailure(e)
+      if (!ref.name) throw friendly(e)
     }
   }
   if (!ref.name && !ref.id) throw new Error('Нет данных об артисте')
@@ -780,14 +980,15 @@ export async function albumPage(ref: {
   trackTitle?: string
 }): Promise<BrowsePage> {
   await ensureYandexChecked()
-  const token = getYandexToken()
+  const token = yandexToken()
   const id = ref.id ? String(ref.id) : ''
   if (token && yandexReady() && isYmAlbumId(id)) {
     try {
       const page = await yandex.albumPage(token, id)
       if (page.tracks.length) return page
     } catch (e) {
-      if (!ref.title) throw e
+      noteYandexAuthFailure(e)
+      if (!ref.title) throw friendly(e)
     }
   }
   if (!ref.id && !ref.title) throw new Error('Нет данных об альбоме')
@@ -800,14 +1001,15 @@ export async function albumPage(ref: {
  */
 export async function artistRadio(ref: PageRef): Promise<{ title: string; tracks: Track[] }> {
   await ensureYandexChecked()
-  const token = getYandexToken()
+  const token = yandexToken()
   const id = ref.id ? String(ref.id) : ''
   if (token && yandexReady() && isYmArtistId(id)) {
     try {
       const res = await radio.start(token, id)
       if (res.tracks.length) return res
     } catch (e) {
-      if (!ref.name) throw e
+      noteYandexAuthFailure(e)
+      if (!ref.name) throw friendly(e)
     }
   }
   if (!ref.name && !ref.id) throw new Error('Нет данных об артисте')
@@ -818,21 +1020,31 @@ export async function artistRadio(ref: PageRef): Promise<{ title: string; tracks
 /** «Похожее» на трек: работает и на Яндексе, и на YouTube. */
 export async function trackSimilar(track: Track): Promise<{ title: string; tracks: Track[] }> {
   await ensureYandexChecked()
-  const token = getYandexToken()
-  return radio.similar(token && yandexReady() ? token : null, track)
+  const token = yandexToken()
+  try {
+    return await radio.similar(token && yandexReady() ? token : null, track)
+  } catch (e) {
+    noteYandexAuthFailure(e)
+    throw friendly(e)
+  }
 }
 
 export async function radioMore(ref: PageRef): Promise<Track[]> {
   await ensureYandexChecked()
-  const token = getYandexToken()
-  return radio.more(token && yandexReady() ? token : null, ref)
+  const token = yandexToken()
+  try {
+    return await radio.more(token && yandexReady() ? token : null, ref)
+  } catch (e) {
+    noteYandexAuthFailure(e)
+    throw friendly(e)
+  }
 }
 
 /* --------------------------------- поток --------------------------------- */
 
 /** Dev-диагностика: прогоняет матрицу параметров и показывает, что реально отдаёт сервер. */
 export async function debugFileInfo(trackId: string): Promise<unknown> {
-  const token = getYandexToken()
+  const token = yandexToken()
   if (!token) throw new Error('Нет токена Яндекса')
 
   const combos: { label: string; opts: yandex.FileInfoOptions }[] = [
@@ -872,14 +1084,62 @@ export async function debugFileInfo(trackId: string): Promise<unknown> {
   return out
 }
 
-export async function resolveStream(trackId: string, fresh = false, meta?: Track, priority = 1): Promise<ResolvedStream> {
+/**
+ * S4: резолв звука с общим дедлайном и отменой.
+ *
+ * Раньше `AbortSignal` не доходил до yt-dlp, а в худшем случае (3 клиента ×
+ * 45 с) слот очереди MAX_RESOLVES занимался «мёртвым» резолвом пропущенного
+ * трека. Теперь у всего резолва один дедлайн (RESOLVE_DEADLINE_MS), а
+ * необязательный `signal` от плеера/прогрева отменяет процесс и освобождает
+ * слот (youtube.resolveStream снимает задачу из очереди по сигналу).
+ *
+ * Публичная сигнатура совместима: добавлен только необязательный параметр.
+ */
+export async function resolveStream(
+  trackId: string,
+  fresh = false,
+  meta?: Track,
+  priority = 1,
+  signal?: AbortSignal
+): Promise<ResolvedStream> {
+  if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'Резолв трека отменён')
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), RESOLVE_DEADLINE_MS)
+  const onOuterAbort = (): void => ctrl.abort()
+  signal?.addEventListener('abort', onOuterAbort, { once: true })
+  try {
+    return await resolveStreamInner(trackId, fresh, meta, priority, ctrl.signal)
+  } catch (e) {
+    if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'Резолв трека отменён')
+    // Сработал внешний дедлайн резолва: даже если источник успел бросить
+    // ProviderError(ABORTED), пользователю важно знать, что это таймаут.
+    if (ctrl.signal.aborted) {
+      log('resolve deadline:', trackId, e instanceof Error ? e.message : String(e))
+      throw new ProviderError(ErrorCodes.NETWORK, `Источник не ответил за ${RESOLVE_DEADLINE_MS / 1000} с`)
+    }
+    // Уже понятные ошибки (превью/отмена) отдаём как есть, остальные — через userMessage.
+    if (isProviderError(e, ErrorCodes.YANDEX_PREVIEW) || isProviderError(e, ErrorCodes.ABORTED)) throw e
+    throw friendly(e)
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onOuterAbort)
+  }
+}
+
+async function resolveStreamInner(
+  trackId: string,
+  fresh: boolean,
+  meta: Track | undefined,
+  priority: number,
+  signal: AbortSignal
+): Promise<ResolvedStream> {
   // сохранённая копия главнее любого источника: играет без сети и без Плюса
-  const local = await offline.localStream(trackId)
+  const local = await raceAbort(offline.localStream(trackId), signal)
   if (local) {
     const { filePath, ...rest } = local
     return { ...rest, url: proxifyLocal(filePath, local.mime) }
   }
-  if (trackId.startsWith('sc:')) return soundcloud.resolve(trackId, fresh)
+  if (trackId.startsWith('sc:')) return raceAbort(soundcloud.resolve(trackId, fresh, signal), signal)
   // fresh означает «дай другую ссылку»: без сброса кэша повторный resolve
   // вернул бы тот же самый недоступный rr-хост.
   if (fresh && trackId.startsWith('yt:')) youtube.dropStreamCache(trackId)
@@ -889,7 +1149,7 @@ export async function resolveStream(trackId: string, fresh = false, meta?: Track
     // играем ту копию, которую пользователь закрепил через «другой вариант»
     const pinnedYm = fresh ? null : fallback.pinnedVideo(trackId)
     if (pinnedYm) {
-      const st = await youtube.resolveStream(`yt:${pinnedYm}`, fresh, priority)
+      const st = await youtube.resolveStream(`yt:${pinnedYm}`, fresh, priority, signal)
       const m = await fallback.mappingFor(trackId)
       return {
         ...st,
@@ -899,30 +1159,32 @@ export async function resolveStream(trackId: string, fresh = false, meta?: Track
       }
     }
 
-    const token = getYandexToken()
+    const token = yandexToken()
     const canYandex = Boolean(token) && yandexReady()
 
     if (canYandex) {
       if (fresh) yandex.dropStreamCache(trackId)
       try {
-        const st = await yandex.resolveStream(token as string, trackId)
+        const st = await yandex.resolveStream(token as string, trackId, signal)
         return { ...st, source: 'yandex' }
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e)
+        noteYandexAuthFailure(e)
         // Превью вместо трека = Плюс перестал действовать: гасим Яндекс до перепроверки
         if (isProviderError(e, ErrorCodes.YANDEX_PREVIEW)) {
           yandexPlus = false
           yandexError = 'Яндекс вернул превью вместо трека — Плюс не активен, переключаюсь на YouTube'
         }
+        if (signal.aborted) throw e
         if (!meta) throw e
-        console.log('[fallback] Яндекс не отдал трек, ищу на YouTube:', message)
+        log('[fallback] Яндекс не отдал трек, ищу на YouTube:', message)
       }
     } else if (!meta) {
-      throw new Error('Яндекс недоступен: нет токена или Плюса')
+      throw new ProviderError(ErrorCodes.YANDEX_NO_TOKEN, 'Яндекс недоступен: нет токена или Плюса')
     }
 
     // Яндекс отключён или сломался — подменяем трек найденной копией на YouTube
-    const fb = await fallback.toYoutube(meta as Track, fresh)
+    const fb = await fallback.toYoutube(meta as Track, fresh, signal)
     return {
       ...fb.stream,
       fallbackTitle: `${fb.matched.artist} — ${fb.matched.title}`
@@ -931,7 +1193,7 @@ export async function resolveStream(trackId: string, fresh = false, meta?: Track
   // YouTube-трек: если пользователь выбрал другую копию, играем её
   const pinned = fallback.pinnedVideo(trackId)
   if (pinned && trackId !== `yt:${pinned}`) {
-    const st = await youtube.resolveStream(`yt:${pinned}`, false, priority)
+    const st = await youtube.resolveStream(`yt:${pinned}`, false, priority, signal)
     const mapping = await fallback.mappingFor(trackId)
     return {
       ...st,
@@ -945,14 +1207,14 @@ export async function resolveStream(trackId: string, fresh = false, meta?: Track
   // нашёлся в Яндексе — звук берём оттуда: там MP3 320 против Opus ~160.
   if (meta) {
     await ensureYandexChecked()
-    const token = getYandexToken()
+    const token = yandexToken()
     if (token && yandexReady()) {
       const playYandex = async (ymId: string): Promise<ResolvedStream | null> => {
         try {
-          const st = await yandex.resolveStream(token, ymId)
+          const st = await yandex.resolveStream(token, ymId, signal)
           return { ...st, source: 'yandex' }
         } catch (e) {
-          const message = e instanceof Error ? e.message : String(e)
+          noteYandexAuthFailure(e)
           if (isProviderError(e, ErrorCodes.YANDEX_PREVIEW)) {
             yandexPlus = false
             yandexError = 'Яндекс вернул превью вместо трека — Плюс не активен, играю с YouTube'
@@ -963,14 +1225,14 @@ export async function resolveStream(trackId: string, fresh = false, meta?: Track
 
       const fromYandex = async (): Promise<ResolvedStream | null> => {
         let ymId = yandexMatch.cached(meta)
-        if (!ymId) ymId = await yandexMatch.toYandex(token as string, meta)
+        if (!ymId) ymId = await yandexMatch.toYandex(token as string, meta, signal)
         return ymId ? playYandex(ymId) : null
       }
 
       // YouTube резолвим сразу: если Яндекс задумался, стартуем с него, а не
       // держим полоску на нуле. Секунда — предел, после которого ожидание
       // переключения уже выглядит как зависший плеер.
-      const yt = youtube.resolveStream(trackId, fresh, priority)
+      const yt = youtube.resolveStream(trackId, fresh, priority, signal)
       void yt.catch(() => null)
       const fromYandexTimed = Promise.race([
         fromYandex(),
@@ -997,5 +1259,5 @@ export async function resolveStream(trackId: string, fresh = false, meta?: Track
     }
   }
 
-  return youtube.resolveStream(trackId, fresh, priority)
+  return youtube.resolveStream(trackId, fresh, priority, signal)
 }

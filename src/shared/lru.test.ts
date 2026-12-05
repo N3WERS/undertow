@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { LruCache, LruSet, ttlFromExpire } from './lru.ts'
+import { LRU_SWEEP_EVERY, LruCache, LruSet, ttlFromExpire } from './lru.ts'
 
 describe('LruCache', () => {
   it('держит размер под лимитом при 1000 вставках', () => {
@@ -59,6 +59,37 @@ describe('LruCache', () => {
     for (let i = 0; i < 10; i++) cache.set(`k${i}`, i)
     now = 500
     assert.equal(cache.prune(), 10)
+    assert.equal(cache.size, 0)
+  })
+
+  it('периодически чистит просроченное прямо в set(), не дожидаясь get (A-11)', () => {
+    let now = 0
+    const cache = new LruCache<number>({ max: 200, ttlMs: 100, now: () => now })
+    cache.set('old', 1)
+    now = 500
+    // до порога чистки запись остаётся в Map, хоть и протухла
+    for (let i = 0; i < LRU_SWEEP_EVERY - 2; i++) cache.set(`k${i}`, i)
+    assert.ok(cache.keys().includes('old'))
+    // пороговая вставка запускает прореживание — «old» исчезает без чтения
+    cache.set('last', 1)
+    assert.equal(cache.keys().includes('old'), false)
+    assert.equal(cache.size, LRU_SWEEP_EVERY - 1)
+  })
+
+  it('prune находит протухшие и после чтения, сдвинувшего порядок', () => {
+    // get() переносит запись в конец Map, но её время остаётся старым: ранний
+    // break в обходе пропустил бы такую запись, поэтому обход должен быть полным
+    let now = 0
+    const cache = new LruCache<number>({ max: 10, ttlMs: 100, now: () => now })
+    cache.set('a', 1)
+    now = 40
+    cache.set('b', 2)
+    now = 60
+    cache.get('a') // «a» стала последней в Map, но протухнет раньше «b»
+    now = 120
+    cache.get('b') // «b» ещё жива — передвигаем её в конец
+    now = 150
+    assert.equal(cache.prune(), 2)
     assert.equal(cache.size, 0)
   })
 })

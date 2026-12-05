@@ -44,6 +44,8 @@ export interface ReleaseItem {
 }
 
 const TTL_MS = 6 * 60 * 60 * 1000
+/** S8: неполная сборка (часть артистов/профилей не ответила) — короткий TTL. */
+const PARTIAL_TTL_MS = 5 * 60 * 1000
 const CACHE_VERSION = 1
 /** сколько артистов из библиотеки проверяем */
 const MAX_ARTISTS = 14
@@ -56,6 +58,8 @@ interface Cache {
   at: number
   artists: number
   items: ReleaseItem[]
+  /** S8: сборка неполная — кэшировать надолго нельзя. */
+  partial?: boolean
 }
 
 function cachePath(): string {
@@ -211,10 +215,16 @@ function newestRef(profile: youtube.YmArtistProfile): youtube.YmAlbumRef | null 
   return [...albums].sort((a, b) => Number(b.year) - Number(a.year))[0]
 }
 
-export async function list(force = false): Promise<{ items: ReleaseItem[]; updatedAt: number; artists: number }> {
+export async function list(
+  force = false
+): Promise<{ items: ReleaseItem[]; updatedAt: number; artists: number; partial?: boolean }> {
   const cached = readCache()
-  if (!force && cached && Date.now() - cached.at < TTL_MS) {
-    return { items: cached.items, updatedAt: cached.at, artists: cached.artists }
+  if (!force && cached) {
+    // S8: неполный результат держим коротко, полный — 6 часов.
+    const ttl = cached.partial ? PARTIAL_TTL_MS : TTL_MS
+    if (Date.now() - cached.at < ttl) {
+      return { items: cached.items, updatedAt: cached.at, artists: cached.artists, partial: cached.partial }
+    }
   }
 
   const weights = artistWeights().slice(0, MAX_ARTISTS)
@@ -251,8 +261,8 @@ export async function list(force = false): Promise<{ items: ReleaseItem[]; updat
   })
 
   const seen = new Set<string>()
-  const items = built
-    .filter((x): x is ReleaseItem => Boolean(x))
+  const builtItems = built.filter((x): x is ReleaseItem => Boolean(x))
+  const items = builtItems
     .filter((x) => {
       const key = `${flat(x.artist)}|${flat(x.title)}`
       if (seen.has(key)) return false
@@ -262,7 +272,13 @@ export async function list(force = false): Promise<{ items: ReleaseItem[]; updat
     .sort((a, b) => String(b.date ?? '').localeCompare(String(a.date ?? '')))
     .slice(0, MAX_ITEMS)
 
-  const cache: Cache = { v: CACHE_VERSION, at: Date.now(), artists: weights.length, items }
+  // S8: пустой/частичный результат не кэшируем на 6 часов — после сбоя сети
+  // «Новинки» оставались пустыми без ошибки и без быстрого ретрая.
+  const partial = items.length === 0 || builtItems.length < Math.ceil(weights.length / 2)
+  if (!items.length) {
+    return { items: [], updatedAt: Date.now(), artists: weights.length, partial: true }
+  }
+  const cache: Cache = { v: CACHE_VERSION, at: Date.now(), artists: weights.length, items, partial }
   writeCache(cache)
-  return { items, updatedAt: cache.at, artists: weights.length }
+  return { items, updatedAt: cache.at, artists: weights.length, partial }
 }

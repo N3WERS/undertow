@@ -17,7 +17,8 @@ import {
   IconVolume,
   IconWave
 } from './Icons'
-import { fmtTime } from './TrackList'
+import { fmtTime } from '../format'
+import Slider from './Slider'
 import { useProgressSlow } from '../audio/progress'
 import { coverAt } from '../covers'
 import { removeOffline, saveTrack, useOffline } from '../offline'
@@ -87,7 +88,6 @@ export default function MiniPlayer({
   const saveProgress = track ? offline.progress[track.id] : undefined
   const progress = track && live.trackId === track.id ? live.time : 0
   const total = live.trackId === track?.id && live.duration > 0 ? live.duration : duration
-  const percent = total > 0 ? Math.min(100, Math.max(0, (progress / total) * 100)) : 0
   const queueStart = Math.max(0, queueIndex + 1)
   const upcoming = queue.slice(queueStart, queueStart + 2)
   const panelStart = Math.max(0, queueIndex - 1)
@@ -114,11 +114,6 @@ export default function MiniPlayer({
             ? 'глубина'
             : ''
     : ''
-
-  const setVolume = (clientX: number, el: HTMLElement): void => {
-    const rect = el.getBoundingClientRect()
-    onVolume(Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)))
-  }
 
   return (
     <div className="mini-player">
@@ -311,26 +306,15 @@ export default function MiniPlayer({
               >
                 {volume > 0 ? <IconVolume width={15} height={15} /> : <IconMute width={15} height={15} />}
               </button>
-              <div
+              <Slider
                 className="mini-vol-bar"
-                title="Громкость"
-                onMouseDown={(e) => {
-                  const el = e.currentTarget
-                  setVolume(e.clientX, el)
-                  const move = (ev: MouseEvent) => setVolume(ev.clientX, el)
-                  const up = () => {
-                    window.removeEventListener('mousemove', move)
-                    window.removeEventListener('mouseup', up)
-                  }
-                  window.addEventListener('mousemove', move)
-                  window.addEventListener('mouseup', up)
-                }}
-              >
-                <div className="mini-vol-track">
-                  <div className="mini-vol-fill" style={{ transform: `scaleX(${volume})` }} />
-                </div>
-                <span className="mini-vol-knob" style={{ left: `${volume * 100}%` }} />
-              </div>
+                trackClassName="mini-vol-track"
+                fillClassName="mini-vol-fill"
+                knob
+                label="Громкость"
+                value={volume}
+                onChange={onVolume}
+              />
             </div>
           </div>
 
@@ -375,20 +359,19 @@ export default function MiniPlayer({
         </>
       )}
 
-      <button
+      <Slider
         className="mini-progress"
-        onClick={(e) => {
-          if (total <= 0) return
-          const rect = e.currentTarget.getBoundingClientRect()
-          onSeek(((e.clientX - rect.left) / rect.width) * total)
+        trackClassName="mini-progress-track"
+        fillClassName="mini-progress-fill"
+        label="Перемотка"
+        value={total > 0 ? progress / total : 0}
+        valueText={`${fmtTime(progress)} / ${fmtTime(total)}`}
+        step={0.02}
+        disabled={total <= 0}
+        onChange={(ratio) => {
+          if (total > 0) onSeek(ratio * total)
         }}
-        title="Перейти по треку"
-        aria-label="Перемотка"
-      >
-        <span className="mini-progress-track">
-          <span className="mini-progress-fill" style={{ transform: `scaleX(${percent / 100})` }} />
-        </span>
-      </button>
+      />
     </div>
   )
 }

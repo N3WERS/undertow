@@ -37,10 +37,31 @@ ipcRenderer.on('app:link', (_e, url: unknown) => {
   if (earlyLinks.length < EARLY_LINK_LIMIT) earlyLinks.push(url)
 })
 
+/**
+ * Диагностические каналы есть только в dev-сборке (в проде main их не
+ * регистрирует). Чтобы в проде не было «каналов-призраков», preload сначала
+ * спрашивает у main режим (`app:env`) и в проде бросает понятную ошибку, не
+ * трогая `ipcRenderer.invoke` несуществующего обработчика (MC-22).
+ */
+async function requireDev(): Promise<void> {
+  try {
+    const env = (await ipcRenderer.invoke('app:env')) as { dev?: boolean } | null
+    if (env?.dev) return
+  } catch {
+    // main недоступен — диагностика точно не работает
+  }
+  throw new Error('Диагностические каналы доступны только в dev-сборке')
+}
+
 const debugMethods = {
-  debugFileInfo: (trackId: string) => ipcRenderer.invoke('debug:fileinfo', trackId),
-  debugYm: (method: string, path: string, body?: string) =>
-    ipcRenderer.invoke('debug:ym', method, path, body)
+  debugFileInfo: async (trackId: string): Promise<unknown> => {
+    await requireDev()
+    return ipcRenderer.invoke('debug:fileinfo', trackId)
+  },
+  debugYm: async (method: string, path: string, body?: string): Promise<unknown> => {
+    await requireDev()
+    return ipcRenderer.invoke('debug:ym', method, path, body)
+  }
 }
 
 const api = {
@@ -127,6 +148,7 @@ const api = {
     ipcRenderer.invoke('search:soundcloud', query, limit, offset),
   searchMore: (query: string, offset: number, limit = 20) =>
     ipcRenderer.invoke('search:more', query, offset, limit),
+  resolveLink: (url: string) => ipcRenderer.invoke('link:resolve', url),
   resolve: (trackId: string, fresh = false, meta?: unknown) => ipcRenderer.invoke('resolve', trackId, fresh, meta),
   library: () => ipcRenderer.invoke('library'),
   like: (track: unknown, liked: boolean) => ipcRenderer.invoke('like', track, liked),

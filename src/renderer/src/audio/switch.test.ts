@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import {
   canCommitSwitch,
   otherSlot,
+  retryShouldApply,
   shouldPauseLoser,
   steadyGainTargets,
+  trimQueueOverflow,
   watchdogShouldFire,
   type SwitchGuard
 } from './switch.ts'
@@ -94,5 +96,68 @@ describe('otherSlot', () => {
   it('переключает слоты', () => {
     assert.equal(otherSlot(0), 1)
     assert.equal(otherSlot(1), 0)
+  })
+})
+
+describe('retryShouldApply (A-02)', () => {
+  const base = {
+    destroyed: false,
+    playing: true,
+    token: 5,
+    currentToken: 5,
+    trackId: 'a',
+    currentId: 'a'
+  }
+
+  it('ретрай текущего трека применяется', () => {
+    assert.equal(retryShouldApply(base), true)
+  })
+
+  it('пауза во время 35-секундного resolve снимает ретрай — звук не включится «на паузе»', () => {
+    assert.equal(retryShouldApply({ ...base, playing: false }), false)
+  })
+
+  it('смена трека/переключение очереди снимает ретрай', () => {
+    assert.equal(retryShouldApply({ ...base, currentId: 'b' }), false)
+    assert.equal(retryShouldApply({ ...base, currentToken: 6 }), false)
+  })
+
+  it('уничтоженный движок и пустой трек не ретраятся', () => {
+    assert.equal(retryShouldApply({ ...base, destroyed: true }), false)
+    assert.equal(retryShouldApply({ ...base, trackId: null }), false)
+    assert.equal(retryShouldApply({ ...base, currentId: null }), false)
+  })
+})
+
+describe('trimQueueOverflow (A-13)', () => {
+  it('короткая очередь не трогается', () => {
+    assert.deepEqual(trimQueueOverflow(10, 3, 500), { drop: 0, keep: 10, index: 3 })
+  })
+
+  it('переполнение срезает сыгранное начало и сохраняет играющий трек', () => {
+    const trim = trimQueueOverflow(510, 20, 500)
+    assert.deepEqual(trim, { drop: 10, keep: 500, index: 10 })
+    // играющий трек (был 20) остаётся на индексе 10
+    assert.equal(trim.index, 20 - trim.drop)
+  })
+
+  it('если играющий трек у начала очереди, режем хвост, а не голову', () => {
+    const trim = trimQueueOverflow(510, 0, 500)
+    assert.equal(trim.drop, 0)
+    assert.equal(trim.index, 0)
+    assert.equal(trim.keep, 500)
+  })
+
+  it('играющий трек в конце переполненной очереди никогда не теряется', () => {
+    const trim = trimQueueOverflow(510, 509, 500)
+    assert.equal(trim.index, 499)
+    assert.equal(trim.drop, 10)
+    assert.equal(trim.keep, 500)
+  })
+
+  it('вырожденные входы не ломают расчёт', () => {
+    assert.deepEqual(trimQueueOverflow(0, -1, 0), { drop: 0, keep: 0, index: 0 })
+    const trim = trimQueueOverflow(10, 9, Number.NaN)
+    assert.equal(trim.index + trim.drop, 9)
   })
 })

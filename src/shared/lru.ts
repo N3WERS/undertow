@@ -29,11 +29,21 @@ interface Bucket<V> {
 
 const DEFAULTS: Required<Pick<LruOptions, 'max'>> = { max: 500 }
 
+/**
+ * Раз во сколько вставок TTL-кэш прореживает просроченные записи.
+ * Чистка «на каждой вставке» была бы лишним O(n) на горячем пути, а «только
+ * при чтении» оставляла мёртвый груз: записи, которые больше никто не
+ * запросит, занимали место и мешали вытеснению живых.
+ */
+export const LRU_SWEEP_EVERY = 64
+
 export class LruCache<V> {
   private readonly map = new Map<string, Bucket<V>>()
   private readonly max: number
   private readonly ttlMs: number
   private readonly clock: () => number
+  /** вставок с последней периодической чистки протухшего */
+  private inserts = 0
 
   constructor(options: LruOptions = {}) {
     const max = options.max ?? DEFAULTS.max
@@ -89,9 +99,16 @@ export class LruCache<V> {
     this.map.delete(key)
     this.map.set(key, { value, at: this.clock(), ttl })
     this.trim()
-    // Почистить протухшее заодно с записью, а не только при чтении: иначе
-    // Map с TTL растёт на записях, которые уже никто не запросит.
-    if (this.ttlMs > 0 && this.map.size > this.max) this.expireOlder(this.ttlMs)
+    // Периодически чистим протухшее заодно с записью, а не только при чтении:
+    // иначе Map с TTL держит записи, которые уже никто не запросит. Условие
+    // `size > max` здесь недостижимо — trim() выше уже гарантировал лимит.
+    if (this.ttlMs > 0) {
+      this.inserts += 1
+      if (this.inserts >= LRU_SWEEP_EVERY) {
+        this.inserts = 0
+        this.sweepStale()
+      }
+    }
   }
 
   delete(key: string): boolean {
@@ -134,13 +151,30 @@ export class LruCache<V> {
     }
   }
 
+  /**
+   * Удаляет записи старше явно заданного ttl (семантика `prune(ttlMs)`).
+   *
+   * Обход полный, а не «до первой свежей»: чтение (`get`) переносит запись в
+   * конец Map, но её `at` остаётся старым — порядок ключей перестаёт быть
+   * отсортированным по времени, поэтому ранний break пропускал бы протухшие
+   * записи, оказавшиеся после свежих.
+   */
   private expireOlder(ttl: number): number {
     const now = this.clock()
     let removed = 0
     for (const [key, bucket] of this.map) {
-      // Map идёт от старых к новым: как только дошли до свежей записи, дальше
-      // протухших быть не может — экономим обход.
-      if (now - bucket.at < ttl) break
+      if (now - bucket.at < ttl) continue
+      this.map.delete(key)
+      removed += 1
+    }
+    return removed
+  }
+
+  /** Удаляет записи, у которых истёк их собственный TTL (общий или персональный). */
+  private sweepStale(): number {
+    let removed = 0
+    for (const [key, bucket] of this.map) {
+      if (!this.stale(bucket)) continue
       this.map.delete(key)
       removed += 1
     }

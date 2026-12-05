@@ -9,7 +9,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { loadQueueFile, parseQueueFile, saveQueueFile, type QueueFile } from './queueStore.ts'
+import * as queueStore from './queueStore.ts'
+import { flushJsonWrites } from './jsonStore.ts'
 import type { Track } from './providers/types.ts'
+
+/** userData тестовой electron-заглушки (см. scripts/run-tests.ts). */
+function stubUserData(): string {
+  const tmp = (process.env.TEMP || process.env.TMPDIR || '.').replace(/[\\/]+$/, '')
+  return path.join(tmp, 'undertow-test-stub')
+}
 
 function tmpFile(): { dir: string; file: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'undertow-queue-'))
@@ -53,8 +61,7 @@ describe('queueStore: пустая очередь', () => {
 })
 
 describe('parseQueueFile', () => {
-  it('отбрасывает мусорные треки и оставляет валидные', () => {
-    const parsed = parseQueueFile({
+  it('отбрасывает мусорные треки и оставляет валидные', () => {    const parsed = parseQueueFile({
       v: 1,
       at: Date.now(),
       index: 0,
@@ -88,5 +95,20 @@ describe('parseQueueFile', () => {
     const parsed = parseQueueFile(queueFile([]))
     assert.ok(parsed)
     assert.deepEqual(parsed.tracks, [])
+  })
+})
+
+describe('MC-13: clear не «воскрешает» очередь', () => {
+  it('удаление выполняется в очереди после уже поставленной записи', async () => {
+    const file = path.join(stubUserData(), 'queue.json')
+    queueStore.save({ tracks: [track('q1')], index: 0, shuffled: false })
+    queueStore.flush()
+    await flushJsonWrites()
+    assert.equal(fs.existsSync(file), true, 'flush должен создать файл очереди')
+
+    queueStore.clear()
+    await flushJsonWrites()
+    assert.equal(fs.existsSync(file), false, 'после clear файл не должен существовать')
+    assert.equal(fs.existsSync(`${file}.bak`), false)
   })
 })

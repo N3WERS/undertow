@@ -1,4 +1,5 @@
 import { snapshot } from './library'
+import { LruCache } from '../shared/lru'
 import type { BrowsePage, Track } from './providers/types'
 import * as youtube from './providers/youtube'
 
@@ -242,6 +243,18 @@ async function albumPageFromId(id: string): Promise<BrowsePage> {
   }
 }
 
+/**
+ * S14: кэш разрешения `(artist,title) → albumId`. Открытие альбома раньше
+ * могло делать до пяти последовательных шагов (поиск, страница артиста,
+ * повторный поиск, поиск по треку, yt-dlp) на каждое открытие. Найденный
+ * уверенный albumId запоминаем по названию и артисту.
+ */
+const albumResolveCache = new LruCache<string>({ max: 300, ttlMs: 60 * 60_000 })
+
+function albumResolveKey(ref: { title?: string; artist?: string; trackTitle?: string }): string {
+  return [normalize(ref.artist ?? ''), normalize(ref.title ?? ''), normalize(ref.trackTitle ?? '')].join('|')
+}
+
 export async function youtubePlaylistPage(id: string): Promise<BrowsePage> {
   const page = await youtube.musicPlaylist(id)
   return {
@@ -281,31 +294,43 @@ export async function youtubeAlbumPage(ref: {
     }
   }
 
-  const clean = (ref.title ?? '').trim()
-  if (clean) {
-    const found = await youtube.musicAlbumByTitle({ artist: ref.artist, title: clean }).catch(() => null)
-    if (found) {
-      try {
-        const page = await albumPageFromId(found.id)
-        if (albumFits(page, ref)) return page
-      } catch {
-        /* ниже — поиск по треку */
-      }
+  const cacheKey = albumResolveKey(ref)
+  // S14: уже разрешали этот альбом — сразу открываем по id, без поисков.
+  const known = albumResolveCache.get(cacheKey)
+  if (known) {
+    try {
+      const page = await albumPageFromId(known)
+      if (albumFits(page, ref)) return page
+    } catch {
+      albumResolveCache.delete(cacheKey)
     }
   }
 
-  // альбом может быть старым и не попадать в первые карточки артиста:
-  // тогда его проще найти через сам трек
+  const clean = (ref.title ?? '').trim()
   const trackTitle = (ref.trackTitle ?? '').trim()
-  if (trackTitle) {
-    const found = await youtube.musicAlbumOfTrack({ artist: ref.artist, title: trackTitle }).catch(() => null)
-    if (found) {
-      try {
-        const page = await albumPageFromId(found.id)
-        if (albumFits(page, ref)) return page
-      } catch {
-        /* ниже — поиск */
+  /*
+   * S14: независимые шаги (поиск по названию и поиск по треку) запускаем
+   * параллельно. Раньше они шли строго друг за другом, и открытие альбома
+   * без Плюса занимало 3–8 с. Останавливаемся на первом уверенном совпадении.
+   */
+  const [byTitle, byTrack] = await Promise.all([
+    clean
+      ? youtube.musicAlbumByTitle({ artist: ref.artist, title: clean }).catch(() => null)
+      : Promise.resolve(null),
+    trackTitle
+      ? youtube.musicAlbumOfTrack({ artist: ref.artist, title: trackTitle }).catch(() => null)
+      : Promise.resolve(null)
+  ])
+  for (const candidate of [byTitle, byTrack]) {
+    if (!candidate) continue
+    try {
+      const page = await albumPageFromId(candidate.id)
+      if (albumFits(page, ref)) {
+        albumResolveCache.set(cacheKey, candidate.id)
+        return page
       }
+    } catch {
+      /* пробуем следующий кандидат */
     }
   }
 

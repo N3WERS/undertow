@@ -13,9 +13,11 @@ import {
   IconWave,
   IconX
 } from './Icons'
-import type { PlaylistSummary, Section, Track } from '../../../shared/types'
+import type { BrowsePage, PlaylistSummary, Section, Track } from '../../../shared/types'
+import { parseYoutubeLink } from '../../../shared/links'
 import type { View } from './Sidebar'
 import { useFocusTrap } from '../useFocusTrap'
+import { fmtTime, tracksCount } from '../format'
 
 type Kind = 'track' | 'artist' | 'album' | 'playlist' | 'action'
 
@@ -35,9 +37,11 @@ interface Props {
   onClose: () => void
   onNavigate: (view: View) => void
   onPlay: (track: Track, list: Track[]) => void
-  onArtist: (name: string) => void
-  onAlbum: (album: { title: string; artist?: string }) => void
+  onArtist: (name: string, id?: string) => void
+  onAlbum: (album: { id?: string; title: string; artist?: string }) => void
   onPlaylist: (id: string, title: string) => void
+  /** Готовая страница из `linkResolve` (ссылка YouTube из буфера). */
+  onPage: (page: BrowsePage) => void
   onToggle: () => void
   onNext: () => void
   onPrev: () => void
@@ -81,6 +85,7 @@ export default function CommandPalette({
   onArtist,
   onAlbum,
   onPlaylist,
+  onPage,
   onToggle,
   onNext,
   onPrev,
@@ -263,9 +268,7 @@ export default function CommandPalette({
         kind: 'track',
         title: track.title,
         sub: [track.artist, track.album].filter(Boolean).join(' · '),
-        meta: track.durationSec
-          ? `${Math.floor(track.durationSec / 60)}:${String(track.durationSec % 60).padStart(2, '0')}`
-          : 'трек',
+        meta: track.durationSec ? fmtTime(track.durationSec) : 'трек',
         icon: IconPlay,
         run: () => onPlay(track, tracks)
       }))
@@ -322,15 +325,52 @@ export default function CommandPalette({
         id: `playlist:${playlist.id}`,
         kind: 'playlist',
         title: playlist.title,
-        sub: `${playlist.count} ${playlist.count === 1 ? 'трек' : 'треков'}`,
+        sub: tracksCount(playlist.count),
         meta: 'плейлист',
         icon: IconList,
         run: () => onPlaylist(playlist.id, playlist.title)
       }))
 
+    // Вставленная ссылка YouTube / YouTube Music: главное действие — включить
+    // трек или открыть плейлист/альбом/артиста. Резолв идёт в main (сеть).
+    const link = mode === 'all' && query.trim() ? parseYoutubeLink(query) : null
+    const linkItem: Item | null = link
+      ? {
+          id: 'link:open',
+          kind: 'action',
+          title: 'Включить по ссылке',
+          sub:
+            link.kind === 'video'
+              ? 'Видео YouTube'
+              : link.kind === 'playlist'
+                ? 'Плейлист YouTube'
+                : link.kind === 'album' || link.kind === 'albumPlaylist'
+                  ? 'Альбом YouTube Music'
+                  : 'Исполнитель',
+          meta: 'ссылка',
+          icon: IconPlay,
+          run: () => {
+            void window.undertow
+              .resolveLink(query.trim())
+              .then((target) => {
+                if (target.kind === 'track') onPlay(target.track, [target.track])
+                else onPage(target.page)
+              })
+              .catch((e: unknown) => window.undertow.log('link:resolve', String(e)))
+          }
+        }
+      : null
+
     if (mode === 'library') return [...trackHits, ...artistHits, ...albumHits, ...actionHits]
-    return [...actionHits, ...trackHits, ...artistHits, ...albumHits, ...playlistHits]
-  }, [q, tracks, playlists, mode, onNavigate, onPlay, onArtist, onAlbum, onPlaylist, onToggle, onNext, onPrev, onMini])
+    return [
+      ...(linkItem ? [linkItem] : []),
+      ...actionHits,
+      ...trackHits,
+      ...artistHits,
+      ...albumHits,
+      ...playlistHits
+    ]
+  }, [q, query, tracks, playlists, mode, onNavigate, onPlay, onArtist, onAlbum, onPlaylist, onPage, onToggle, onNext, onPrev, onMini])
 
   useEffect(() => setActive(0), [q, mode])
 
@@ -388,8 +428,10 @@ export default function CommandPalette({
         ref={dialogRef}
         className="palette"
         onMouseDown={(event) => event.stopPropagation()}
+        onKeyDown={onKeyDown}
         role="dialog"
         aria-modal="true"
+        aria-label={mode === 'library' ? 'Поиск по библиотеке' : 'Командная палитра'}
       >
         <div className="palette-search">
           <IconSearch width={17} height={17} />
@@ -397,7 +439,6 @@ export default function CommandPalette({
             ref={inputRef}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={onKeyDown}
             placeholder={mode === 'library' ? 'Поиск в библиотеке…' : 'Трек, артист, альбом или действие…'}
             aria-label="Поиск"
           />

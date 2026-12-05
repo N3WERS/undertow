@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Track, TrackVersion } from '../../../shared/types'
 import type { RepeatMode } from '../audio/engine'
-import { fmtTime } from './TrackList'
+import { fmtTime } from '../format'
+import Slider from './Slider'
 import { useProgress } from '../audio/progress'
 import { coverAt } from '../covers'
 import ArtistLine from './ArtistLine'
@@ -85,6 +86,8 @@ interface Props {
   onEq: (v: EqSettings) => void
   /** закрыть другие поповеры плеера, чтобы открытым был только один */
   onClosePanels: () => void
+  /** плеер под модальным оверлеем не должен получать фокус */
+  inert?: boolean
 }
 
 interface ProgressProps {
@@ -223,13 +226,23 @@ export default function PlayerBar(p: Props) {
     }
   }, [eqOpen])
 
+  // меню версий тоже закрывается Esc, как и эквалайзер: раньше оно «залипало»
+  useEffect(() => {
+    if (!p.versions) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') p.onVersions()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [p.versions, p.onVersions])
+
   const counts = new Map<string, number>()
   for (const v of p.versions?.list ?? []) counts.set(v.label, (counts.get(v.label) ?? 0) + 1)
   const chips = [...counts.entries()].sort((a, b) => b[1] - a[1])
   const shown = (p.versions?.list ?? []).filter((v) => !filter || v.label === filter)
   if (!p.track) {
     return (
-      <footer className="player idle player-empty">
+      <footer className="player idle player-empty" inert={p.inert || undefined}>
         <div className="empty-player">
           <span className="empty-player-mark" aria-hidden="true">
             <span className="idle-bars">
@@ -261,6 +274,7 @@ export default function PlayerBar(p: Props) {
       className={`player${p.track && p.playing ? ' playing' : ''}${!p.track ? ' idle' : ''}${
         p.track && !p.playing ? ' paused' : ''
       }`}
+      inert={p.inert || undefined}
       onClick={(e) => {
         if (!p.track) return
         const el = e.target as HTMLElement
@@ -506,7 +520,7 @@ export default function PlayerBar(p: Props) {
                 ) : null}
               </button>
             {p.versions ? (
-              <div className="alt-menu versions-menu" ref={versionsRef}>
+              <div className="alt-menu versions-menu" ref={versionsRef} role="dialog" aria-label="Версии трека">
                 <div className="alt-head">
                   <span className={`panel-art${p.track.coverUrl ? '' : ' empty'}`}>
                     {p.track.coverUrl ? (
@@ -770,59 +784,16 @@ export default function PlayerBar(p: Props) {
           </div>
         ) : null}
         {p.track ? <span className="player-divider" /> : null}
-        <div className="volume">
-          <button className="icon-btn" onClick={() => p.onVolume(p.volume > 0 ? 0 : 0.85)} title="Звук">
-            {p.volume > 0 ? <IconVolume /> : <IconMute />}
-          </button>
           <div
-            className="bar vol-bar"
-            role="slider"
-            tabIndex={0}
+            className="volume"
+            role="group"
             aria-label="Громкость"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(p.volume * 100)}
-            aria-valuetext={`${Math.round(p.volume * 100)}%`}
-            onKeyDown={(e) => {
-              // громкость с клавиатуры: стрелки по 5%, Home/End — края
-              const step = e.shiftKey ? 0.01 : 0.05
-              if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
-                e.preventDefault()
-                e.stopPropagation()
-                p.onVolume(Math.min(1, p.volume + step))
-              } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
-                e.preventDefault()
-                e.stopPropagation()
-                p.onVolume(Math.max(0, p.volume - step))
-              } else if (e.key === 'Home') {
-                e.preventDefault()
-                p.onVolume(0)
-              } else if (e.key === 'End') {
-                e.preventDefault()
-                p.onVolume(1)
-              }
-            }}
-            onMouseDown={(e) => {
-              const el = e.currentTarget
-              const set = (clientX: number) => {
-                const r = el.getBoundingClientRect()
-                p.onVolume(Math.min(1, Math.max(0, (clientX - r.left) / r.width)))
-              }
-              set(e.clientX)
-              const move = (ev: MouseEvent) => set(ev.clientX)
-              const up = () => {
-                window.removeEventListener('mousemove', move)
-                window.removeEventListener('mouseup', up)
-              }
-              window.addEventListener('mousemove', move)
-              window.addEventListener('mouseup', up)
-            }}
           >
-            <div className="bar-track">
-              <div className="bar-fill" style={{ transform: `scaleX(${p.volume})` }} />
-            </div>
+            <button className="icon-btn" onClick={() => p.onVolume(p.volume > 0 ? 0 : 0.85)} title="Звук">
+              {p.volume > 0 ? <IconVolume /> : <IconMute />}
+            </button>
+            <Slider className="bar vol-bar" label="Громкость" value={p.volume} onChange={p.onVolume} />
           </div>
-        </div>
       </div>
     </footer>
   )

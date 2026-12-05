@@ -98,6 +98,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        // F15: MediaController создавался и не освобождался — держал соединение с
+        // MediaSessionService и листенеры. Освобождаем future при уничтожении Activity
+        // (сам сервис/плеер живут дальше: фоновое воспроизведение не должно страдать).
+        controllerFuture?.let { future ->
+            controllerFuture = null
+            runCatching { MediaController.releaseFuture(future) }
+        }
+        super.onDestroy()
+    }
+
 }
 
 @Composable

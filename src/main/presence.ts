@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { Client } from 'discord-rpc'
+import { log } from './log'
 
 interface PresenceConfig {
   enabled: boolean
@@ -34,6 +35,15 @@ let current: PresenceTrack = { playing: false, title: null, artist: null }
 /** стабильная точка старта: Discord сам считает время от неё */
 let startedAt = 0
 let lastTrackKey = ''
+/**
+ * MC-14: Discord может быть не запущен на старте или перезапущен позже.
+ * Без переподключения presence «навсегда» оставался выключенным до рестарта
+ * Undertow. Здесь — таймер с экспоненциальным backoff.
+ */
+const RECONNECT_BASE_MS = 2_000
+const RECONNECT_MAX_MS = 60_000
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let reconnectAttempt = 0
 
 function configPath(): string {
   return path.join(app.getPath('userData'), 'discord.json')
@@ -45,9 +55,33 @@ function load(): void {
   try {
     const raw = JSON.parse(fs.readFileSync(configPath(), 'utf8')) as Partial<PresenceConfig>
     config = { enabled: Boolean(raw.enabled) }
-  } catch {
+  } catch (e) {
     config = { enabled: false }
+    // «файла нет» — нормальный первый запуск, а битый конфиг стоит показать в логе
+    const code = (e as NodeJS.ErrnoException | null)?.code
+    if (code !== 'ENOENT') log('presence: не удалось прочитать discord.json', e instanceof Error ? e.message : String(e))
   }
+}
+
+function clearReconnect(): void {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+}
+
+function scheduleReconnect(): void {
+  if (!config.enabled || connected || reconnectTimer) return
+  const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** reconnectAttempt)
+  reconnectAttempt += 1
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    if (!config.enabled || connected) return
+    void connect().catch((e: unknown) =>
+      log('presence: переподключение не удалось', e instanceof Error ? e.message : String(e))
+    )
+  }, delay)
+  reconnectTimer.unref?.()
 }
 
 function persist(): void {
@@ -68,8 +102,12 @@ export async function setConfig(next: Partial<PresenceConfig>): Promise<Presence
   config = { enabled: Boolean(next.enabled ?? config.enabled) }
   persist()
   if (!config.enabled) {
+    // выключили — никаких фоновых переподключений
+    clearReconnect()
+    reconnectAttempt = 0
     await disconnect()
   } else {
+    reconnectAttempt = 0
     await connect()
   }
   return { ...getConfig(), connected }
@@ -77,7 +115,7 @@ export async function setConfig(next: Partial<PresenceConfig>): Promise<Presence
 
 export async function init(): Promise<void> {
   load()
-  if (config.enabled) void connect()
+  if (config.enabled) await connect()
 }
 
 function activity(): Record<string, unknown> | null {
@@ -141,24 +179,41 @@ async function setListening(payload: Record<string, unknown>): Promise<void> {
 }
 
 async function connect(): Promise<void> {
-  if (connecting || connected) return
+  if (connecting || connected || !config.enabled) return
   connecting = true
   try {
     if (!client) {
       client = new Client({ transport: 'ipc' })
       client.on('ready', () => {
         connected = true
+        reconnectAttempt = 0
+        clearReconnect()
         lastKey = ''
         update(current)
       })
       client.on('disconnected', () => {
         connected = false
+        lastKey = ''
+        // Discord перезапустился/закрылся — пробуем вернуться с backoff
+        if (config.enabled) scheduleReconnect()
       })
     }
     await client.login({ clientId: DEFAULT_CLIENT_ID })
     connected = true
-  } catch {
+    reconnectAttempt = 0
+    clearReconnect()
+  } catch (e) {
     connected = false
+    // битый/недоступный клиент нельзя переиспользовать: следующий connect
+    // создаст новый, иначе login будет падать всегда
+    try {
+      await client?.destroy()
+    } catch {
+      /* уже уничтожен */
+    }
+    client = null
+    log('presence: подключение к Discord не удалось', e instanceof Error ? e.message : String(e))
+    if (config.enabled) scheduleReconnect()
   } finally {
     connecting = false
   }

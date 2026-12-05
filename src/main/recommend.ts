@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { readJson, writeJson } from './jsonStore'
 import { snapshot } from './library'
+import { log } from './log'
 import type { Section, Track } from './providers/types'
 import * as yandex from './providers/yandex'
 import * as prefs from './recPrefs'
@@ -22,6 +23,8 @@ import * as browse from './browse'
  */
 
 const TTL_MS = 6 * 60 * 60 * 1000
+/** S8: неполная сборка (часть секций не собралась) живёт недолго. */
+const PARTIAL_TTL_MS = 5 * 60 * 1000
 const MIN_LIKES = 15
 /** сколько секций «Ещё от …» собирать и сколько в них треков */
 const ARTIST_SECTIONS = 6
@@ -37,6 +40,8 @@ interface Cache {
   at: number
   likes: number
   sections: Section[]
+  /** S8: сборка была неполной — кэшируем ненадолго и показываем как есть. */
+  partial?: boolean
 }
 
 function cachePath(): string {
@@ -61,12 +66,19 @@ function writeCache(cache: Cache): void {
   void writeJson(cachePath(), cache)
 }
 
-/** Сбрасывает кэш (кнопка «обновить подборку» или изменения в библиотеке). */
+/**
+ * Сбрасывает кэш (кнопка «обновить подборку» или изменения в библиотеке).
+ *
+ * S21: удаляем и `.bak` — иначе `jsonStore.readJson` при отсутствии основного
+ * файла валидно подхватывает резервную копию, и кэш «воскресает».
+ */
 export function invalidate(): void {
-  try {
-    fs.rmSync(cachePath(), { force: true })
-  } catch {
-    /* пусто */
+  for (const file of [cachePath(), `${cachePath()}.bak`]) {
+    try {
+      fs.rmSync(file, { force: true })
+    } catch {
+      /* файла могло не быть */
+    }
   }
 }
 
@@ -178,7 +190,7 @@ const LOCAL_TTL_MS = 6 * 60 * 60 * 1000
 /** сколько секций «Ещё от …» показываем на главной без Плюса */
 const LOCAL_ARTISTS = 6
 const LOCAL_ARTIST_TRACKS = 16
-let localCache: { at: number; likes: number; sections: Section[] } | null = null
+let localCache: { at: number; likes: number; sections: Section[]; partial?: boolean } | null = null
 
 /** «1 альбом / 2 альбома / 5 альбомов» */
 function plural(n: number, one: string, few: string, many: string): string {
@@ -218,8 +230,10 @@ async function mapLimit<T, R>(
  */
 export async function localHome(): Promise<Section[]> {
   const lib = snapshot()
-  if (localCache && Date.now() - localCache.at < LOCAL_TTL_MS && Math.abs(localCache.likes - lib.likes.length) < 10) {
-    return applyPrefs(localCache.sections)
+  if (localCache && Math.abs(localCache.likes - lib.likes.length) < 10) {
+    // S8: неполную сборку не держим 6 часов — быстро пересоберём.
+    const ttl = localCache.partial ? PARTIAL_TTL_MS : LOCAL_TTL_MS
+    if (Date.now() - localCache.at < ttl) return applyPrefs(localCache.sections)
   }
 
   const sections = localSections()
@@ -237,9 +251,11 @@ export async function localHome(): Promise<Section[]> {
   )
 
   let added = 0
+  let answered = 0
   for (const page of pages) {
     if (added >= LOCAL_ARTISTS) break
     if (!page) continue
+    answered += 1
     const items = page.tracks.filter((t) => !likedIds.has(t.id) && !used.has(t.id)).slice(0, LOCAL_ARTIST_TRACKS)
     if (items.length < 5) continue
     for (const t of items) used.add(t.id)
@@ -259,7 +275,9 @@ export async function localHome(): Promise<Section[]> {
     added += 1
   }
 
-  localCache = { at: Date.now(), likes: lib.likes.length, sections }
+  // S8: если ни одна страница не ответила, сборка неполная — короткий TTL.
+  const partial = candidates.length > 0 && answered === 0
+  localCache = { at: Date.now(), likes: lib.likes.length, sections, partial }
   return applyPrefs(sections)
 }
 
@@ -276,14 +294,21 @@ export async function build({ token, force }: BuildArgs): Promise<Section[]> {
 
   const cached = readCache()
   if (!force && cached) {
-    const fresh = Date.now() - cached.at < TTL_MS
+    // S8: неполная сборка живёт короткий TTL, полная — 6 часов.
+    const ttl = cached.partial ? PARTIAL_TTL_MS : TTL_MS
+    const fresh = Date.now() - cached.at < ttl
     // библиотека заметно изменилась — подборку стоит пересобрать
     const sameLibrary = Math.abs(cached.likes - lib.likes.length) < 10
     if (fresh && sameLibrary) return cached.sections
   }
 
-  const sections = await compose(token, lib.likes, lib.history, lib.playedAt ?? {})
-  if (sections.length) writeCache({ v: CACHE_VERSION, at: Date.now(), likes: lib.likes.length, sections })
+  const { sections, partial } = await compose(token, lib.likes, lib.history, lib.playedAt ?? {})
+  // S8: пустую/частичную сборку не кэшируем на 6 часов — после сбоя сети
+  // главная оставалась урезанной без ошибки и без быстрого ретрая.
+  if (sections.length) {
+    if (partial) log('recommend: неполная сборка главной — короткий TTL', sections.length)
+    writeCache({ v: CACHE_VERSION, at: Date.now(), likes: lib.likes.length, sections, partial })
+  }
   return sections
 }
 
@@ -292,7 +317,7 @@ async function compose(
   likes: Track[],
   history: Track[],
   playedAt: Record<string, number>
-): Promise<Section[]> {
+): Promise<{ sections: Section[]; partial: boolean }> {
   const now = Date.now()
   const likedIds = new Set(likes.map((t) => t.id))
   const recentIds = new Set(
@@ -302,6 +327,8 @@ async function compose(
   )
   const used = new Set<string>()
   const sections: Section[] = []
+  // S8: признак неполной сборки — чтобы не кэшировать урезанную главную на 6 ч.
+  let partial = false
 
   const push = (
     id: string,
@@ -338,12 +365,16 @@ async function compose(
   push('rec-resume', 'Продолжить слушать', resume)
 
   const { artists, albums } = await profile(token, likes).catch(() => ({ artists: [], albums: [] }))
+  // Профиль по яндекс-лайкам не собрался — главная будет неполной.
+  const hasYmLikes = likes.some((t) => t.provider === 'yandex')
+  if (hasYmLikes && !artists.length) partial = true
 
   // 2. Ещё от любимых артистов — до шести штук, у каждого аватар и подпись
   const topArtists = artists.filter((a) => a.likes >= 2).slice(0, ARTIST_SECTIONS)
   const artistSections = await Promise.allSettled(
     topArtists.map((a) => yandex.artistPage(token, a.id))
   )
+  let artistPushed = 0
   for (const res of artistSections) {
     if (res.status !== 'fulfilled') continue
     const page = res.value
@@ -354,8 +385,10 @@ async function compose(
         coverUrl: page.coverUrl,
         albums: (page.albums ?? []).filter((a) => a.coverUrl).slice(0, 6)
       })
+      artistPushed += 1
     }
   }
+  if (topArtists.length && !artistPushed) partial = true
 
   // 3. Давно не слушали — лайки, которые не играли 90+ дней (или никогда)
   const forgotten = likes
@@ -376,6 +409,7 @@ async function compose(
       tracks: await yandex.albumTracks(token, a.id).catch(() => [] as Track[])
     }))
   )
+  let albumPushed = 0
   for (const res of albumSections) {
     if (res.status !== 'fulfilled') continue
     const items = fresh(res.value.tracks, 4, 20)
@@ -384,8 +418,10 @@ async function compose(
         subtitle: [res.value.a.artist, res.value.a.year].filter(Boolean).join(' · '),
         coverUrl: res.value.tracks[0]?.coverUrl
       })
+      albumPushed += 1
     }
   }
+  if (topAlbums.length && !albumPushed) partial = true
 
   // 5. Новое у любимых артистов: самый свежий альбом
   const year = new Date().getFullYear()
@@ -414,8 +450,11 @@ async function compose(
           : undefined,
         coverUrl: items[0]?.coverUrl
       })
+    } else if (latest) {
+      // альбом нашли, но треки не пришли — сборка неполная
+      partial = true
     }
   }
 
-  return sections
+  return { sections, partial }
 }

@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
 import * as youtube from './providers/youtube'
 import { ytSearchResolve } from './ytdlp'
+import { log } from './log'
 import { cleanTitle, scoreMatch, type MatchScore } from '../shared/match'
 import { LruSet } from '../shared/lru'
 import type { ResolvedStream, Track } from './providers/types'
@@ -87,6 +88,26 @@ function toTrack(trackId: string, m: Mapping): Track {
 }
 
 const STORE_LIMIT = 5000
+
+/**
+ * A-19: запоминает найденную пару и ОБРЕЗАЕТ карту до STORE_LIMIT.
+ *
+ * Раньше лимит применялся только в полной ветке поиска, а быстрый путь
+ * (ytSearchResolve) писал запись без обрезки — карта росла бесконечно.
+ */
+function rememberMapping(trackId: string, mapping: Mapping): void {
+  const data = load()
+  data[trackId] = mapping
+  const keys = Object.keys(data)
+  if (keys.length > STORE_LIMIT) {
+    // чистим самые старые записи
+    keys
+      .sort((a, b) => (data[a]?.at ?? 0) - (data[b]?.at ?? 0))
+      .slice(0, keys.length - STORE_LIMIT)
+      .forEach((k) => delete data[k])
+  }
+  save()
+}
 
 /**
  * Видео, которые уже не отдали поток: не выбираем их повторно при redo.
@@ -180,14 +201,15 @@ function acceptApprox(c: Candidate): boolean {
 }
 
 /** Один поиск с повтором: пустой ответ yt-dlp чаще всего временный. */
-async function searchOnce(query: string, limit = 8): Promise<Track[]> {
+async function searchOnce(query: string, limit = 8, signal?: AbortSignal): Promise<Track[]> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await youtube.search(query, limit)
+      const res = await youtube.search(query, limit, signal)
       if (res.length) return res
     } catch {
       // сеть/yt-dlp икнули — пробуем ещё раз
     }
+    if (signal?.aborted) return []
     await new Promise((r) => setTimeout(r, 300))
   }
   return []
@@ -217,19 +239,24 @@ function queriesFor(track: Track): string[] {
 /**
  * Один круг поиска: все запросы параллельно, результаты схлопываются по id.
  */
-async function rankBatch(track: Track, list: string[], seen: Map<string, Track>): Promise<Candidate[]> {
-  const batches = await Promise.all(list.map((q) => searchOnce(q, 5)))
+async function rankBatch(
+  track: Track,
+  list: string[],
+  seen: Map<string, Track>,
+  signal?: AbortSignal
+): Promise<Candidate[]> {
+  const batches = await Promise.all(list.map((q) => searchOnce(q, 5, signal)))
   for (const batch of batches) for (const r of batch) if (!seen.has(r.id)) seen.set(r.id, r)
   return rate(track, [...seen.values()])
 }
 
 /** Полный перебор формулировок (используется кнопкой «другой вариант»). */
-async function collect(track: Track): Promise<Candidate[]> {
+async function collect(track: Track, signal?: AbortSignal): Promise<Candidate[]> {
   const queries = queriesFor(track)
   const seen = new Map<string, Track>()
-  let rated = await rankBatch(track, queries.slice(0, 2), seen)
+  let rated = await rankBatch(track, queries.slice(0, 2), seen, signal)
   if (!rated.some((c) => accept(c)) && queries.length > 2) {
-    rated = await rankBatch(track, queries.slice(2), seen)
+    rated = await rankBatch(track, queries.slice(2), seen, signal)
   }
   return rated
 }
@@ -307,9 +334,8 @@ export function unpin(trackId: string): void {
 }
 
 export async function pin(track: Track, candidate: FallbackCandidateView): Promise<void> {
-  const data = load()
   badVideos.delete(candidate.videoId)
-  data[track.id] = {
+  rememberMapping(track.id, {
     videoId: candidate.videoId,
     title: candidate.title,
     artist: candidate.channel,
@@ -318,8 +344,7 @@ export async function pin(track: Track, candidate: FallbackCandidateView): Promi
     approximate: candidate.badVersion,
     forced: true,
     at: Date.now()
-  }
-  save()
+  })
   // ссылка на поток могла быть закэширована для прошлого варианта
   youtube.dropStreamCache(`yt:${candidate.videoId}`)
 }
@@ -329,7 +354,7 @@ export async function pin(track: Track, candidate: FallbackCandidateView): Promi
  * Принимаем его только если название и длительность убедительно совпали,
  * иначе уходим в полный поиск с ранжированием.
  */
-async function fastTry(track: Track): Promise<{ mapping: Mapping; stream: ResolvedStream } | null> {
+async function fastTry(track: Track, signal?: AbortSignal): Promise<{ mapping: Mapping; stream: ResolvedStream } | null> {
   const firstArtist = track.artist.split(',')[0].trim()
   const titleCore =
     track.title
@@ -340,7 +365,7 @@ async function fastTry(track: Track): Promise<{ mapping: Mapping; stream: Resolv
   if (query.length < 3) return null
 
   try {
-    const one = await ytSearchResolve(query)
+    const one = await ytSearchResolve(query, signal)
     if (!one || badVideos.has(one.videoId)) return null
 
     const found: Track = {
@@ -363,10 +388,10 @@ async function fastTry(track: Track): Promise<{ mapping: Mapping; stream: Resolv
       rated.titleScore >= 0.45 &&
       (track.durationSec == null || rated.delta <= 15)
     if (!strict) {
-      console.log(`[fallback] быстрый путь не подошёл: ${one.title} (score ${rated.titleScore.toFixed(2)}, Δ${Math.round(rated.delta)})`)
+      log(`[fallback] быстрый путь не подошёл: ${one.title} (score ${rated.titleScore.toFixed(2)}, Δ${Math.round(rated.delta)})`)
       return null
     }
-    console.log(`[fallback] быстрый путь: ${one.title}`)
+    log(`[fallback] быстрый путь: ${one.title}`)
 
     const mime = one.ext === 'webm' ? 'audio/webm' : one.ext === 'm4a' || one.ext === 'mp4' ? 'audio/mp4' : 'audio/mpeg'
     return {
@@ -402,19 +427,19 @@ export interface FallbackResult {
  */
 const inflight = new Map<string, Promise<FallbackResult>>()
 
-export function toYoutube(track: Track, redo = false): Promise<FallbackResult> {
+export function toYoutube(track: Track, redo = false, signal?: AbortSignal): Promise<FallbackResult> {
   if (!redo) {
     const running = inflight.get(track.id)
     if (running) return running
   }
-  const job = toYoutubeInner(track, redo).finally(() => {
+  const job = toYoutubeInner(track, redo, signal).finally(() => {
     if (inflight.get(track.id) === job) inflight.delete(track.id)
   })
   inflight.set(track.id, job)
   return job
 }
 
-async function toYoutubeInner(track: Track, redo: boolean): Promise<FallbackResult> {
+async function toYoutubeInner(track: Track, redo: boolean, signal?: AbortSignal): Promise<FallbackResult> {
   const data = load()
   let mapping = redo ? undefined : data[track.id]
   const wasCached = Boolean(mapping)
@@ -424,13 +449,12 @@ async function toYoutubeInner(track: Track, redo: boolean): Promise<FallbackResu
     // кандидаты уже собраны и второй круг (или повторный поиск) почти не нужен.
     const queries = queriesFor(track)
     const seen = new Map<string, Track>()
-    const pool = rankBatch(track, queries.slice(0, 2), seen)
-    const fast = await fastTry(track)
+    const pool = rankBatch(track, queries.slice(0, 2), seen, signal)
+    const fast = await fastTry(track, signal)
 
     if (fast) {
       // ссылка уже в руках — второй запуск yt-dlp не нужен
-      data[track.id] = fast.mapping
-      save()
+      rememberMapping(track.id, fast.mapping)
       youtube.rememberStream(`yt:${fast.mapping.videoId}`, fast.stream)
       return {
         stream: {
@@ -446,26 +470,18 @@ async function toYoutubeInner(track: Track, redo: boolean): Promise<FallbackResu
 
     let rated = await pool
     if (!rated.some((c) => accept(c)) && queries.length > 2) {
-      rated = await rankBatch(track, queries.slice(2), seen)
+      rated = await rankBatch(track, queries.slice(2), seen, signal)
     }
     const found = pickBest(rated)
     if (!found) throw new Error(`Не нашёл «${track.artist} — ${track.title}» на YouTube`)
     mapping = found
-    data[track.id] = mapping
-    const keys = Object.keys(data)
-    if (keys.length > STORE_LIMIT) {
-      // чистим самые старые записи
-      keys
-        .sort((a, b) => (data[a]?.at ?? 0) - (data[b]?.at ?? 0))
-        .slice(0, keys.length - STORE_LIMIT)
-        .forEach((k) => delete data[k])
-    }
-    save()
+    // A-19: единая точка записи с обрезкой STORE_LIMIT.
+    rememberMapping(track.id, mapping)
   }
 
   const matched = toTrack(track.id, mapping)
   try {
-    const stream = await youtube.resolveStream(`yt:${mapping.videoId}`)
+    const stream = await youtube.resolveStream(`yt:${mapping.videoId}`, false, 1, signal)
     return {
       stream: {
         ...stream,
@@ -481,12 +497,13 @@ async function toYoutubeInner(track: Track, redo: boolean): Promise<FallbackResu
       approximate: Boolean(mapping.approximate)
     }
   } catch (e) {
+    if (signal?.aborted) throw e
     if (!redo) {
       // видео могло исчезнуть — запоминаем его и ищем заново один раз
       badVideos.add(mapping.videoId)
       delete data[track.id]
       save()
-      return toYoutube(track, true)
+      return toYoutube(track, true, signal)
     }
     throw e
   }

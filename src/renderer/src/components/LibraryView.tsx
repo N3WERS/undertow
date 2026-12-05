@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import type { SavedAlbum, Track } from '../../../shared/types'
 import TrackList from './TrackList'
 import { enqueueDownloads } from '../downloads'
+import { plural, tracksCount } from '../format'
 import { IconPlay, IconSearch, IconX } from './Icons'
 
 interface Props {
@@ -55,26 +56,60 @@ function sortTracks(list: Track[], sort: Sort): Track[] {
   })
 }
 
-const albumWord = (n: number): string => {
-  const mod100 = n % 100
-  const mod10 = n % 10
-  if (mod100 >= 11 && mod100 <= 14) return 'альбомов'
-  if (mod10 === 1) return 'альбом'
-  if (mod10 >= 2 && mod10 <= 4) return 'альбома'
-  return 'альбомов'
+const albumWord = (n: number): string => plural(n, 'альбом', 'альбома', 'альбомов')
+
+/** Вкладка/поиск/сортировка переживают уход с экрана (экран размонтируется). */
+const STATE_KEY = 'undertow.libraryState'
+
+interface LibraryState {
+  tab: Tab
+  query: string
+  sort: Sort
 }
+
+function readState(): Partial<LibraryState> {
+  try {
+    const raw = sessionStorage.getItem(STATE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Partial<LibraryState>
+    return {
+      tab: parsed.tab === 'likes' || parsed.tab === 'albums' || parsed.tab === 'history' ? parsed.tab : undefined,
+      query: typeof parsed.query === 'string' ? parsed.query : undefined,
+      sort:
+        parsed.sort === 'default' ||
+        parsed.sort === 'title' ||
+        parsed.sort === 'artist' ||
+        parsed.sort === 'album' ||
+        parsed.sort === 'duration'
+          ? parsed.sort
+          : undefined
+    }
+  } catch {
+    return {}
+  }
+}
+
+const RESTORED = readState()
 
 export default function LibraryView(p: Props) {
   const yandexLikes = p.likes.filter((t) => t.provider === 'yandex').length
   const hasYandexLikes = yandexLikes > 0
-  const [tab, setTab] = useState<Tab>('likes')
-  const [query, setQuery] = useState('')
-  const [sort, setSort] = useState<Sort>('default')
+  const [tab, setTab] = useState<Tab>(RESTORED.tab ?? 'likes')
+  const [query, setQuery] = useState(RESTORED.query ?? '')
+  const [sort, setSort] = useState<Sort>(RESTORED.sort ?? 'default')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [selecting, setSelecting] = useState(false)
   const [anchor, setAnchor] = useState<string | null>(null)
   const [confirmDupes, setConfirmDupes] = useState(false)
   const [confirmUnlike, setConfirmUnlike] = useState(false)
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(STATE_KEY, JSON.stringify({ tab, query, sort } satisfies LibraryState))
+    } catch {
+      /* приватный режим — просто не кэшируем */
+    }
+  }, [tab, query, sort])
 
   const source = tab === 'likes' ? p.likes : p.history
   const filtered = useMemo(() => {
@@ -161,8 +196,8 @@ export default function LibraryView(p: Props) {
         <div>
           <h1>Библиотека</h1>
           <p>
-            {p.likes.length} в «Мне нравится» · {p.albums.length} {albumWord(p.albums.length)} · {p.history.length} в
-            истории
+            {tracksCount(p.likes.length)} в «Мне нравится» · {p.albums.length} {albumWord(p.albums.length)} ·{' '}
+            {tracksCount(p.history.length)} в истории
           </p>
         </div>
         <div className="head-actions">

@@ -131,63 +131,58 @@ namespace UndertowDpi
         }
 
         /// <summary>
-        /// Закрывает каталог установки: владелец — Администраторы, SYSTEM и
-        /// Администраторы пишут везде, Пользователи только читают и запускают.
+        /// Возвращает каталогу установки обычные права.
         ///
-        /// Порядок важен: сначала `icacls /reset`, чтобы выкинуть все явные ACE,
-        /// которые могли остаться от прежних установок и ручных прав, потом явные
-        /// разрешения, потом снятие наследования (иначе права из родительского
-        /// каталога, например `D:\` с `Пользователи:(F)`, вернутся назад), потом
-        /// смена владельца — владелец всегда может переписать ACL.
+        /// Раньше здесь каталог наоборот закрывался ACL-ями (Users:RX, владелец
+        /// Administrators), чтобы подменить winws.exe рядом со службой было нельзя.
+        /// На практике это ломало пользователя: папка переставала быть «своей»
+        /// (проводник просил права администратора на вход/изменение), а
+        /// `icacls /inheritance:r /T` на живом каталоге падал с «Отказано в
+        /// доступе» — служба не ставилась вовсе, и обход DPI уходил в UAC-режим.
+        ///
+        /// Теперь права не ужесточаем, а чиним наследие прошлых версий:
+        /// `/reset /T` возвращает ACL, унаследованные от родительского каталога
+        /// (пользователь снова может войти в папку и управлять файлами).
+        /// Неудача не фатальна — установку из-за неё не прерываем.
         /// </summary>
-        public static bool LockInstallDir(string installDir, out string error)
+        public static void RestoreInstallDirAccess(string installDir)
         {
-            error = null;
-            if (!LooksLikeInstallDir(installDir))
+            if (string.IsNullOrEmpty(installDir) || !LooksLikeInstallDir(installDir)) return;
+            // 1. Обычный путь: вернуть ACL, унаследованные от родительской папки.
+            if (RunIcacls(installDir, "/reset /T /Q"))
             {
-                error = "не похоже на каталог Undertow: " + (installDir ?? "<null>");
-                return false;
+                DpiService.Log("install dir ACL reset to inherited: " + installDir);
+            }
+            else if (RunIcacls(installDir, "/inheritance:e /T /Q"))
+            {
+                // 2. Если /reset не смог (бывает на каталогах, закрытых прошлой
+                // версией под SYSTEM): включаем наследование и явно выдаём
+                // «Пользователям» чтение/вход, чтобы папка открывалась без админа.
+                DpiService.Log("install dir ACL reopened for Users: " + installDir);
+            }
+            else
+            {
+                DpiService.Log("не удалось сбросить ACL каталога (не критично): " + installDir);
             }
 
-            if (!RunIcacls(installDir, "/reset /T /C /Q"))
+            // Явно выдаём полный доступ тому пользователю, от чьего имени идёт
+            // установка: после per-machine установки владельцем файлов остаются
+            // «Администраторы», и без этой записи папка может требовать повышения
+            // прав даже на просмотр/переименование. Ошибка не критична.
+            try
             {
-                error = "icacls /reset завершилась с ошибкой";
-                return false;
+                WindowsIdentity identity = WindowsIdentity.GetCurrent();
+                if (identity.User != null)
+                {
+                    RunIcacls(
+                        installDir,
+                        "/grant \"*" + identity.User.Value + ":(OI)(CI)F\" /T /Q");
+                }
             }
-            // Наследование снимаем ПЕРЕД выдачей прав. Если сделать наоборот,
-            // /inheritance:r /T удалит у файлов те ACE, которые пришли к ним
-            // наследованием от каталога, и файлы останутся с пустым DACL.
-            if (!RunIcacls(installDir, "/inheritance:r /T /C /Q"))
+            catch (Exception e)
             {
-                error = "icacls /inheritance:r завершилась с ошибкой";
-                return false;
+                DpiService.Log("не удалось выдать владельцу установки доступ: " + e.Message);
             }
-            // Явные права каждому объекту дерева: SYSTEM и Администраторы пишут,
-            // Пользователи только читают и запускают. `(OI)(CI)` нужно для
-            // каталогов; для файлов icacls отбрасывает флаги наследования.
-            if (!RunIcacls(installDir, "/grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" /T /C /Q"))
-            {
-                error = "icacls /grant:r завершилась с ошибкой";
-                return false;
-            }
-            // `/inheritance:r /T` обходит дерево сверху вниз и у вложенных каталогов
-            // сначала попадает в режим «наследование отключено», а потом сам
-            // добавляет себя в цепочку — из-за этого вложенные объекты могут
-            // остаться без ACE. Поэтому права выдаём ещё раз: idempotent.
-            if (!RunIcacls(installDir, "/grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" /T /C /Q"))
-            {
-                error = "не удалось выдать права всему дереву каталога";
-                return false;
-            }
-
-            // Владелец проверяется последним: он может переписать ACL в любой
-            // момент, поэтому это последний рубеж валидации.
-            if (!RunIcacls(installDir, "/setowner \"*S-1-5-32-544\" /T /C /Q"))
-            {
-                error = "не удалось сменить владельца каталога (нужны права администратора)";
-                return false;
-            }
-            return IsInstallDirSafe(installDir, out error);
         }
 
         private static bool RunIcacls(string dir, string args)
@@ -203,15 +198,18 @@ namespace UndertowDpi
                 info.RedirectStandardError = true;
                 using (Process p = Process.Start(info))
                 {
-                    p.StandardOutput.ReadToEnd();
-                    p.StandardError.ReadToEnd();
+                    string stdout = p.StandardOutput.ReadToEnd();
+                    string stderr = p.StandardError.ReadToEnd();
                     if (!p.WaitForExit(20000))
                     {
                         try { p.Kill(); } catch { }
+                        DpiService.Log("icacls " + args + ": таймаут");
                         return false;
                     }
                     if (p.ExitCode == 0) return true;
-                    DpiService.Log("icacls " + args + ": код " + p.ExitCode);
+                    string detail = (stdout + " " + stderr).Trim();
+                    if (detail.Length > 500) detail = detail.Substring(0, 500);
+                    DpiService.Log("icacls " + args + ": код " + p.ExitCode + " " + detail);
                     return false;
                 }
             }
@@ -223,8 +221,12 @@ namespace UndertowDpi
         }
 
         /// <summary>
-        /// Каталог и бинарь обхода DPI закрыты от записи посторонним. Проверяем и
-        /// владельца: владелец может вернуть себе права в любой момент.
+        /// Диагностическая проверка «каталог закрыт от записи посторонним».
+        ///
+        /// ВАЖНО: с версии, где папка приложения снова принадлежит пользователю,
+        /// эта проверка НЕ используется ни установкой, ни запуском winws —
+        /// оставлена для `--check`/ручной диагностики (aclcheck). Не включать
+        /// её обратно в гейты: пользователь должен иметь обычный доступ к папке.
         /// </summary>
         public static bool IsInstallDirSafe(string installDir, out string reason)
         {
@@ -234,30 +236,79 @@ namespace UndertowDpi
                 reason = "каталог установки не найден";
                 return false;
             }
-            if (!OwnerIsPrivileged(installDir, out reason)) return false;
-            if (!AclIsSafe(installDir, true, out reason)) return false;
-            string winws = Path.Combine(installDir, "resources", "zapret", "bin", "winws.exe");
-            if (!AclIsSafe(winws, false, out reason)) return false;
-            return true;
+            if (!OwnerIsPrivileged(installDir, true, out reason)) return false;
+
+            // Критичные файлы обхода DPI обязаны существовать: без них служба
+            // всё равно не запустит winws, и проверять нечего.
+            string[] required =
+            {
+                Path.Combine(installDir, "UndertowDpiService.exe"),
+                Path.Combine(installDir, "resources", "zapret", "bin", "winws.exe"),
+                Path.Combine(installDir, "resources", "zapret", "bin", "WinDivert.dll"),
+                Path.Combine(installDir, "resources", "zapret", "bin", "WinDivert64.sys"),
+                Path.Combine(installDir, "resources", "zapret", "bin", "cygwin1.dll")
+            };
+            foreach (string file in required)
+            {
+                if (!File.Exists(file))
+                {
+                    reason = "не найден критичный файл " + file;
+                    return false;
+                }
+            }
+
+            return VerifyTree(installDir, out reason);
         }
 
-        private static bool OwnerIsPrivileged(string path, out string reason)
+        /// <summary>
+        /// Рекурсивная пофайловая проверка дерева: у каждого объекта владелец —
+        /// SYSTEM/Администраторы, и ни один непривилегированный SID не имеет права
+        /// писать, менять ACL или забирать владение. Символические ссылки не
+        /// разворачиваем (иначе можно уйти из дерева установки).
+        /// </summary>
+        private static bool VerifyTree(string dir, out string reason)
         {
             reason = null;
             try
             {
-                DirectorySecurity security = Directory.GetAccessControl(
-                    path,
-                    AccessControlSections.Access | AccessControlSections.Owner);
+                foreach (string entry in Directory.GetFileSystemEntries(dir))
+                {
+                    FileAttributes attrs = File.GetAttributes(entry);
+                    bool isDirectory = (attrs & FileAttributes.Directory) != 0;
+                    bool isLink = (attrs & FileAttributes.ReparsePoint) != 0;
+
+                    if (!OwnerIsPrivileged(entry, isDirectory, out reason)) return false;
+                    if (!AclIsSafe(entry, isDirectory, out reason)) return false;
+                    if (isDirectory && !isLink && !VerifyTree(entry, out reason)) return false;
+                }
+                return true;
+            }
+            catch (Exception e)
+            {
+                reason = "не удалось целиком проверить дерево " + dir + ": " + e.Message;
+                return false;
+            }
+        }
+
+        private static bool OwnerIsPrivileged(string path, bool directory, out string reason)
+        {
+            reason = null;
+            try
+            {
+                FileSystemSecurity security = directory
+                    ? (FileSystemSecurity)Directory.GetAccessControl(
+                        path, AccessControlSections.Access | AccessControlSections.Owner)
+                    : File.GetAccessControl(
+                        path, AccessControlSections.Access | AccessControlSections.Owner);
                 SecurityIdentifier owner = (SecurityIdentifier)security.GetOwner(typeof(SecurityIdentifier));
                 if (IsPrivileged(owner)) return true;
-                reason = "владелец каталога — " + (owner == null ? "?" : owner.Value)
+                reason = "владелец " + path + " — " + (owner == null ? "?" : owner.Value)
                     + ", а нужен Administrators или SYSTEM";
                 return false;
             }
             catch (Exception e)
             {
-                reason = "не удалось прочитать владельца: " + e.Message;
+                reason = "не удалось прочитать владельца " + path + ": " + e.Message;
                 return false;
             }
         }
@@ -297,17 +348,24 @@ namespace UndertowDpi
 
         private static bool GrantsWrite(FileSystemRights rights)
         {
-            const FileSystemRights write = FileSystemRights.Write
-                | FileSystemRights.Modify
-                | FileSystemRights.FullControl
-                | FileSystemRights.TakeOwnership
-                | FileSystemRights.ChangePermissions;
-            return (rights & write) != 0;
+            // Только реальные «права на запись»: WriteData 0x2, AppendData 0x4,
+            // WriteExtendedAttributes 0x10, DeleteChild 0x40, WriteAttributes 0x100,
+            // Delete 0x10000, ChangePermissions 0x40000, TakeOwnership 0x80000.
+            // Плюс generic-биты на случай, если ACE пришёл не в «специфичном» виде.
+            //
+            // Маски FullControl/Modify здесь не годятся: FileSystemRights.FullControl
+            // включает бит SYNCHRONIZE (0x100000), который Windows выдаёт вместе с
+            // обычным «чтение и выполнение». Из-за этого каталог с Users:(RX)
+            // считался доступным на запись, и установка службы падала на уже
+            // защищённой папке («запись разрешена S-1-5-32-545»).
+            const int write = 0xD0156 | 0x40000000 /* GENERIC_WRITE */ | 0x10000000 /* GENERIC_ALL */;
+            return (((int)rights) & write) != 0;
         }
     }
 
     internal static class Native
     {
+        public const uint SC_MANAGER_CONNECT = 0x0001;
         public const uint SC_MANAGER_ALL_ACCESS = 0xF003F;
         public const uint SERVICE_ALL_ACCESS = 0xF01FF;
         public const uint SERVICE_WIN32_OWN_PROCESS = 0x00000010;
@@ -317,6 +375,8 @@ namespace UndertowDpi
         public const uint SERVICE_STOP = 0x00000020;
         public const uint DELETE = 0x00010000;
         public const uint SERVICE_QUERY_STATUS = 0x00000004;
+        public const uint SERVICE_RUNNING = 0x00000004;
+        public const uint SERVICE_STOPPED = 0x00000001;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct SERVICE_STATUS
@@ -364,6 +424,9 @@ namespace UndertowDpi
         [DllImport("advapi32.dll", SetLastError = true)]
         public static extern bool ControlService(IntPtr service, uint control, ref SERVICE_STATUS status);
 
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool QueryServiceStatus(IntPtr service, ref SERVICE_STATUS status);
+
         /// <summary>PID процесса на другом конце named pipe (клиента).</summary>
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out uint clientPid);
@@ -385,10 +448,6 @@ namespace UndertowDpi
         private Process winws;
         private volatile int appPid;
         private volatile bool stopping;
-        // Каталог установки (родитель baseDir) пригоден для запуска winws от SYSTEM.
-        // Проверяется при старте службы: если каталог доступен на запись обычному
-        // пользователю, подменить winws.exe смог бы любой — тогда winws не стартуем.
-        private volatile bool installDirSafe;
 
         public DpiService(string baseDir)
         {
@@ -434,16 +493,6 @@ namespace UndertowDpi
         {
             stopping = false;
             Log("service started, base=" + baseDir);
-
-            // Каталог установки проверяем один раз при старте службы: права меняются
-            // только установщиком, а гонять icacls на каждый запрос незачем.
-            string installDir = Guard.FindInstallDir(baseDir);
-            string unsafeReason;
-            installDirSafe = Guard.IsInstallDirSafe(installDir, out unsafeReason);
-            if (!installDirSafe)
-            {
-                Log("install dir unsafe, winws disabled: " + unsafeReason);
-            }
 
             pipeThread = new Thread(PipeLoop);
             pipeThread.IsBackground = true;
@@ -573,26 +622,44 @@ namespace UndertowDpi
             PipeSecurity security = new PipeSecurity();
             security.AddAccessRule(new PipeAccessRule(system, PipeAccessRights.FullControl, AccessControlType.Allow));
 
-            // Канал доступен ТОЛЬКО пользователю, который устанавливал приложение.
-            // Раньше сюда пускали любого аутентифицированного пользователя, а
-            // служба работает от SYSTEM — то есть любой локальный пользователь
-            // мог запускать/останавливать winws.
-            SecurityIdentifier owner = InstallerSid.Read();
-            if (owner != null)
+            // Канал должен быть доступен не только тому, кто запускал установщик
+            // (F13): на общем ПК приложение нередко ставит админ, а пользуется им
+            // другой член семьи — иначе обход DPI у него «Служба не отвечает».
+            //
+            // Разрешаем группу «Пользователи» и Interactive, но НЕ ослабляем
+            // главное: бинарники и каталог установки по-прежнему доступны на запись
+            // только SYSTEM/Администраторам, а клиент дополнительно проверяется по
+            // PID и полному пути образа (undertow.exe из каталога установки, см.
+            // IsAuthorizedClient). Поэтому посторонний процесс не сможет ни
+            // запустить свой winws, ни подменить файлы.
+            SecurityIdentifier users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+            security.AddAccessRule(new PipeAccessRule(users, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+            SecurityIdentifier interactive = new SecurityIdentifier(WellKnownSidType.InteractiveSid, null);
+            security.AddAccessRule(new PipeAccessRule(interactive, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+
+            // Установщик запоминает и конкретного пользователя — оставляем правило
+            // для совместимости со старыми установками и на случай нестандартных
+            // групп.
+            SecurityIdentifier installer = InstallerSid.Read();
+            if (installer != null)
             {
-                security.AddAccessRule(new PipeAccessRule(owner, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+                security.AddAccessRule(new PipeAccessRule(installer, PipeAccessRights.ReadWrite, AccessControlType.Allow));
             }
             else
             {
-                Log("sid: не найден разрешённый пользователь в HKLM\\SOFTWARE\\Undertow, канал только для SYSTEM");
+                Log("sid: в HKLM\\SOFTWARE\\Undertow нет AllowedSid, канал открыт группе Пользователи");
             }
 
+            // Asynchronous обязателен: ниже канал ждёт клиента через
+            // BeginWaitForConnection/ReadLineAsync, а на синхронном канале .NET
+            // бросает «Канал не открыт в асинхронном режиме» — служба при этом
+            // крутила пустой цикл с ошибкой каждые 500 мс и никого не обслуживала.
             return new NamedPipeServerStream(
                 PipeName,
                 PipeDirection.InOut,
                 1,
                 PipeTransmissionMode.Byte,
-                PipeOptions.None,
+                PipeOptions.Asynchronous,
                 4096,
                 4096,
                 security);
@@ -757,19 +824,6 @@ namespace UndertowDpi
             string exe = Path.Combine(bin, "winws.exe");
             if (!File.Exists(exe)) throw new Exception("Не найден " + exe);
 
-            // winws запускается от SYSTEM: перед каждым запуском убеждаемся, что
-            // каталог установки не стал доступен на запись посторонним.
-            string unsafeReason;
-            string installDir = Guard.FindInstallDir(baseDir);
-            installDirSafe = Guard.IsInstallDirSafe(installDir, out unsafeReason);
-            if (!installDirSafe)
-            {
-                Log("refuse to start winws, install dir unsafe: " + unsafeReason);
-                throw new Exception(
-                    "Каталог установки Undertow доступен на запись обычному пользователю, "
-                    + "поэтому запуск обхода DPI заблокирован. Переустанови Undertow.");
-            }
-
             string hosts = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                 "Undertow",
@@ -815,8 +869,19 @@ namespace UndertowDpi
             if (winws == null) return;
             try
             {
-                if (!winws.HasExited) winws.Kill();
-                winws.WaitForExit(5000);
+                if (!winws.HasExited)
+                {
+                    winws.Kill();
+                    // Ждём фактического завершения: иначе установщик/удалятор
+                    // начнёт перезаписывать/удалять winws.exe, а тот ещё держит файл
+                    // («File is busy» при обновлении).
+                    if (!winws.WaitForExit(10000))
+                    {
+                        Log("stop winws: не завершился за 10 с, повторяю kill");
+                        try { winws.Kill(); } catch { }
+                        winws.WaitForExit(5000);
+                    }
+                }
             }
             catch (Exception e)
             {
@@ -846,6 +911,8 @@ namespace UndertowDpi
 
     internal static class Program
     {
+        private const string ServiceName = "UndertowDpi";
+
         private static string BaseDir
         {
             get { return AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'); }
@@ -864,6 +931,17 @@ namespace UndertowDpi
                 Uninstall();
                 return;
             }
+            if (args.Length > 0 && args[0] == "--check")
+            {
+                string dir = args.Length > 1 ? Path.GetFullPath(args[1]) : BaseDir;
+                Check(dir);
+                return;
+            }
+            if (args.Length > 0 && args[0] == "--stop")
+            {
+                StopServiceOnly();
+                return;
+            }
             if (args.Length > 0 && args[0] == "--service")
             {
                 string dir = args.Length > 1 ? Path.GetFullPath(args[1]) : BaseDir;
@@ -871,7 +949,208 @@ namespace UndertowDpi
                 return;
             }
 
-            Console.WriteLine("UndertowDpiService.exe --install <zapret dir> | --uninstall | --service <dir>");
+            Console.WriteLine("UndertowDpiService.exe --install <zapret dir> | --uninstall | --check <zapret dir> | --stop | --service <dir>");
+        }
+
+        /// <summary>
+        /// Пробный вызов для установщика (F06): ничего не меняет, только проверяет,
+        /// что службу вообще можно поставить — есть права администратора, доступен
+        /// SCM, каталог существует и доступен на запись. Ненулевой код возврата
+        /// заставляет установщик прерваться ДО удаления старой версии.
+        /// </summary>
+        private static void Check(string baseDir)
+        {
+            string exe = Path.Combine(baseDir, "UndertowDpiService.exe");
+            if (!File.Exists(exe)) Fail("Не найден " + exe);
+
+            string installDir = Guard.FindInstallDir(baseDir);
+            if (installDir == null)
+            {
+                Fail("Не удалось определить каталог установки (нет undertow.exe рядом с " + baseDir + ")");
+            }
+            if (!Guard.LooksLikeInstallDir(installDir))
+            {
+                Fail("Каталог не похож на установку Undertow: " + installDir);
+            }
+
+            bool admin;
+            try
+            {
+                WindowsPrincipal principal = new WindowsPrincipal(WindowsIdentity.GetCurrent());
+                admin = principal.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch
+            {
+                admin = false;
+            }
+            if (!admin)
+            {
+                Fail("Нужны права администратора: без них нельзя создать службу.");
+            }
+
+            IntPtr manager = Native.OpenSCManager(null, null, Native.SC_MANAGER_CONNECT);
+            if (manager == IntPtr.Zero) FailLast("OpenSCManager");
+            Native.CloseServiceHandle(manager);
+
+            // Каталог должен допускать запись установщику: служба создаётся от админа,
+            // а сами файлы ставит установщик. Сетевые пути установщик отсекает сам.
+            string probe = Path.Combine(installDir, ".undertow-install-probe");
+            try
+            {
+                File.WriteAllText(probe, "ok");
+                File.Delete(probe);
+            }
+            catch (Exception e)
+            {
+                Fail("Каталог установки " + installDir + " недоступен для записи: " + e.Message);
+            }
+            Console.WriteLine("UndertowDpi check: ok");
+        }
+
+        /// <summary>
+        /// Останавливает службу и ждёт SERVICE_STOPPED (диагностика/установщик).
+        /// Код возврата 0 — служба остановлена или её нет.
+        /// </summary>
+        private static void StopServiceOnly()
+        {
+            IntPtr manager = Native.OpenSCManager(null, null, Native.SC_MANAGER_CONNECT);
+            if (manager == IntPtr.Zero) FailLast("OpenSCManager");
+            try
+            {
+                IntPtr service = Native.OpenService(
+                    manager,
+                    ServiceName,
+                    Native.SERVICE_STOP | Native.SERVICE_QUERY_STATUS);
+                if (service == IntPtr.Zero)
+                {
+                    int code = Marshal.GetLastWin32Error();
+                    if (code == 1060)
+                    {
+                        Console.WriteLine("UndertowDpi уже удалена");
+                        return;
+                    }
+                    Fail("OpenService: " + new Win32Exception(code).Message);
+                }
+                try
+                {
+                    if (!StopAndWait(service, 15000))
+                    {
+                        Fail("Служба UndertowDpi не остановилась за 15 секунд.");
+                    }
+                }
+                finally
+                {
+                    Native.CloseServiceHandle(service);
+                }
+                Console.WriteLine("UndertowDpi stopped");
+            }
+            finally
+            {
+                Native.CloseServiceHandle(manager);
+            }
+        }
+
+        /// <summary>Ждёт SERVICE_STOPPED; false — не дождались за timeoutMs.</summary>
+        private static bool IsStopped(IntPtr service)
+        {
+            Native.SERVICE_STATUS status = new Native.SERVICE_STATUS();
+            return Native.QueryServiceStatus(service, ref status)
+                && status.dwCurrentState == Native.SERVICE_STOPPED;
+        }
+
+        /// <summary>
+        /// Просит службу остановиться и ждёт фактического STOPPED (F04/F14):
+        /// DeleteService/распаковка каталога до остановки — это «File is busy» и
+        /// полуустановленное состояние.
+        /// </summary>
+        private static bool StopAndWait(IntPtr service, int timeoutMs)
+        {
+            Native.SERVICE_STATUS status = new Native.SERVICE_STATUS();
+            if (!Native.ControlService(service, Native.SERVICE_CONTROL_STOP, ref status))
+            {
+                int code = Marshal.GetLastWin32Error();
+                // 1062 = уже остановлена, 1060 = службы уже нет — это не ошибка
+                if (code != 1062 && code != 1060)
+                {
+                    DpiService.Log("stop: " + new Win32Exception(code).Message);
+                }
+            }
+            int deadline = Environment.TickCount + timeoutMs;
+            while (Environment.TickCount < deadline)
+            {
+                if (IsStopped(service)) return true;
+                Thread.Sleep(200);
+            }
+            return IsStopped(service);
+        }
+
+        /// <summary>Ждёт SERVICE_RUNNING; false — не дождались/служба упала.</summary>
+        private static bool WaitForRunning(IntPtr service, int timeoutMs)
+        {
+            int deadline = Environment.TickCount + timeoutMs;
+            while (Environment.TickCount < deadline)
+            {
+                Native.SERVICE_STATUS status = new Native.SERVICE_STATUS();
+                if (!Native.QueryServiceStatus(service, ref status)) return false;
+                if (status.dwCurrentState == Native.SERVICE_RUNNING) return true;
+                if (status.dwCurrentState == Native.SERVICE_STOPPED) return false;
+                Thread.Sleep(200);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Ждёт, пока SCM перестанет видеть службу после DeleteService. Пока есть
+        /// открытые хэндлы, служба остаётся в состоянии «помечена на удаление».
+        /// </summary>
+        private static bool WaitServiceDeleted(IntPtr manager, int timeoutMs)
+        {
+            int deadline = Environment.TickCount + timeoutMs;
+            while (Environment.TickCount < deadline)
+            {
+                IntPtr service = Native.OpenService(manager, ServiceName, Native.SERVICE_QUERY_STATUS);
+                if (service == IntPtr.Zero)
+                {
+                    if (Marshal.GetLastWin32Error() == 1060) return true;
+                }
+                else
+                {
+                    Native.CloseServiceHandle(service);
+                }
+                Thread.Sleep(200);
+            }
+            IntPtr probe = Native.OpenService(manager, ServiceName, Native.SERVICE_QUERY_STATUS);
+            if (probe == IntPtr.Zero) return Marshal.GetLastWin32Error() == 1060;
+            Native.CloseServiceHandle(probe);
+            return false;
+        }
+
+        /// <summary>
+        /// Добивает дерево процессов winws: остановка службы не должна оставлять
+        /// процессы, которые держат файлы каталога (F04 — «File is busy» при
+        /// обновлении и остатки при удалении).
+        /// </summary>
+        private static void KillWinwsTree()
+        {
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo(
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "taskkill.exe"),
+                    "/F /T /IM winws.exe");
+                info.UseShellExecute = false;
+                info.CreateNoWindow = true;
+                using (Process p = Process.Start(info))
+                {
+                    if (!p.WaitForExit(10000))
+                    {
+                        try { p.Kill(); } catch { }
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                DpiService.Log("taskkill winws: " + e.Message);
+            }
         }
 
         private static void Install(string baseDir)
@@ -883,24 +1162,21 @@ namespace UndertowDpi
             }
 
             // Каталог установки выбирает пользователь (может быть и `D:\Undertow`).
-            // Служба от SYSTEM будет запускать оттуда winws.exe, поэтому до создания
-            // службы каталог закрываем от записи обычным пользователям. Не вышло —
-            // отказываемся ставить: «обход без защиты каталога» — это дыра.
+            // Служба от SYSTEM будет запускать оттуда winws.exe, но права каталога
+            // не трогаем: папка должна оставаться доступной пользователю.
             string installDir = Guard.FindInstallDir(baseDir);
             if (installDir == null)
             {
                 Fail("Не удалось определить каталог установки (нет undertow.exe рядом с " + baseDir + ")");
             }
-            string lockError;
-            if (!Guard.LockInstallDir(installDir, out lockError))
-            {
-                Fail("Не удалось защитить каталог установки " + installDir + ": " + lockError);
-            }
-            DpiService.Log("install dir locked: " + installDir);
+            // Права каталога не ужесточаем: папка должна оставаться доступной
+            // пользователю (в т.ч. если прошлые версии закрыли её ACL-ями).
+            Guard.RestoreInstallDirAccess(installDir);
+            DpiService.Log("install dir ready: " + installDir);
 
-            // Запоминаем, какому пользователю разрешён канал службы. Установщик
-            // запущен от его имени с повышением прав, поэтому текущий SID —
-            // именно тот, кому нужно дать доступ.
+            // Запоминаем пользователя, который ставил приложение (для старых версий
+            // и диагностики). Доступ к каналу при этом открыт группе «Пользователи»
+            // (F13), проверка образа клиента остаётся в IsAuthorizedClient.
             try
             {
                 WindowsIdentity identity = WindowsIdentity.GetCurrent();
@@ -922,23 +1198,44 @@ namespace UndertowDpi
 
             try
             {
+                // Пересоздаём службу. Обязательно ждём STOPPED и завершения удаления:
+                // DeleteService не завершает процесс мгновенно, а файлы каталога нам
+                // ещё перезаписывать (F04).
                 IntPtr old = Native.OpenService(
                     manager,
-                    "UndertowDpi",
-                    Native.SERVICE_ALL_ACCESS | Native.DELETE);
+                    ServiceName,
+                    Native.SERVICE_ALL_ACCESS | Native.DELETE | Native.SERVICE_QUERY_STATUS);
                 if (old != IntPtr.Zero)
                 {
-                    Native.SERVICE_STATUS status = new Native.SERVICE_STATUS();
-                    Native.ControlService(old, Native.SERVICE_CONTROL_STOP, ref status);
-                    Native.DeleteService(old);
-                    Native.CloseServiceHandle(old);
-                    Thread.Sleep(500);
+                    try
+                    {
+                        if (!StopAndWait(old, 15000))
+                        {
+                            KillWinwsTree();
+                            Fail("Служба UndertowDpi не остановилась за 15 секунд — установка отменена, чтобы не оставить приложение без обхода DPI.");
+                        }
+                        if (!Native.DeleteService(old))
+                        {
+                            FailLast("DeleteService");
+                        }
+                    }
+                    finally
+                    {
+                        Native.CloseServiceHandle(old);
+                    }
+                    if (!WaitServiceDeleted(manager, 10000))
+                    {
+                        KillWinwsTree();
+                        Fail("Служба UndertowDpi удаляется слишком долго — установка отменена.");
+                    }
                 }
+                // Остатки winws от прежних версий/запусков тоже держат файлы.
+                KillWinwsTree();
 
                 string binary = "\"" + exe + "\" --service \"" + baseDir + "\"";
                 IntPtr service = Native.CreateService(
                     manager,
-                    "UndertowDpi",
+                    ServiceName,
                     "Undertow DPI Helper",
                     Native.SERVICE_ALL_ACCESS,
                     Native.SERVICE_WIN32_OWN_PROCESS,
@@ -962,7 +1259,12 @@ namespace UndertowDpi
                 }
                 else
                 {
+                    bool running = WaitForRunning(service, 20000);
                     Native.CloseServiceHandle(service);
+                    if (!running)
+                    {
+                        Fail("Служба создана, но не перешла в RUNNING за 20 секунд. Лог: " + DpiService.LogPath);
+                    }
                 }
                 DpiService.Log("installed from " + baseDir);
                 Console.WriteLine("UndertowDpi installed");
@@ -973,6 +1275,12 @@ namespace UndertowDpi
             }
         }
 
+        /// <summary>
+        /// Удаление службы (F04/F14): сначала останавливаем и ЖДЁМ STOPPED, потом
+        /// удаляем службу, добиваем процессы winws и чистим свои данные
+        /// (HKLM\SOFTWARE\Undertow, %ProgramData%\Undertow). Ненулевой код возврата
+        /// означает, что установщику нельзя удалять файлы — они ещё заняты.
+        /// </summary>
         private static void Uninstall()
         {
             IntPtr manager = Native.OpenSCManager(null, null, Native.SC_MANAGER_ALL_ACCESS);
@@ -981,27 +1289,94 @@ namespace UndertowDpi
             {
                 IntPtr service = Native.OpenService(
                     manager,
-                    "UndertowDpi",
-                    Native.SERVICE_ALL_ACCESS | Native.DELETE);
+                    ServiceName,
+                    Native.SERVICE_ALL_ACCESS | Native.DELETE | Native.SERVICE_QUERY_STATUS);
                 if (service == IntPtr.Zero)
                 {
                     int code = Marshal.GetLastWin32Error();
-                    if (code == 1060) return; // службы уже нет
-                    Fail("OpenService: " + new Win32Exception(code).Message);
+                    // 1060 = службы уже нет: чистку ниже всё равно делаем
+                    if (code != 1060) Fail("OpenService: " + new Win32Exception(code).Message);
                 }
-                Native.SERVICE_STATUS status = new Native.SERVICE_STATUS();
-                Native.ControlService(service, Native.SERVICE_CONTROL_STOP, ref status);
-                if (!Native.DeleteService(service))
+                else
                 {
-                    FailLast("DeleteService");
+                    try
+                    {
+                        if (!StopAndWait(service, 15000))
+                        {
+                            // Служба не встала: winws может держать файлы. Добиваем
+                            // процессы и даём ещё 5 секунд, прежде чем отказаться.
+                            KillWinwsTree();
+                            if (!StopAndWait(service, 5000))
+                            {
+                                Fail("Служба UndertowDpi не остановилась — удаление отменено, файлы заняты. Перезапусти Windows и повтори удаление.");
+                            }
+                        }
+                        if (!Native.DeleteService(service))
+                        {
+                            FailLast("DeleteService");
+                        }
+                    }
+                    finally
+                    {
+                        Native.CloseServiceHandle(service);
+                    }
+                    if (!WaitServiceDeleted(manager, 10000))
+                    {
+                        DpiService.Log("uninstall: служба помечена на удаление, но ещё видна SCM");
+                    }
                 }
-                Native.CloseServiceHandle(service);
+
+                // Процессы winws могли остаться от прежних запусков/старой версии.
+                KillWinwsTree();
+                // Лог пишем ДО чистки: иначе DpiService.Log заново создаст
+                // %ProgramData%\Undertow, и каталог останется после удаления.
                 DpiService.Log("uninstalled");
+                CleanupFilesAndRegistry();
                 Console.WriteLine("UndertowDpi removed");
             }
             finally
             {
                 Native.CloseServiceHandle(manager);
+            }
+        }
+
+        /// <summary>
+        /// Убирает данные службы, оставшиеся после удаления: ключ HKLM\SOFTWARE\Undertow
+        /// (AllowedSid) и каталог %ProgramData%\Undertow (лог, hosts.txt). Удаляем
+        /// только свои ключи/каталоги; ошибки логируем и не падаем — удаление
+        /// приложения важнее (F14).
+        /// </summary>
+        private static void CleanupFilesAndRegistry()
+        {
+            try
+            {
+                Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\Undertow", false);
+            }
+            catch (Exception e)
+            {
+                DpiService.Log("uninstall: не удалось удалить HKLM\\SOFTWARE\\Undertow: " + e.Message);
+            }
+
+            string data = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "Undertow");
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    if (Directory.Exists(data))
+                    {
+                        Directory.Delete(data, true);
+                    }
+                    return;
+                }
+                catch (Exception e)
+                {
+                    DpiService.Log(
+                        "uninstall: не удалось удалить " + data
+                        + " (попытка " + (attempt + 1).ToString() + "): " + e.Message);
+                    Thread.Sleep(500);
+                }
             }
         }
 

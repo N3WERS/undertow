@@ -166,103 +166,6 @@
   background: transparent;
 }
 
-/* 5. семена как лента источников с кольцом веса */
-.seed-river {
-  display: flex;
-  gap: 4px;
-  overflow-x: auto;
-  padding: 6px 2px 12px;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
-}
-
-.seed-source {
-  position: relative;
-  display: flex;
-  flex: 0 0 116px;
-  flex-direction: column;
-  align-items: center;
-  padding: 9px 7px 12px;
-  border: 1px solid transparent;
-  border-radius: 16px;
-  transition:
-    background 0.16s ease,
-    border-color 0.16s ease,
-    transform 0.16s var(--ease);
-}
-
-.seed-source:hover {
-  border-color: rgba(255, 255, 255, 0.075);
-  background: rgba(255, 255, 255, 0.025);
-  transform: translateY(-2px);
-}
-
-.seed-source .seed-main {
-  align-items: center;
-  gap: 7px;
-  text-align: center;
-}
-
-.seed-source-avatar {
-  position: relative;
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: var(--seed-size, 64px);
-  height: var(--seed-size, 64px);
-  border-radius: 50%;
-}
-
-.seed-source-avatar .seed-avatar {
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  border: 2px solid #0a1017;
-  font-size: 20px;
-}
-
-.seed-ring {
-  position: absolute;
-  inset: -4px;
-  border-radius: 50%;
-  background: conic-gradient(
-    from 210deg,
-    var(--accent) var(--seed-pct, 20%),
-    rgba(141, 124, 246, 0.4) var(--seed-pct, 20%),
-    rgba(255, 255, 255, 0.055) 0
-  );
-  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px));
-  mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px));
-  opacity: 0.8;
-  pointer-events: none;
-}
-
-.seed-source .seed-name {
-  max-width: 100%;
-  text-align: center;
-}
-
-.seed-source .seed-sub {
-  margin-top: -2px;
-  font-size: 9px;
-}
-
-.seed-source .seed-actions {
-  top: 6px;
-  right: 5px;
-  opacity: 0;
-}
-
-.seed-source:hover .seed-actions,
-.seed-source .seed-actions:focus-within {
-  opacity: 1;
-}
-
-.seed-source .seed-pin.on + .seed-ban,
-.seed-source .seed-pin.on {
-  opacity: 1;
-}
-
 /* 6. очередь как таймлайн */
 .flow-timeline {
   position: relative;
@@ -355,10 +258,6 @@
     rgba(141, 124, 246, 0.2)
   );
   opacity: 0.9;
-}
-
-.seed-ring {
-  opacity: 0.95;
 }
 
 /* ------------------------- SoundCloud в поиске ---------------------------- */
@@ -614,65 +513,6 @@
   font-size: 11px;
 }
 
-.flow-setup-saved {
-  flex: none;
-  padding: 4px 8px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  color: var(--text-mute);
-  font-size: 9px;
-  letter-spacing: 0.02em;
-}
-
-.flow-setup-block {
-  min-width: 0;
-  padding: 13px 14px 14px;
-  border: 1px solid rgba(255, 255, 255, 0.065);
-  border-radius: 13px;
-  background: rgba(255, 255, 255, 0.018);
-}
-
-.flow-setup-title {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.flow-setup-title b {
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.flow-setup-title span {
-  color: var(--accent);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
-.flow-setup-hint {
-  margin: 7px 0 0;
-  color: var(--text-mute);
-  font-size: 10px;
-  line-height: 1.4;
-}
-
-.flow-setup-novelty input[type='range'] {
-  width: 100%;
-  margin: 12px 0 0;
-  accent-color: var(--flow-violet);
-  cursor: pointer;
-}
-
-.flow-novelty-scale {
-  display: flex;
-  justify-content: space-between;
-  gap: 10px;
-  margin-top: 3px;
-  color: var(--text-mute);
-  font-size: 9px;
-}
-
 /* текущий трек: объясняем маршрут и кнопки обратной связи */
 .flow-route-label {
   display: block;
@@ -788,12 +628,8 @@
 /* Пояснения: крупнее и светлее, чтобы читались без напряжения */
 .flow-lead,
 .flow-setup-head p,
-.flow-setup-hint,
 .flow-hero-hint,
-.flow-seed-help,
-.flow-note,
 .flow-feedback-note,
-.flow-novelty-scale,
 .flow-idle-steps span {
   color: #91a4b9;
 }
@@ -810,23 +646,6 @@
 
 .flow-setup-head p {
   font-size: 12px;
-}
-
-.flow-setup-hint {
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.flow-setup-title b {
-  font-size: 13px;
-}
-
-.flow-setup-title span {
-  font-size: 10.5px;
-}
-
-.flow-novelty-scale {
-  font-size: 10px;
 }
 
 .flow-idle-steps span {
@@ -899,11 +718,6 @@
   font-size: 14px;
 }
 
-.flow-setup-saved {
-  color: #91a4b9;
-  font-size: 9.5px;
-}
-
 @media (max-width: 1180px) {
   .flow-now-cover {
     max-width: 160px;
@@ -913,21 +727,15 @@
 /* Пояснения в «Течении» — ещё немного светлее */
 .flow-lead,
 .flow-setup-head p,
-.flow-setup-hint,
 .flow-hero-hint,
 .flow-hero-quick,
 .flow-hero-quick button,
-.flow-seed-help,
-.flow-note,
 .flow-feedback-note,
-.flow-novelty-scale,
 .flow-idle-steps span,
 .flow-idle p,
-.flow-setup-saved,
 .flow-feedback-head,
 .flow-feedback-head span,
-.flow-route-label,
-.flow-facts span {
+.flow-route-label {
   color: #a6b8cb;
 }
 
@@ -1175,7 +983,7 @@
 .palette-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 160;
+  z-index: var(--z-palette);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -1988,10 +1796,6 @@
 }
 
 @media (max-width: 760px) {
-  .flow-modes {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .flow-anchors-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2299,4 +2103,22 @@ html.app-hidden *::after {
 /* Прогресс обновляется шагами 10 Гц — плавный transition держал бы GPU занятым постоянно. */
 .bar-fill.progress-fill {
   transition: none;
+}
+
+/* U-20: системная настройка «меньше движения» — гасим декоративные слои Течения */
+@media (prefers-reduced-motion: reduce) {
+  .flow-river i,
+  .flow-page .fade-up,
+  .flow-topo .topo-drift {
+    animation: none !important;
+  }
+  .flow-river {
+    opacity: 0.35;
+  }
+  .flow-topo .topo-drift {
+    transform: none !important;
+  }
+  .flow-topo .topo-shimmer {
+    display: none;
+  }
 }

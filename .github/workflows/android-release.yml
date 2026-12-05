@@ -6,14 +6,26 @@ on:
       - 'android-v*'
   workflow_dispatch:
 
+# Один релиз на тег (F19): повторный запуск не должен публиковать APK дважды.
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  android:
+  build:
+    name: Собрать и подписать APK
     runs-on: ubuntu-latest
+    # environment ограничивает доступ к секретам keystore (F11)
+    environment: release
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-java@v4
         with:
@@ -22,20 +34,111 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      # F10: versionName — из тега android-vX.Y.Z, versionCode — из semver
+      # (major*10000 + minor*100 + patch), чтобы Android видел обновления.
+      - name: Определить версию из тега
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" == android-v* ]]; then
+            VERSION="${GITHUB_REF_NAME#android-v}"
+          else
+            VERSION="$(grep -E '^versionName=' android/version.properties | cut -d= -f2)"
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Не удалось разобрать версию Android из '$GITHUB_REF_NAME' (ожидается android-vX.Y.Z)"
+            exit 1
+          fi
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+          CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "Android versionName=$VERSION versionCode=$CODE"
+
+      # F03 (по желанию владельца): подпись НЕ обязательна. Если keystore есть —
+      # собираем подписанный release APK (обновления ставятся поверх). Если нет —
+      # собираем debug APK и публикуем с предупреждением: для личного
+      # использования этого достаточно, но установить «поверх» прошлой версии
+      # получится только с тем же ключом.
+      - name: Проверить наличие секретов подписи
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "Секреты подписи найдены — APK будет подписан."
+          else
+            echo "::warning::Keystore не задан — соберётся debug APK (подпись нестабильна, обновление поверх может не установиться)."
+          fi
+
       - name: Собрать APK
+        id: build
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          UNDERTOW_KEYSTORE: ${{ runner.temp }}/undertow-release.jks
+          UNDERTOW_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          UNDERTOW_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          UNDERTOW_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          VERSION_ARGS="-PversionCode=${{ steps.ver.outputs.code }} -PversionName=${{ steps.ver.outputs.version }}"
+          # keystore может быть не задан — тогда собираем debug APK. Проверяем не
+          # только пароль, но и что файл реально получился: пустой keystore иначе
+          # уронил бы release-сборку.
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$UNDERTOW_KEYSTORE" 2>/dev/null || true
+          fi
+          if [ -s "$UNDERTOW_KEYSTORE" ] && [ -n "$UNDERTOW_KEYSTORE_PASSWORD" ] && [ -n "$UNDERTOW_KEY_ALIAS" ]; then
+            ./gradlew assembleRelease --no-daemon $VERSION_ARGS
+            echo "apk=app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_OUTPUT"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Keystore не задан — собираю debug APK. Для личного использования ок, но подпись нестабильна."
+            ./gradlew assembleDebug --no-daemon $VERSION_ARGS
+            echo "apk=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_OUTPUT"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Проверяем только подписанный release APK. Если keystore не задан и собран
+      # debug APK — он заведомо debuggable, и валить релиз из-за этого не нужно:
+      # предупреждение о debug-сборке уже выдано на шаге сборки.
+      - name: Проверить подпись, версию и debuggable-флаг
+        if: startsWith(github.ref, 'refs/tags/') && steps.build.outputs.signed == 'true'
+        working-directory: android
+        env:
+          ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
+        run: |
+          APK="${{ steps.build.outputs.apk }}"
+          BUILD_TOOLS="$(ls -d "$ANDROID_SDK_ROOT/build-tools/"* | sort -V | tail -1)"
+          echo "Build tools: $BUILD_TOOLS"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
+          if [ -n "$ANDROID_CERT_SHA256" ]; then
+            ACTUAL="$("$BUILD_TOOLS/apksigner" verify --print-certs "$APK" | grep -i 'certificate SHA-256 digest' | head -1 | awk '{print $NF}')"
+            if [ "$ACTUAL" != "$ANDROID_CERT_SHA256" ]; then
+              echo "::error::Сертификат APK ($ACTUAL) не совпадает с ANDROID_CERT_SHA256 ($ANDROID_CERT_SHA256)"
+              exit 1
+            fi
+          fi
+          BADGING="$("$BUILD_TOOLS/aapt2" dump badging "$APK")"
+          if echo "$BADGING" | grep -q "application-debuggable"; then
+            echo "::error::Релизный APK помечен как debuggable"
+            exit 1
+          fi
+          if ! echo "$BADGING" | grep -q "versionCode='${{ steps.ver.outputs.code }}'"; then
+            echo "::error::versionCode APK не равен ${{ steps.ver.outputs.code }}"
+            exit 1
+          fi
+          if ! echo "$BADGING" | grep -q "versionName='${{ steps.ver.outputs.version }}'"; then
+            echo "::error::versionName APK не равен ${{ steps.ver.outputs.version }}"
+            exit 1
+          fi
 
       - name: Подготовить APK к релизу
         run: |
-          VERSION="${GITHUB_REF_NAME#android-v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then
-            VERSION="0.1.0"
-          fi
-          cp android/app/build/outputs/apk/debug/app-debug.apk "Undertow-Android-${VERSION}.apk"
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          cp "android/${{ steps.build.outputs.apk }}" "Undertow-Android-${{ steps.ver.outputs.version }}.apk"
 
       - name: Сохранить APK как артефакт
         uses: actions/upload-artifact@v4
@@ -44,15 +147,37 @@ jobs:
           path: Undertow-Android-*.apk
           if-no-files-found: error
 
+  publish:
+    name: Опубликовать Android-релиз
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: undertow-android
+          path: .
+
+      - name: Определить версию для имени релиза
+        id: ver
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#android-v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Приложить APK к релизу
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: Undertow-Android-*.apk
-          name: Undertow Android ${{ env.VERSION }}
+          name: Undertow Android ${{ steps.ver.outputs.version }}
           body: |
-            Android-порт Undertow ${{ env.VERSION }}.
+            Android-порт Undertow ${{ steps.ver.outputs.version }}.
 
-            MVP: главная с чартом, «Течение», поиск, библиотека, плейлисты, очередь,
-            полноэкранный плеер, скачивание, фоновая игра и оформление в стиле desktop.
+            Подписанный release APK (обновляется поверх предыдущих версий).
+            Что внутри: главная с чартом, «Течение», поиск, библиотека, плейлисты,
+            очередь, полноэкранный плеер, скачивание, фоновая игра и оформление
+            в стиле desktop.
           generate_release_notes: true

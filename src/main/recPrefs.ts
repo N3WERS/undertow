@@ -11,8 +11,6 @@ import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
 interface Prefs {
   version: 1
   hidden: string[]
-  /** последний жанр «Течения»: только чтобы подсветить чип при следующем запуске */
-  flowGenre?: string
 }
 
 const FILE_VERSION = 1 as const
@@ -33,8 +31,7 @@ function load(): Prefs {
   const parsed: Partial<Prefs> = result.value
   cache = {
     version: FILE_VERSION,
-    hidden: Array.isArray(parsed.hidden) ? parsed.hidden.filter((x) => typeof x === 'string') : [],
-    flowGenre: typeof parsed.flowGenre === 'string' && parsed.flowGenre ? parsed.flowGenre : undefined
+    hidden: Array.isArray(parsed.hidden) ? parsed.hidden.filter((x) => typeof x === 'string') : []
   }
   return cache
 }
@@ -49,19 +46,11 @@ export function hidden(): string[] {
   return [...load().hidden]
 }
 
-/* ------------------------------ жанр течения ------------------------------ */
-
-export function flowGenre(): string | undefined {
-  return load().flowGenre
-}
-
-/** `null`/пустая строка — сбросить («всё»). */
-export function setFlowGenre(id?: string | null): void {
-  const next = typeof id === 'string' && id ? id : undefined
-  const current = load()
-  if (current.flowGenre === next) return
-  save({ ...current, flowGenre: next })
-}
+/*
+ * S20: `flowGenre()`/`setFlowGenre()` удалены — жанровое «Течение» не было
+ * подключено (0 вызовов), и функция-обманка только путала. Старые файлы с
+ * полем `flowGenre` читаются нормально: лишнее поле просто игнорируется.
+ */
 
 export function hide(sectionId: string): string[] {
   const id = String(sectionId ?? '')

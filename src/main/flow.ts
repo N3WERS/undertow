@@ -64,9 +64,23 @@ function weightsFor(novelty: number): Record<FlowTier, number> {
   return { hit, recent: Math.max(0, 1 - hit - deep), deep }
 }
 
+/**
+ * S19: доля трек-графа (Up next) в потоке.
+ *
+ * Раньше было жёстко 1: пока есть трек-пулы, `draw()` всегда сначала брал
+ * трек-граф, а artist-пулы (`expand()` — соседи соседей) практически не
+ * достигались. При обычной новизне трек-граф получает 0.6–0.8, остальное —
+ * соседи по артистам, поэтому сетевое расширение снова имеет смысл.
+ */
+function trackShareFor(novelty: number): number {
+  const n = Math.max(0, Math.min(100, novelty)) / 100
+  return 0.6 + n * 0.2
+}
+
 function applyNovelty(s: Session, value: number): void {
   s.novelty = Math.max(0, Math.min(100, Math.round(value)))
   s.tierWeights = weightsFor(s.novelty)
+  s.trackShare = trackShareFor(s.novelty)
   s.shelfChance = 0.02 + (1 - s.novelty / 100) * 0.08
 }
 
@@ -345,7 +359,7 @@ function restoreSession(data: Record<string, unknown>): Session {
     knownDrawn: d.knownDrawn ?? 0,
     newDrawn: d.newDrawn ?? 0,
     novelty: d.novelty ?? PRESET.novelty,
-    trackShare: d.trackShare ?? 1,
+    trackShare: d.trackShare ?? trackShareFor(d.novelty ?? PRESET.novelty),
     tierWeights: d.tierWeights ?? weightsFor(d.novelty ?? PRESET.novelty),
     recentDays: d.recentDays ?? PRESET.recentDays,
     playedAt: d.playedAt ?? {},
@@ -389,8 +403,30 @@ function restoreSession(data: Record<string, unknown>): Session {
   }
 }
 
-function saveSession(): void {
+/**
+ * S10: сохранения «Течения» троттлим. Раньше `saveSession()` вызывался на
+ * каждый listen/feedback/more и писал сотни КБ (пулы, stream, очередь) с
+ * tmp+fsync+`.bak`; `saveTaste()` — до 2000 артистов. На каждый переход трека
+ * это лишняя нагрузка на диск и возможные фризы UI.
+ *
+ * Гарантированный flush: по таймеру (1.2–2 с) и принудительно через
+ * `flushFlowStores()` — зона A может вызвать его на `before-quit`, даже если
+ * не знает о внутренних таймерах.
+ */
+const SESSION_SAVE_DELAY_MS = 1_200
+const TASTE_SAVE_DELAY_MS = 2_000
+const FLOW_STORE_DELAY_MS = 1_500
+
+let sessionTimer: ReturnType<typeof setTimeout> | null = null
+let sessionDirty = false
+let tasteTimer: ReturnType<typeof setTimeout> | null = null
+let tasteDirty = false
+const flowStoreTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const flowStorePending = new Map<string, unknown>()
+
+function saveSessionNow(): void {
   if (!session) return
+  sessionDirty = false
   trimSession(session)
   const data = serializeSession(session)
   data.queue = sessionQueue
@@ -398,6 +434,65 @@ function saveSession(): void {
   // Не блокируем main на каждом пропуске/пополнении: jsonStore сериализует
   // записи по файлу, пишет уникальный tmp, делает fsync и держит `.bak`.
   void writeJson(flowStorePath(SESSION_FILE), data)
+}
+
+function saveSession(): void {
+  if (!session) return
+  sessionDirty = true
+  if (sessionTimer) return
+  sessionTimer = setTimeout(() => {
+    sessionTimer = null
+    if (sessionDirty) saveSessionNow()
+  }, SESSION_SAVE_DELAY_MS)
+}
+
+function saveTasteNow(): void {
+  tasteDirty = false
+  // 4.4: файл вкуса не должен расти бесконечно — обрезаем перед записью.
+  dropNeutral(artistTaste)
+  capStore(artistTaste, ARTIST_LIMIT)
+  capStore(skippedTracks, SKIP_LIMIT)
+  saveFlowStore('flow-taste.json', {
+    tracks: Object.fromEntries(skippedTracks),
+    artists: Object.fromEntries(artistTaste)
+  })
+}
+
+/** Вкус (артисты/пропуски) тоже пишется пачкой, а не на каждое событие. */
+function saveTaste(): void {
+  tasteDirty = true
+  if (tasteTimer) return
+  tasteTimer = setTimeout(() => {
+    tasteTimer = null
+    if (tasteDirty) saveTasteNow()
+  }, TASTE_SAVE_DELAY_MS)
+}
+
+function flushFlowStore(name: string): void {
+  const timer = flowStoreTimers.get(name)
+  if (timer) {
+    clearTimeout(timer)
+    flowStoreTimers.delete(name)
+  }
+  if (!flowStorePending.has(name)) return
+  const data = flowStorePending.get(name)
+  flowStorePending.delete(name)
+  void writeJson(flowStorePath(name), data)
+}
+
+/** Сбрасывает все отложенные записи «Течения» на диск немедленно. */
+export function flushFlowStores(): void {
+  if (sessionTimer) {
+    clearTimeout(sessionTimer)
+    sessionTimer = null
+  }
+  if (sessionDirty) saveSessionNow()
+  if (tasteTimer) {
+    clearTimeout(tasteTimer)
+    tasteTimer = null
+  }
+  if (tasteDirty) saveTasteNow()
+  for (const name of flowStoreTimers.keys()) flushFlowStore(name)
 }
 
 export interface LastFlowInfo {
@@ -478,17 +573,6 @@ function loadFlowStores(): void {
   }
 }
 
-function saveTaste(): void {
-  // 4.4: файл вкуса не должен расти бесконечно — обрезаем перед записью.
-  dropNeutral(artistTaste)
-  capStore(artistTaste, ARTIST_LIMIT)
-  capStore(skippedTracks, SKIP_LIMIT)
-  saveFlowStore('flow-taste.json', {
-    tracks: Object.fromEntries(skippedTracks),
-    artists: Object.fromEntries(artistTaste)
-  })
-}
-
 function isTasteBlocked(track: Track): boolean {
   loadFlowStores()
   return (skippedTracks.get(track.id) ?? 0) >= 2
@@ -500,9 +584,15 @@ function isArtistTasteBlocked(name: string): boolean {
   return (artistTaste.get(flat(name)) ?? 0) <= -8
 }
 
+/** S10: мелкие файлы «Течения» тоже пишем не чаще раза в 1.5 с на файл. */
 function saveFlowStore(name: string, data: unknown): void {
-  // jsonStore: записи по файлу сериализуются, tmp уникальный, есть fsync и `.bak`
-  void writeJson(flowStorePath(name), data)
+  flowStorePending.set(name, data)
+  if (flowStoreTimers.has(name)) return
+  const timer = setTimeout(() => {
+    flowStoreTimers.delete(name)
+    flushFlowStore(name)
+  }, FLOW_STORE_DELAY_MS)
+  flowStoreTimers.set(name, timer)
 }
 
 function isBlocked(name: string): boolean {
@@ -545,9 +635,20 @@ function flat(s: string): string {
     .trim()
 }
 
-/** Ключ трека: название без фитов и скобок, слова по алфавиту. */
+/** Ключ трека по названию: без фитов и скобок, слова по алфавиту. */
 function keyOf(title: string): string {
   return [...new Set(flat(title).split(' ').filter(Boolean))].sort().join(' ')
+}
+
+/**
+ * S9: ключ дедупликации — название + первый артист. Раньше ключ был только по
+ * названию, и две разные песни «Intro»/«Home» разных артистов считались одной:
+ * вторая навсегда выпадала из «Течения».
+ */
+export function trackKey(track: Pick<Track, 'title' | 'artist' | 'artists'>): string {
+  const title = keyOf(track.title)
+  const artist = flat(track.artists?.[0]?.name ?? track.artist ?? '')
+  return `${title}|${artist}`
 }
 
 const artistOf = (t: Track): string =>
@@ -765,7 +866,11 @@ function pickAnchors(
     chosen.some((a) => artistOfTrack(a.track) === artistOfTrack(track))
 
   const add = (track: Track | undefined, role: FlowAnchorRole, strictArtist = false): boolean => {
-    if (!track || !pools.byId.has(track.id)) return false
+    if (!track || !track.id) return false
+    // S2: ручные якоря (контекст запуска: трек/альбом/плейлист) принимаем даже
+    // вне библиотеки — раньше трек не из лайков/истории молча отбрасывался.
+    if (role !== 'manual' && !pools.byId.has(track.id)) return false
+    if (!track.playable) return false
     if (chosen.some((a) => anchorKey(a.track) === anchorKey(track))) return false
     if (strictArtist && artistUsed(track)) return false
     chosen.push({ track, role })
@@ -913,7 +1018,7 @@ function poolsFrom(
     for (const t of shuffled) {
       if (!t.playable || libraryIds.has(t.id) || used.has(t.id) || isTasteBlocked(t)) continue
       if (isDerivative(t.title)) continue
-      const key = keyOf(t.title)
+      const key = trackKey(t)
       if (!key || keys.has(key)) continue
       keys.add(key)
       const tier = tierOf(t, rank.get(t.id) ?? 99)
@@ -1113,7 +1218,7 @@ function draw(s: Session, want: number): Track[] {
     const pick = s.shelf[Math.floor(Math.random() * s.shelf.length)]
     if (pick && !s.used.has(pick.id) && !recentlyPlayed(s, pick)) {
       s.used.add(pick.id)
-      s.keys.add(keyOf(pick.title))
+      s.keys.add(trackKey(pick))
       s.routes.set(pick.id, { seed: 'ваша библиотека', library: true, tier: 'deep' })
       out.splice(Math.max(1, out.length - 4), 0, pick)
       s.sinceLibrary = 0
@@ -1247,25 +1352,102 @@ async function expand(sessionArg: Session | null = session): Promise<boolean> {
 }
 
 /**
+ * S2: заголовок потока. UI передаёт `sourceTitle` (альбом/плейлист/трек, из
+ * которого запустили «Течение»), и заголовок должен это отражать. Ширину
+ * строки ограничиваем, чтобы она не ломала шапку FlowView.
+ */
+export function flowTitle(sourceTitle?: string): string {
+  const clean = (sourceTitle ?? '').replace(/\s+/g, ' ').trim()
+  if (!clean) return 'Течение'
+  const clipped = clean.length > 40 ? `${clean.slice(0, 39).trimEnd()}…` : clean
+  return `Течение: ${clipped}`
+}
+
+export interface StartContext {
+  title: string
+  /** треки контекста (в т.ч. вне библиотеки), ставшие manual-якорями */
+  manualTracks: Track[]
+  /** имена артистов контекста */
+  artistNames: string[]
+  /** артисты контекста, которых нет в локальных данных → в includeSeeds */
+  includeSeeds: string[]
+}
+
+/**
+ * S2: разбор контекста запуска без сети.
+ *
+ * `startTracks` принимаются как manual-якоря, если трек playable — раньше
+ * трек вне лайков/истории молча игнорировался, и «Течение из плейлиста»
+ * фактически запускалось по библиотеке. Для `startArtists`: если артист есть
+ * в данных, его треки становятся якорями; иначе имя уходит в includeSeeds.
+ */
+export function startContext(
+  lib: ReturnType<typeof snapshot>,
+  options: FlowOptions
+): StartContext {
+  const manualTracks: Track[] = []
+  const seen = new Set<string>()
+  const push = (t: Track | undefined): void => {
+    if (!t?.id || !t.playable || seen.has(t.id)) return
+    if (manualTracks.length >= ANCHORS) return
+    seen.add(t.id)
+    manualTracks.push(t)
+  }
+  for (const t of (options.startTracks ?? []).slice(0, ANCHORS)) push(t)
+
+  const artistNames = (options.startArtists ?? [])
+    .map((name) => String(name ?? '').trim())
+    .filter(Boolean)
+    .slice(0, ANCHORS)
+
+  const libTracks = [...lib.likes, ...lib.history]
+  const inData = new Set(libTracks.map((t) => flat(artistOf(t))).filter(Boolean))
+  for (const name of artistNames) {
+    if (!inData.has(flat(name))) continue
+    for (const t of libTracks) {
+      if (flat(artistOf(t)) !== flat(name)) continue
+      push(t)
+      if (manualTracks.length >= ANCHORS) break
+    }
+  }
+
+  return {
+    title: flowTitle(options.sourceTitle),
+    manualTracks,
+    artistNames,
+    includeSeeds: artistNames.filter((name) => !inData.has(flat(name)))
+  }
+}
+
+/**
  * Запуск: библиотека → любимые артисты → соседи → пулы.
- * С `genre` (id корзины) семена ограничены этим жанром.
+ *
+ * S2: контекст запуска (`startArtists`/`startTracks`/`sourceTitle`) теперь
+ * учитывается: артисты контекста становятся artist-семенами, треки — ручными
+ * якорями (даже вне библиотеки), а `sourceTitle` попадает в заголовок потока.
  */
 export async function start(
   options: FlowOptions = {}
 ): Promise<{ title: string; seeds: FlowSeed[]; tracks: Track[] }> {
   loadFlowStores()
   const novelty = Math.max(0, Math.min(100, Math.round(options.novelty ?? PRESET.novelty)))
-  const includeNames = (options.includeSeeds ?? []).map((n) => n.trim()).filter(Boolean)
-  const excludedNames = (options.excludeSeeds ?? []).map((n) => n.trim()).filter(Boolean)
-  const startTracks = (options.startTracks ?? []).filter((t) => t?.id && t.playable)
-
   const lib = snapshot()
+  const ctx = startContext(lib, options)
+  const includeNames = [
+    ...new Set([
+      ...(options.includeSeeds ?? []).map((n) => n.trim()).filter(Boolean),
+      // S2: артисты контекста, которых нет в данных, — тоже включаемые семена
+      ...ctx.includeSeeds
+    ])
+  ]
+  const excludedNames = (options.excludeSeeds ?? []).map((n) => n.trim()).filter(Boolean)
+
   const libraryIds = new Set([...lib.likes, ...lib.history].map((t) => t.id))
   const libraryArtists = new Set(
     [...lib.likes, ...lib.history].map((t) => flat(artistOf(t))).filter(Boolean)
   )
   const excludedKeys = new Set(excludedNames.map(flat))
-  const includedKeys = new Set(includeNames.map(flat))
+  const includedKeys = new Set([...includeNames, ...ctx.artistNames].map(flat))
 
   const passName = (name: string): boolean => {
     const key = flat(name)
@@ -1273,7 +1455,7 @@ export async function start(
     return !excludedKeys.has(key)
   }
 
-  const anchors = pickAnchors(lib, startTracks, passName)
+  const anchors = pickAnchors(lib, ctx.manualTracks, passName)
   if (!anchors.length) {
     throw new Error('В библиотеке мало треков: лайкните несколько, и течение соберётся')
   }
@@ -1310,6 +1492,27 @@ export async function start(
     })
   }
 
+  // S2: артисты контекста — настоящие artist-семена. Если артиста нет в
+  // локальных данных, пробуем найти его на YouTube Music (не больше трёх
+  // параллельных запросов); не нашли — имя осталось в includeSeeds.
+  const ctxSeeds = await mapLimit(ctx.artistNames, 3, async (name) => {
+    const fromLib = [...lib.likes, ...lib.history].find(
+      (t) => flat(artistOf(t)) === flat(name) && t.artistId
+    )
+    if (fromLib?.artistId) {
+      return { id: String(fromLib.artistId), name: artistOf(fromLib) || name, coverUrl: fromLib.coverUrl }
+    }
+    const found = await youtube.musicSearchArtist(name).catch(() => null)
+    return found ? { id: found.id, name: found.name, coverUrl: found.coverUrl } : null
+  })
+  for (const seed of ctxSeeds) {
+    if (!seed) continue
+    const key = flat(seed.name)
+    if (!key || seenSeed.has(key)) continue
+    seenSeed.add(key)
+    anchorSeeds.push({ id: seed.id, name: seed.name, coverUrl: seed.coverUrl, weight: 0 })
+  }
+
   // 4.3: второй круг (expand()) ищет соседей по s.artists, а он был пуст —
   // расширение никогда не срабатывало. Заполняем его артистами семян.
   const seededArtists: { id: string; name: string }[] = []
@@ -1335,7 +1538,8 @@ export async function start(
     sinceLibrary: LIBRARY_GAP,
     cursor: 0,
     novelty,
-    trackShare: 1,
+    // S19: доля трек-графа зависит от новизны (0.6–0.8), а не жёсткая 1.
+    trackShare: trackShareFor(novelty),
     tierWeights: weightsFor(novelty),
     recentDays: PRESET.recentDays,
     playedAt: lib.playedAt,
@@ -1381,7 +1585,12 @@ export async function start(
   }
 
   if (!sess.trackPools.length) {
-    throw new Error('Не удалось найти похожие треки для якорей — попробуйте ещё раз')
+    // S2: контекст мог запускаться не с YouTube-якорем — добираем artist-пулы
+    // по артистам-семенам (expand), иначе поток не из чего собрать.
+    const expanded = await expand(sess).catch(() => false)
+    if (!expanded) {
+      throw new Error('Не удалось найти похожие треки для якорей — попробуйте ещё раз')
+    }
   }
   sess.cursor = Math.floor(Math.random() * Math.max(1, sess.trackPools.length))
   session = sess
@@ -1400,7 +1609,7 @@ export async function start(
   if (tracks.length) lastOpenedArtist = artistOf(tracks[0]).toLowerCase()
   tracks = await youtube.fillYears(tracks, 8).catch(() => tracks)
   saveSession()
-  return { title: 'Течение', seeds: sess.seeds, tracks }
+  return { title: ctx.title, seeds: sess.seeds, tracks }
 }
 
 /** Мягкая ротация: два якоря за пополнение, по кругу ролей. */
@@ -1807,7 +2016,7 @@ export async function feedback(
   const artist = artistOf(track)
   const artistKey = flat(artist)
   s.used.add(track.id)
-  s.keys.add(keyOf(track.title))
+  s.keys.add(trackKey(track))
 
   const bumpTaste = (delta: number): void => {
     if (!artistKey) return
