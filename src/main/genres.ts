@@ -102,7 +102,6 @@ export interface GenreTag {
   id: string
   name: string
 }
-
 interface Entry {
   at: number
   genres: string[]
@@ -262,4 +261,25 @@ export async function forArtist(name: string, yandexId?: string): Promise<GenreT
     saveFile()
   }
   return tagsOf(cache.get(k)?.genres)
+}
+
+/** F2-1: жанры артиста только из кэша, без сети (для запуска потока по жанру). */
+export function cachedTagsOf(name: string): GenreTag[] {
+  loadFile()
+  const entry = cache?.get(key(name))
+  return fresh(entry) ? tagsOf(entry?.genres) : []
+}
+
+/** F2-1: артисты из кэша с указанным жанром (id бакета или название). */
+export function cachedArtistsByGenre(genre: string): string[] {
+  loadFile()
+  if (!cache) return []
+  const bucket = bucketOf(genre) ?? BUCKET_BY_ID.get(genre)?.id ?? null
+  if (!bucket) return []
+  const artists: string[] = []
+  for (const [name, entry] of cache) {
+    if (!fresh(entry)) continue
+    if (entry.genres.includes(bucket)) artists.push(name)
+  }
+  return artists
 }

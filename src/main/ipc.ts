@@ -310,12 +310,16 @@ export function registerIpc(): void {
     return providers.flowPlayed(clean)
   })
   ipcMain.handle('flow:listen', async (_e, action: unknown, track: unknown, playedSeconds: unknown) => {
-    const kind = action === 'completed' || action === 'skipped' ? action : null
+    const kind =
+      action === 'completed' || action === 'skipped' || action === 'partial' ? action : null
     const clean = asTrack(track)
     if (!kind || !clean) invalid('flow:listen: некорректные аргументы')
     return providers.flowListen(kind, clean, Math.max(0, asNumber(playedSeconds, 0, 24 * 3600) ?? 0))
   })
   ipcMain.handle('flow:last', async () => providers.flowLast())
+  ipcMain.handle('flow:report', async (_e, days: unknown) =>
+    providers.flowReport(asInt(days, 1, 90) ?? 7)
+  )
   ipcMain.handle('flow:resume', async () => providers.flowResume())
   ipcMain.handle('flow:queue', async (_e, queue: unknown, index: unknown) =>
     providers.flowQueue(asTracks(queue, 500), asInt(index, 0, 1_000_000) ?? 0)
@@ -412,6 +416,7 @@ export function registerIpc(): void {
     const id = asId(trackId)
     return id ? providers.flowRoute(id) : null
   })
+  ipcMain.handle('flow:routes', async () => providers.flowRouteIds())
   ipcMain.handle('flow:seeds', async () => providers.flowSeeds())
   ipcMain.handle('flow:tracks', async () => providers.flowTracks())
   ipcMain.handle('flow:discoveries', async () => providers.flowDiscoveries())
@@ -591,5 +596,22 @@ function asFlowOptions(value: unknown): FlowOptions | undefined {
   if (startTracks.length) options.startTracks = startTracks
   const sourceTitle = asString(raw.sourceTitle, 300)?.trim()
   if (sourceTitle) options.sourceTitle = sourceTitle
+  // F2-1: контекст из своей музыки.
+  const startPlaylistId = asString(raw.startPlaylistId, 120)?.trim()
+  if (startPlaylistId) options.startPlaylistId = startPlaylistId
+  const startAlbumId = asString(raw.startAlbumId, 200)?.trim()
+  if (startAlbumId) options.startAlbumId = startAlbumId
+  const startGenre = asString(raw.startGenre, 120)?.trim()
+  if (startGenre) options.startGenre = startGenre
+  // F2-4: режим потока.
+  if (
+    raw.mode === 'auto' ||
+    raw.mode === 'calm' ||
+    raw.mode === 'energetic' ||
+    raw.mode === 'discovery' ||
+    raw.mode === 'familiar'
+  ) {
+    options.mode = raw.mode
+  }
   return options
 }

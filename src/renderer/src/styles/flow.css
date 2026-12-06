@@ -4,65 +4,6 @@
   --flow-violet: #8d7cf6;
 }
 
-/* 1. река в шапке: три световых слоя, движение только transform/opacity */
-.flow-river {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -24px;
-  height: 170px;
-  z-index: 0;
-  overflow: hidden;
-  pointer-events: none;
-  opacity: 0.9;
-  mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 88%, transparent 100%);
-  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 88%, transparent 100%);
-}
-
-.flow-river i {
-  position: absolute;
-  left: -12%;
-  width: 124%;
-  border-radius: 50%;
-  filter: blur(18px);
-}
-
-.flow-river i:nth-child(1) {
-  bottom: 14px;
-  height: 88px;
-  background: linear-gradient(90deg, transparent, rgba(55, 214, 207, 0.22), rgba(55, 214, 207, 0.05));
-  opacity: 0.72;
-}
-
-.flow-river i:nth-child(2) {
-  bottom: 46px;
-  height: 92px;
-  background: linear-gradient(90deg, transparent, rgba(141, 124, 246, 0.16), rgba(55, 214, 207, 0.12));
-  opacity: 0.6;
-  animation-delay: -5s;
-  animation-duration: 19s;
-}
-
-.flow-river i:nth-child(3) {
-  bottom: -26px;
-  height: 92px;
-  background: linear-gradient(90deg, transparent, rgba(55, 214, 207, 0.14), rgba(141, 124, 246, 0.14));
-  opacity: 0.5;
-  animation-delay: -9s;
-  animation-duration: 23s;
-}
-
-@keyframes flowRiver {
-  from {
-    transform: translate3d(-2.5%, 0, 0) scaleX(1);
-    opacity: 0.38;
-  }
-  to {
-    transform: translate3d(2.5%, -7px, 0) scaleX(1.05);
-    opacity: 0.78;
-  }
-}
-
 /* 2. маршрут: маленькие аватары вместо сухой строки */
 .flow-why {
   display: flex;
@@ -91,19 +32,6 @@
 .flow-now {
   padding: 18px;
   isolation: isolate;
-}
-
-.flow-now-glow {
-  position: absolute;
-  inset: -34px -16px 36%;
-  z-index: -1;
-  background-position: center;
-  background-size: cover;
-  filter: blur(34px) saturate(1.15);
-  opacity: 0.15;
-  pointer-events: none;
-  mask-image: linear-gradient(180deg, #000, rgba(0, 0, 0, 0.35) 60%, transparent);
-  -webkit-mask-image: linear-gradient(180deg, #000, rgba(0, 0, 0, 0.35) 60%, transparent);
 }
 
 .flow-now-cover {
@@ -157,12 +85,12 @@
   font-size: 9px;
 }
 
-.flow-feedback button:first-child {
+.flow-feedback button.flow-more {
   color: var(--accent);
-  background: rgba(55, 214, 207, 0.07);
+  background: rgba(55, 214, 207, 0.1);
 }
 
-.flow-feedback button:last-child {
+.flow-feedback button.flow-block {
   background: transparent;
 }
 
@@ -587,24 +515,40 @@
 }
 
 /* ==================== Течение: компактные карточки и читаемый текст ===== */
+/*
+ * F0-11: сначала все базовые правила, затем media-запросы. Раньше правило
+ * после @media перебивало адаптив, и на 1024–1180 px карточка «сейчас играет»
+ * держала фиксированные 510 px и ломала сетку.
+ */
 
 .flow-live-block {
-  grid-template-columns: 360px minmax(0, 1fr);
+  grid-template-columns: 510px minmax(0, 1fr);
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .flow-now {
+  display: grid;
+  grid-template-columns: 210px minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  align-content: start;
   padding: 14px;
 }
 
 .flow-now-cover {
+  grid-column: 1;
+  grid-row: 1;
+  width: 210px;
   max-width: 210px;
+  align-self: start;
   border-radius: 13px;
 }
 
 .flow-now-meta {
-  margin-top: 12px;
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  margin-top: 0;
 }
 
 .flow-now-title {
@@ -617,12 +561,58 @@
   margin-top: 12px;
 }
 
+.flow-now-controls {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  align-self: start;
+  margin-top: 14px;
+}
+
+.flow-now-controls .flow-feedback-head {
+  margin-top: 0;
+}
+
+.flow-now-meta .flow-why {
+  margin-top: 14px;
+}
+
+/* карточки одной высоты: без провала в левой */
+.flow-now,
 .flow-next {
+  height: 100%;
+}
+
+.flow-next {
+  min-height: 0;
   padding: 12px 14px 8px;
 }
 
 .flow-next-row {
-  padding: 5px 7px;
+  padding: 3px 7px;
+}
+
+.flow-next-row img,
+.flow-next-img {
+  width: 34px;
+  height: 34px;
+}
+
+.flow-now-bottom {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  margin-top: 7px;
+}
+
+.flow-now-bottom .flow-feedback-note {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.flow-now-bottom .flow-now-toggle {
+  margin-top: 0;
+  flex: none;
 }
 
 /* Пояснения: крупнее и светлее, чтобы читались без напряжения */
@@ -673,28 +663,6 @@
   font-size: 9px;
 }
 
-@media (max-width: 1180px) {
-  .flow-live-block {
-    grid-template-columns: 320px minmax(0, 1fr);
-  }
-
-  .flow-now-cover {
-    max-width: 190px;
-  }
-}
-
-.flow-now-cover {
-  max-width: 170px;
-}
-
-.flow-now-meta {
-  margin-top: 10px;
-}
-
-.flow-now-toggle {
-  margin-top: 10px;
-}
-
 .flow-feedback-head {
   margin-top: 10px;
   color: #91a4b9;
@@ -716,12 +684,6 @@
 
 .flow-idle b {
   font-size: 14px;
-}
-
-@media (max-width: 1180px) {
-  .flow-now-cover {
-    max-width: 160px;
-  }
 }
 
 /* Пояснения в «Течении» — ещё немного светлее */
@@ -747,60 +709,32 @@
   font-size: 11px;
 }
 
-/* Сейчас играет: шире, чтобы play стоял в одной строке с последней подписью */
-.flow-live-block {
-  grid-template-columns: 440px minmax(0, 1fr);
-}
+/* --- адаптив: после базовых правил, от широкого к узкому --- */
 
-.flow-now-bottom {
-  display: flex;
-  align-items: flex-end;
-  gap: 10px;
-  margin-top: 7px;
-}
+@media (max-width: 1280px) {
+  .flow-live-block {
+    grid-template-columns: 440px minmax(0, 1fr);
+  }
 
-.flow-now-bottom .flow-feedback-note {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-}
+  .flow-now {
+    grid-template-columns: 190px minmax(0, 1fr);
+  }
 
-.flow-now-bottom .flow-now-toggle {
-  margin-top: 0;
-  flex: none;
-}
-
-/* «Дальше»: снова 8 треков, карточка подстраивается по высоте */
-.flow-next {
-  min-height: 0;
+  .flow-now-cover {
+    width: 190px;
+    max-width: 190px;
+  }
 }
 
 @media (max-width: 1180px) {
   .flow-live-block {
-    grid-template-columns: 380px minmax(0, 1fr);
+    grid-template-columns: 360px minmax(0, 1fr);
   }
-}
 
-/* Сейчас играет: обложка слева, текст и управление справа */
-.flow-live-block {
-  grid-template-columns: 480px minmax(0, 1fr);
-}
-
-.flow-now {
-  display: grid;
-  grid-template-columns: 170px minmax(0, 1fr);
-  column-gap: 14px;
-  align-items: start;
-}
-
-.flow-now-meta {
-  grid-column: 2;
-  grid-row: 1;
-  margin-top: 0;
-  min-width: 0;
-}
-
-@media (max-width: 1180px) {
+  .flow-now,
+  .flow-next {
+    height: auto;
+  }
 
   .flow-now {
     display: flex;
@@ -810,108 +744,28 @@
 
   .flow-now-cover {
     width: auto;
-    max-width: 150px;
+    max-width: 170px;
     align-self: center;
   }
 
   .flow-now-meta {
     margin-top: 10px;
   }
+
+  .flow-now-controls {
+    margin-top: 12px;
+  }
 }
 
-.flow-live-block {
-  grid-template-columns: 510px minmax(0, 1fr);
-}
-
-/* Управление потоком — отдельной строкой под обложкой и треком */
-.flow-live-block {
-  align-items: stretch;
-  grid-template-columns: 510px minmax(0, 1fr);
-}
-
-.flow-now,
-.flow-next {
-  height: 100%;
-}
-
-.flow-now {
-  grid-template-columns: 170px minmax(0, 1fr);
-  grid-template-rows: auto 1fr;
-  align-content: start;
-}
-
-.flow-now-cover {
-  grid-column: 1;
-  grid-row: 1;
-  width: 170px;
-  max-width: 170px;
-  align-self: start;
-}
-
-.flow-now-meta {
-  grid-column: 2;
-  grid-row: 1;
-  margin-top: 0;
-}
-
-.flow-now-controls {
-  grid-column: 1 / -1;
-  grid-row: 2;
-  align-self: end;
-  margin-top: 12px;
-}
-
-.flow-now-controls .flow-feedback-head {
-  margin-top: 0;
-}
-
-/* Выравниваем высоту карточек и убираем провал в левой */
-.flow-live-block {
-  align-items: stretch;
-}
-
-.flow-now-cover {
-  width: 210px;
-  max-width: 210px;
-}
-
-.flow-now-controls {
-  align-self: start;
-  margin-top: 14px;
-}
-
-.flow-now-meta .flow-why {
-  margin-top: 14px;
-}
-
-.flow-next-row {
-  padding: 3px 7px;
-}
-
-.flow-next-row img,
-.flow-next-img {
-  width: 34px;
-  height: 34px;
-}
-
-@media (max-width: 1180px) {
-  .flow-now,
-  .flow-next {
-    height: auto;
+@media (max-width: 1024px) {
+  .flow-live-block {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .flow-now-cover {
     width: auto;
-    max-width: 170px;
+    max-width: 200px;
   }
-}
-
-.flow-next-row.flow-stop {
-  padding: 3px 7px;
-}
-
-.flow-now {
-  grid-template-columns: 210px minmax(0, 1fr);
 }
 
 /* Шапка «Течения» — компактнее, без лишнего пустого места */
@@ -920,9 +774,14 @@
   padding: 26px 36px 24px;
 }
 
-/* Обе карточки должны жить на одной поверхности: без отдельного свечения */
-.flow-now-glow {
-  display: none;
+/* F0-11: flowHue и flowPulse больше не мёртвые keyframes из widgets.css —
+   заголовок медленно переливается, точка «играет» пульсирует. */
+.flow-title {
+  animation: flowHue 14s ease-in-out infinite alternate;
+}
+
+.flow-page.live .flow-dot {
+  animation: flowPulse 2.6s ease-out infinite;
 }
 
 .flow-page.live .flow-now {
@@ -1883,46 +1742,74 @@
   border-color: rgba(55, 214, 207, 0.25);
 }
 
+/*
+ * F0-10: действия якоря всегда в DOM и всегда видимы (не только на hover) —
+ * это и увеличенная зона нажатия, и понятный порядок табуляции:
+ * сначала тело карточки, затем pin → replace → remove.
+ */
 .flow-anchor-actions {
-  position: absolute;
-  top: 3px;
-  right: 3px;
   display: flex;
-  gap: 2px;
-  opacity: 0;
-  transition: opacity 0.14s;
-}
-
-.flow-anchor:hover .flow-anchor-actions,
-.flow-anchor:focus-within .flow-anchor-actions,
-.flow-anchor.pinned .flow-anchor-actions {
-  opacity: 1;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 0 6px 6px;
 }
 
 .flow-anchor-actions button {
   display: grid;
-  width: 18px;
-  height: 18px;
-  padding: 0;
   place-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 5px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 7px;
   background: rgba(8, 13, 19, 0.9);
   color: var(--text-mute);
-  font-size: 11px;
+  font-size: 13px;
   line-height: 1;
   cursor: pointer;
+  transition:
+    color 0.14s ease,
+    border-color 0.14s ease,
+    background 0.14s ease;
 }
 
 .flow-anchor-actions button:hover,
 .flow-anchor-actions button.on {
   border-color: rgba(55, 214, 207, 0.4);
   color: #9debe5;
+  background: rgba(55, 214, 207, 0.08);
+}
+
+.flow-anchor-actions button[aria-pressed='true'] {
+  border-color: rgba(55, 214, 207, 0.45);
+  color: #9debe5;
 }
 
 .flow-anchor-actions button:last-child:hover {
   border-color: rgba(255, 138, 138, 0.4);
   color: #ffb3b3;
+}
+
+/* Клавиатурный фокус виден на всех интерактивных элементах якоря */
+.flow-anchor-main:focus-visible,
+.flow-anchor-actions button:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.65);
+  outline-offset: 2px;
+}
+
+/* Бейдж «дал N треков» — из anchorYield, виден на карточке, а не только в title */
+.flow-anchor-text .flow-anchor-yield {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(55, 214, 207, 0.1);
+  color: #8ce9e2;
+  font-size: 8px;
+  font-style: normal;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
 }
 
 .flow-route-hop {
@@ -1979,10 +1866,7 @@
   margin-top: 10px;
 }
 
-.flow-anchor:hover .flow-anchor-role,
-.flow-anchor.pinned .flow-anchor-role {
-  opacity: 0;
-}
+/* F0-10: роль якоря больше не прячется на hover — она часть смысла карточки. */
 
 .flow-taste-reset {
   display: flex;
@@ -2093,6 +1977,108 @@
   letter-spacing: 0.03em;
 }
 
+/* ==================== Течение: ошибки, скелетоны и мелочи ================== */
+
+/* Баннер ошибки info/start: видно, что случилось, и есть чем повторить. */
+.flow-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 0 0 18px;
+  padding: 10px 14px;
+  border: 1px solid rgba(255, 138, 138, 0.32);
+  border-radius: 12px;
+  background: rgba(255, 138, 138, 0.07);
+  color: #ffc9c9;
+  font-size: 11.5px;
+}
+
+.flow-error-banner button {
+  flex: none;
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid rgba(255, 138, 138, 0.45);
+  border-radius: 8px;
+  background: rgba(255, 138, 138, 0.12);
+  color: #ffd7d7;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.flow-error-banner button:hover {
+  background: rgba(255, 138, 138, 0.2);
+}
+
+.flow-error-banner button:focus-visible {
+  outline: 2px solid rgba(255, 138, 138, 0.6);
+  outline-offset: 2px;
+}
+
+/* Почему закончился прошлый поток — без ложного «ещё не запущено». */
+.flow-idle-note {
+  margin: 8px 0 0;
+  color: #ffd0b8;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* Скелетоны: якоря и «сейчас играет», пока info/очередь не пришли. */
+@keyframes flow-skeleton-shimmer {
+  from {
+    background-position: 160% 0;
+  }
+  to {
+    background-position: -60% 0;
+  }
+}
+
+.flow-skeleton {
+  border-radius: 8px;
+  background-image: linear-gradient(
+    100deg,
+    rgba(255, 255, 255, 0.035) 20%,
+    rgba(255, 255, 255, 0.085) 42%,
+    rgba(255, 255, 255, 0.035) 64%
+  );
+  background-size: 220% 100%;
+  background-color: rgba(255, 255, 255, 0.03);
+  animation: flow-skeleton-shimmer 1.5s ease-in-out infinite;
+}
+
+.flow-anchor-skeleton {
+  height: 82px;
+  border-radius: 10px;
+}
+
+.flow-skeleton-row {
+  height: 34px;
+  margin: 4px 0;
+  border-radius: 7px;
+}
+
+.flow-skeleton-cover {
+  width: 210px;
+  max-width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 13px;
+}
+
+.flow-skeleton-line {
+  width: 82%;
+  height: 12px;
+  margin: 9px 0;
+}
+
+.flow-skeleton-line.short {
+  width: 42%;
+}
+
+.flow-skeleton-line.narrow {
+  width: 58%;
+}
+
 /* Свёрнутое/скрытое окно не тратит кадры на декоративные анимации. */
 html.app-hidden *,
 html.app-hidden *::before,
@@ -2105,20 +2091,1365 @@ html.app-hidden *::after {
   transition: none;
 }
 
+/* ==================== F1-6: объяснимость 2.0 ============================ */
+
+/* Источник и цепочка стоят друг под другом, а не в одну строку */
+.flow-why {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+/* Строка «почему этот трек» и цепочка seed → via → anchor */
+.flow-why-source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.flow-why-chain {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.07);
+}
+
+.flow-chain-arrow {
+  color: rgba(154, 171, 192, 0.55);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.flow-chain-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 190px;
+  padding: 2px 7px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.035);
+  color: #b7c7d9;
+  font: inherit;
+  font-size: 9.5px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flow-chain-chip.seed {
+  border-color: rgba(94, 234, 212, 0.24);
+  color: #9df5ed;
+}
+
+.flow-chain-chip.via {
+  color: #c3cbdc;
+}
+
+.flow-chain-chip.anchor {
+  border-color: rgba(181, 169, 255, 0.3);
+  color: #cfc7ff;
+}
+
+.flow-chain-chip.static {
+  cursor: default;
+}
+
+button.flow-chain-chip {
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+button.flow-chain-chip:hover {
+  border-color: rgba(94, 234, 212, 0.45);
+  background: rgba(94, 234, 212, 0.08);
+}
+
+button.flow-chain-chip:focus-visible {
+  outline: 2px solid rgba(94, 234, 212, 0.6);
+  outline-offset: 1px;
+}
+
+/* Клик по якорю в цепочке: прокрутили и на пару секунд подсветили карточку */
+.flow-anchor.focused {
+  border-color: rgba(94, 234, 212, 0.62);
+  background: rgba(94, 234, 212, 0.09);
+  animation: flowAnchorFlash 1.3s ease-in-out 1;
+}
+
+@keyframes flowAnchorFlash {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(94, 234, 212, 0);
+  }
+  45% {
+    box-shadow: 0 0 0 4px rgba(94, 234, 212, 0.3);
+  }
+}
+
+/* F0-12: подпись возраста прошлого течения под кнопкой «Продолжить» */
+.flow-resume-age {
+  display: block;
+  margin-top: 6px;
+  color: #a6b8cb;
+  font-size: 10.5px;
+}
+
+.flow-idle-stale {
+  color: #ffd0b8;
+}
+
 /* U-20: системная настройка «меньше движения» — гасим декоративные слои Течения */
 @media (prefers-reduced-motion: reduce) {
-  .flow-river i,
+  .flow-title,
+  .flow-page.live .flow-dot,
+  .flow-skeleton,
   .flow-page .fade-up,
-  .flow-topo .topo-drift {
+  .flow-anchor.focused {
     animation: none !important;
   }
+}
+
+/* ==================== F2-4: режимы потока ==================== */
+
+.flow-modes {
+  margin: 10px 0 4px;
+  padding: 12px 14px 12px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: rgba(7, 12, 18, 0.38);
+}
+
+.flow-modes-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 9px;
+}
+
+.flow-modes-head b {
+  color: var(--text);
+  font-size: 11.5px;
+}
+
+.flow-modes-lead {
+  color: var(--text-dim);
+  font-size: 10.5px;
+}
+
+.flow-mode-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.flow-mode-chip {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease,
+    color 0.14s ease;
+}
+
+.flow-mode-chip:hover {
+  border-color: rgba(55, 214, 207, 0.35);
+  color: var(--text);
+}
+
+.flow-mode-chip.on {
+  border-color: rgba(55, 214, 207, 0.5);
+  background: rgba(55, 214, 207, 0.1);
+  color: #9debe5;
+}
+
+.flow-mode-chip:focus-visible,
+.flow-genre-chip:focus-visible,
+.flow-genres-toggle:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.6);
+  outline-offset: 2px;
+}
+
+.flow-modes-note {
+  margin: 8px 0 0;
+  color: #ffd9a8;
+  font-size: 10.5px;
+}
+
+/* ==================== F2-1: течение по жанру ==================== */
+
+.flow-genres {
+  margin: 8px 0 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.flow-genres-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.flow-genres-head > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.flow-genres-head b {
+  color: var(--text);
+  font-size: 11px;
+}
+
+.flow-genres-head span {
+  color: var(--text-dim);
+  font-size: 9.5px;
+  line-height: 1.35;
+}
+
+.flow-genres-toggle {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(7, 12, 18, 0.45);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.flow-genres-toggle:hover {
+  border-color: rgba(55, 214, 207, 0.35);
+  color: var(--text);
+}
+
+.flow-genre-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 11px;
+}
+
+.flow-genre-chip {
+  min-height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease,
+    color 0.14s ease;
+}
+
+.flow-genre-chip:hover:not(:disabled) {
+  border-color: rgba(55, 214, 207, 0.4);
+  background: rgba(55, 214, 207, 0.08);
+  color: #9debe5;
+}
+
+.flow-genre-chip:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Кнопки «Течение из плейлиста/альбома» — заметнее обычных ghost-кнопок. */
+.flow-from-btn {
+  border-color: rgba(55, 214, 207, 0.3) !important;
+  color: #9debe5 !important;
+}
+
+/* ==================== F2-2: отчёт «Течение за неделю» ==================== */
+
+/* Числа недели: крупные цифры, мелкая подпись — как в шапке Течения. */
+.flow-report-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  gap: 12px 18px;
+  padding: 14px 0 4px;
+  border-top: 1px solid var(--line);
+}
+
+.flow-report-stats > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.flow-report-stats b {
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+.flow-report-stats i {
+  color: var(--text-mute);
+  font-size: 10px;
+  font-style: normal;
+  letter-spacing: 0.02em;
+}
+
+.flow-report-chart,
+.flow-report-outcomes,
+.flow-report-discoveries {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.flow-report-chart-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.flow-report-chart-head b {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.flow-report-chart-head span {
+  color: var(--text-mute);
+  font-size: 10px;
+}
+
+.flow-report-day {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr) 56px;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 0;
+}
+
+.flow-report-day-label {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--text-mute);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-report-day-label em {
+  color: var(--accent);
+  font-size: 8.5px;
+  font-style: normal;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.flow-report-day.today .flow-report-day-label {
+  color: var(--text);
+}
+
+.flow-report-day-track {
+  display: block;
+  height: 8px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.05);
+  overflow: hidden;
+}
+
+.flow-report-day-track i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, rgba(55, 214, 207, 0.85), rgba(141, 124, 246, 0.85));
+  transition: width 0.25s ease;
+}
+
+.flow-report-day-value {
+  color: var(--text-dim);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.flow-report-outcomes-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.flow-report-outcomes-head b {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.flow-report-outcomes-head span {
+  color: var(--text-mute);
+  font-size: 10px;
+}
+
+.flow-report-outcome-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 10px;
+}
+
+.flow-report-outcome-grid > span {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.flow-report-outcome-grid b {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-report-outcome-grid i {
+  color: var(--text-mute);
+  font-size: 10px;
+  font-style: normal;
+}
+
+/* Топ открытий: обложка + имя, шесть штук в строку с переносом. */
+.flow-report-discovery-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+
+.flow-report-discovery {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 200px;
+  padding: 4px 12px 4px 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.flow-report-discovery-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  overflow: hidden;
+  border-radius: 50%;
+  background: rgba(55, 214, 207, 0.12);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.flow-report-discovery-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.flow-report-discovery-name {
+  overflow: hidden;
+  color: var(--text-dim);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Состояния отчёта: загрузка, ошибка, пусто. */
+.flow-report-skeleton {
+  padding: 16px 0 4px;
+  border-top: 1px solid var(--line);
+}
+
+.flow-report-skeleton-line {
+  display: block;
+  height: 13px;
+  margin-bottom: 9px;
+}
+
+.flow-report-skeleton-line.short {
+  width: 45%;
+}
+
+.flow-report-skeleton-text {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-mute);
+  font-size: 11px;
+}
+
+.flow-report-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--line);
+  color: #ffb3b3;
+  font-size: 12px;
+}
+
+.flow-report-error button {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 0 11px;
+  border: 1px solid rgba(255, 138, 138, 0.4);
+  border-radius: 8px;
+  background: rgba(255, 138, 138, 0.08);
+  color: #ffb3b3;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.flow-report-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px 0 4px;
+  border-top: 1px solid var(--line);
+}
+
+.flow-report-empty b {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.flow-report-empty span {
+  color: var(--text-mute);
+  font-size: 11px;
+}
+
+@media (max-width: 720px) {
+  .flow-report-day {
+    grid-template-columns: 64px minmax(0, 1fr) 48px;
+    gap: 8px;
+  }
+
+  .flow-modes-head,
+  .flow-report-chart-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+}
+
+/* ==================== V-2: визуальная полировка «Течения» ================= */
+/*
+ * Финальный слой экрана view === 'flow':
+ *  1) шапка — глубокий фон, сияния, тополинии под маской и лёгкое зерно;
+ *  2) «сейчас играет» — устойчивая grid-сетка: обложка не может наехать
+ *     на текст ни на одной ширине (minmax(0, …), min-width: 0, wrap);
+ *  3) настройки потока — карточка с двухколоночной сеткой блоков.
+ *
+ * Правила лежат после адаптива выше: при равной специфичности выигрывают они,
+ * поэтому старые точечные правки больше не «перебивают» вёрстку.
+ */
+
+/* ---------- 1. Шапка: фон, аврора, борозды, сетка, эквалайзер и зерно ---------- */
+
+.flow-hero {
+  position: relative;
+  isolation: isolate;
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  background:
+    radial-gradient(120% 140% at 92% 0%, rgba(141, 124, 246, 0.16), transparent 58%),
+    radial-gradient(90% 130% at 8% 112%, rgba(55, 214, 207, 0.1), transparent 64%),
+    linear-gradient(154deg, #0c1620 0%, #091017 46%, #060b11 100%);
+  box-shadow:
+    0 26px 64px rgba(0, 0, 0, 0.44),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    inset 0 0 0 1px rgba(55, 214, 207, 0.035),
+    inset 0 -64px 120px rgba(0, 0, 0, 0.3);
+}
+
+/* Виньетка слева: текст остаётся читаемым поверх яркой авроры справа. */
+.flow-hero::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    linear-gradient(
+      90deg,
+      rgba(6, 10, 16, 0.97) 0%,
+      rgba(6, 10, 16, 0.92) 24%,
+      rgba(6, 10, 16, 0.66) 46%,
+      rgba(6, 10, 16, 0.26) 66%,
+      rgba(6, 10, 16, 0.04) 84%,
+      transparent 96%
+    ),
+    linear-gradient(0deg, rgba(6, 10, 16, 0.6) 0%, transparent 42%);
+}
+
+/* Лёгкое зерно поверх фона: убирает «пластиковую» заливку градиентов. */
+.flow-hero::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0.06;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23g)'/%3E%3C/svg%3E");
+  background-size: 160px 160px;
+}
+
+/* Шапка на узких окнах: поля меньше, текст не упирается в край. */
+@media (max-width: 1180px) {
+  .flow-hero {
+    padding: 24px 28px 22px;
+  }
+}
+
+@media (max-width: 1024px) {
+  .flow-hero {
+    padding: 22px 22px 20px;
+  }
+
+  .flow-hero-text {
+    max-width: 100%;
+  }
+
+}
+
+/* ---------- 2. «Сейчас играет»: обложка и текст не пересекаются ---------- */
+
+.flow-page .flow-now {
+  display: grid;
+  grid-template-columns: minmax(0, 210px) minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  align-content: start;
+  align-items: start;
+  gap: 16px;
+  padding: 16px;
+  min-width: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(120% 150% at 0% 0%, rgba(55, 214, 207, 0.07), transparent 55%),
+    linear-gradient(180deg, #0a1119, #070b11);
+  box-shadow:
+    0 18px 42px rgba(0, 0, 0, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    inset 0 0 0 1px rgba(55, 214, 207, 0.03);
+}
+
+/* В живом потоке карточка светится чуть сильнее — но подсветка остаётся. */
+.flow-page.live .flow-now {
+  box-shadow:
+    0 20px 48px rgba(0, 0, 0, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    inset 0 0 0 1px rgba(55, 214, 207, 0.04);
+}
+
+/* Обложка живёт в своей grid-колонке и физически не может вылезти за карточку. */
+.flow-page .flow-now > .flow-now-cover,
+.flow-page .flow-now > .flow-skeleton-cover {
+  grid-column: 1;
+  grid-row: 1;
+  align-self: start;
+  width: 100%;
+  max-width: 210px;
+  min-width: 0;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--surface-2);
+  box-shadow:
+    0 18px 38px rgba(0, 0, 0, 0.48),
+    0 0 0 1px rgba(55, 214, 207, 0.05);
+}
+
+.flow-page .flow-now > .flow-now-meta {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 0;
+  overflow: hidden;
+}
+
+/* Длинные названия переносятся по словам и не расширяют колонку. */
+.flow-page .flow-now-title,
+.flow-page .flow-now-artist {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.flow-page .flow-now-artist {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: normal;
+}
+
+/* Цепочка «почему трек здесь»: только flex-wrap, без absolute и без вылетов. */
+.flow-page .flow-now .flow-why,
+.flow-page .flow-now .flow-why-source,
+.flow-page .flow-now .flow-why-chain {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.flow-page .flow-now .flow-why-source,
+.flow-page .flow-now .flow-why-chain {
+  flex-wrap: wrap;
+}
+
+.flow-page .flow-now .flow-why-chain {
+  overflow: hidden;
+}
+
+.flow-page .flow-now .flow-chain-chip {
+  max-width: min(190px, 100%);
+}
+
+.flow-page .flow-now .flow-route-track {
+  max-width: min(230px, 100%);
+}
+
+/* Управление — отдельный ряд на всю ширину карточки. */
+.flow-page .flow-now > .flow-now-controls {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  align-self: start;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.flow-page .flow-now .flow-now-controls .flow-feedback,
+.flow-page .flow-now .flow-now-controls .flow-now-bottom {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Промежуточные ширины: обложка уменьшается, а не сжимает текст до нуля. */
+@media (max-width: 1280px) {
+  .flow-page .flow-now {
+    grid-template-columns: minmax(0, 170px) minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 1180px) {
+  .flow-page .flow-now {
+    grid-template-columns: minmax(0, 142px) minmax(0, 1fr);
+    gap: 14px;
+  }
+}
+
+@media (max-width: 1024px) {
+  .flow-page .flow-now {
+    grid-template-columns: minmax(0, 180px) minmax(0, 1fr);
+    gap: 16px;
+  }
+}
+
+/* Одна колонка: обложка сверху, текст и управление под ней. */
+@media (max-width: 640px) {
+  .flow-page .flow-now {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .flow-page .flow-now > .flow-now-cover,
+  .flow-page .flow-now > .flow-skeleton-cover {
+    grid-column: 1;
+    grid-row: auto;
+    justify-self: start;
+    max-width: 200px;
+  }
+
+  .flow-page .flow-now > .flow-now-meta {
+    grid-column: 1;
+    grid-row: auto;
+  }
+
+  .flow-page .flow-now > .flow-now-controls {
+    grid-column: 1;
+    grid-row: auto;
+  }
+}
+
+/* ---------- 3. Настройки потока: карточка с сеткой блоков ---------- */
+
+.flow-page .flow-setup {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 18px 20px 20px;
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  border-radius: 18px;
+  background:
+    radial-gradient(90% 130% at 0% 0%, rgba(55, 214, 207, 0.055), transparent 56%),
+    radial-gradient(80% 120% at 100% 0%, rgba(141, 124, 246, 0.06), transparent 58%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.02), rgba(255, 255, 255, 0.006)),
+    linear-gradient(180deg, #0a1119, #070c12);
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.045);
+}
+
+.flow-page .flow-setup-head {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.flow-page .flow-setup.collapsed {
+  padding-bottom: 16px;
+}
+
+.flow-page .flow-setup.collapsed > .flow-setup-head {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.flow-page .flow-setup-titles {
+  min-width: 0;
+}
+
+.flow-page .flow-setup-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+}
+
+.flow-page .flow-setup-head p {
+  margin: 4px 0 0;
+  color: #a6b8cb;
+  font-size: 12px;
+}
+
+/* Свёрнутое состояние: короткая сводка вместо длинного списка. */
+.flow-setup-summary {
+  display: inline-block;
+  max-width: 100%;
+  margin-top: 8px;
+  padding: 2px 9px;
+  overflow: hidden;
+  border: 1px solid rgba(55, 214, 207, 0.22);
+  border-radius: 999px;
+  background: rgba(55, 214, 207, 0.07);
+  color: #9debe5;
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flow-page .flow-setup-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 13px;
+  border: 1px solid rgba(55, 214, 207, 0.28);
+  border-radius: 999px;
+  background: rgba(55, 214, 207, 0.07);
+  color: #9debe5;
+  font: inherit;
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.flow-page .flow-setup-toggle:hover {
+  border-color: rgba(55, 214, 207, 0.5);
+  background: rgba(55, 214, 207, 0.12);
+  box-shadow: 0 0 0 3px rgba(55, 214, 207, 0.06);
+}
+
+.flow-page .flow-setup-toggle:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.6);
+  outline-offset: 2px;
+}
+
+.flow-setup.open .flow-setup-toggle::after {
+  content: '\2191';
+}
+
+.flow-setup.collapsed .flow-setup-toggle::after {
+  content: '\2193';
+}
+
+/* Внутренние блоки — карточки с тонкой рамкой и общей сеткой отступов. */
+.flow-page .flow-setup > .flow-novelty,
+.flow-page .flow-setup > .flow-modes,
+.flow-page .flow-setup > .flow-genres,
+.flow-page .flow-setup > .flow-taste-reset {
+  margin: 0;
+  padding: 14px;
+  min-width: 0;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.028), rgba(255, 255, 255, 0.008));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  transition: border-color 0.15s ease;
+}
+
+.flow-page .flow-setup > .flow-novelty:hover,
+.flow-page .flow-setup > .flow-modes:hover,
+.flow-page .flow-setup > .flow-genres:hover,
+.flow-page .flow-setup > .flow-taste-reset:hover {
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.flow-page .flow-setup.collapsed > .flow-novelty,
+.flow-page .flow-setup.collapsed > .flow-modes,
+.flow-page .flow-setup.collapsed > .flow-genres,
+.flow-page .flow-setup.collapsed > .flow-taste-reset {
+  display: none;
+}
+
+/* --- Новизна: подписи, значение и аккуратный слайдер --- */
+
+.flow-page .flow-setup .flow-novelty-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.flow-page .flow-setup .flow-novelty-head b {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 580;
+}
+
+.flow-page .flow-setup .flow-novelty-head span {
+  color: var(--text-mute);
+  font-size: 10px;
+}
+
+.flow-page .flow-setup .flow-novelty-meter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.flow-page .flow-setup .flow-novelty-meter input[type='range'] {
+  flex: 1;
+  min-width: 0;
+}
+
+.flow-page .flow-setup .flow-novelty-value {
+  flex: none;
+  min-width: 30px;
+  padding: 1px 7px;
+  border: 1px solid rgba(55, 214, 207, 0.22);
+  border-radius: 6px;
+  background: rgba(55, 214, 207, 0.08);
+  color: #b8f7f2;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.flow-page .flow-novelty input[type='range'] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 18px;
+  margin: 2px 0 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.flow-page .flow-novelty input[type='range']::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 99px;
+  background: linear-gradient(90deg, rgba(55, 214, 207, 0.85), rgba(141, 124, 246, 0.85));
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.flow-page .flow-novelty input[type='range']::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -5px;
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #f0fffe, #37d6cf 58%, #1ea9a3);
+  box-shadow:
+    0 0 0 4px rgba(55, 214, 207, 0.14),
+    0 4px 10px rgba(0, 0, 0, 0.45);
+  transition: box-shadow 0.15s ease;
+}
+
+.flow-page .flow-novelty input[type='range']:hover::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 6px rgba(55, 214, 207, 0.18),
+    0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
+.flow-page .flow-novelty input[type='range']:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.55);
+  outline-offset: 4px;
+  border-radius: 99px;
+}
+
+.flow-page .flow-setup .flow-novelty-labels {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  color: var(--text-mute);
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+}
+
+/* --- Режим: чипы с градиентной заливкой активного --- */
+
+.flow-page .flow-setup .flow-modes-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-bottom: 10px;
+}
+
+.flow-page .flow-setup .flow-modes-head b {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 580;
+}
+
+.flow-page .flow-setup .flow-modes-lead {
+  color: var(--text-mute);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.flow-page .flow-setup .flow-mode-chips {
+  gap: 6px;
+}
+
+.flow-page .flow-setup .flow-mode-chip {
+  min-height: 28px;
+  padding: 0 11px;
+  border-color: rgba(255, 255, 255, 0.075);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-dim);
+  font-size: 10.5px;
+}
+
+.flow-page .flow-setup .flow-mode-chip:hover {
+  border-color: rgba(55, 214, 207, 0.35);
+  background: rgba(55, 214, 207, 0.06);
+  color: var(--text);
+}
+
+.flow-page .flow-setup .flow-mode-chip.on {
+  border-color: rgba(55, 214, 207, 0.55);
+  background: linear-gradient(180deg, rgba(55, 214, 207, 0.22), rgba(55, 214, 207, 0.09));
+  color: #c6fbf7;
+  box-shadow:
+    0 6px 16px rgba(55, 214, 207, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.flow-page .flow-setup .flow-mode-chip:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.6);
+  outline-offset: 2px;
+}
+
+.flow-page .flow-setup .flow-modes-note {
+  margin: 8px 0 0;
+  color: #ffd9a8;
+  font-size: 10px;
+}
+
+/* --- Жанр: сворачиваемый список чипов --- */
+
+.flow-page .flow-setup .flow-genres-head {
+  gap: 12px;
+}
+
+.flow-page .flow-setup .flow-genres-head b {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 580;
+}
+
+.flow-page .flow-setup .flow-genres-head span {
+  color: var(--text-mute);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.flow-page .flow-setup .flow-genres-toggle {
+  min-height: 27px;
+  padding: 0 10px;
+  border-color: rgba(255, 255, 255, 0.09);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-dim);
+  font-size: 10px;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.flow-page .flow-setup .flow-genres-toggle:hover {
+  border-color: rgba(55, 214, 207, 0.38);
+  background: rgba(55, 214, 207, 0.07);
+  color: #9debe5;
+}
+
+.flow-page .flow-setup .flow-genres-toggle:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.6);
+  outline-offset: 2px;
+}
+
+.flow-page .flow-setup .flow-genre-chips {
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.flow-page .flow-setup .flow-genre-chip {
+  min-height: 25px;
+  padding: 0 10px;
+  border-color: rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.018);
+  color: var(--text-dim);
+  font-size: 10px;
+}
+
+.flow-page .flow-setup .flow-genre-chip:hover:not(:disabled) {
+  border-color: rgba(55, 214, 207, 0.4);
+  background: rgba(55, 214, 207, 0.08);
+  color: #9debe5;
+}
+
+.flow-page .flow-setup .flow-genre-chip:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.6);
+  outline-offset: 2px;
+}
+
+/* --- Вкусы и данные: danger-кнопка сброса --- */
+
+.flow-page .flow-setup > .flow-taste-reset {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.flow-page .flow-setup > .flow-taste-reset > div {
+  gap: 3px;
+}
+
+.flow-page .flow-setup > .flow-taste-reset b {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 580;
+}
+
+.flow-page .flow-setup > .flow-taste-reset span {
+  color: var(--text-mute);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.flow-page .flow-setup > .flow-taste-reset button {
+  align-self: flex-start;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid rgba(255, 138, 138, 0.3);
+  border-radius: 9px;
+  background: rgba(255, 138, 138, 0.07);
+  color: #ffb3b3;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.flow-page .flow-setup > .flow-taste-reset button:hover {
+  border-color: rgba(255, 138, 138, 0.55);
+  background: rgba(255, 138, 138, 0.13);
+  color: #ffd0d0;
+}
+
+.flow-page .flow-setup > .flow-taste-reset button.confirm {
+  border-color: rgba(255, 138, 138, 0.6);
+  background: rgba(255, 138, 138, 0.16);
+  color: #ffd7d7;
+}
+
+.flow-page .flow-setup > .flow-taste-reset button:focus-visible {
+  outline: 2px solid rgba(255, 138, 138, 0.55);
+  outline-offset: 2px;
+}
+
+/* Узкие окна: настройки в одну колонку, заголовок — столбиком. */
+@media (max-width: 900px) {
+  .flow-page .flow-setup {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 16px;
+  }
+}
+
+@media (max-width: 640px) {
+  .flow-page .flow-setup-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+}
+
+/* «Меньше движения»: убираем даже мягкие переходы декоративных элементов. */
+@media (prefers-reduced-motion: reduce) {
+  .flow-page .flow-setup-toggle,
+  .flow-page .flow-setup > .flow-taste-reset button,
+  .flow-page .flow-novelty input[type='range']::-webkit-slider-thumb {
+    transition: none;
+  }
+}
+
+/* ==================== Течение: фон шапки ================================== */
+/*
+ * Возвращённый вариант: глубокий градиент и зерно остаются в базовых правилах
+ * .flow-hero, а поверх — приглушённые тополинии и мягкая «река» из полос.
+ */
+.flow-river {
+  position: absolute;
+  left: -6%;
+  right: -6%;
+  bottom: -30px;
+  height: 240px;
+  z-index: 0;
+  pointer-events: none;
+  filter: blur(24px);
+  opacity: 0.72;
+}
+
+.flow-river i {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 92px;
+  border-radius: 50%;
+  filter: blur(18px);
+  animation: flowRiver 21s ease-in-out infinite alternate;
+  will-change: transform, opacity;
+}
+
+.flow-river i:nth-child(1) {
+  bottom: 14px;
+  height: 88px;
+  background: linear-gradient(90deg, transparent, rgba(55, 214, 207, 0.22), rgba(55, 214, 207, 0.05));
+  opacity: 0.72;
+}
+
+.flow-river i:nth-child(2) {
+  bottom: 46px;
+  background: linear-gradient(90deg, transparent, rgba(141, 124, 246, 0.16), rgba(55, 214, 207, 0.12));
+  opacity: 0.6;
+  animation-delay: -5s;
+  animation-duration: 19s;
+}
+
+.flow-river i:nth-child(3) {
+  bottom: -26px;
+  background: linear-gradient(90deg, transparent, rgba(55, 214, 207, 0.14), rgba(141, 124, 246, 0.14));
+  opacity: 0.5;
+  animation-delay: -9s;
+  animation-duration: 23s;
+}
+
+@keyframes flowRiver {
+  from {
+    transform: translate3d(-2.5%, 0, 0) scaleX(1);
+    opacity: 0.38;
+  }
+  to {
+    transform: translate3d(2.5%, -7px, 0) scaleX(1.05);
+    opacity: 0.8;
+  }
+}
+
+/* Тополинии в шапке приглушены: текст и кнопки остаются главными. */
+.flow-hero .flow-topo {
+  opacity: 0.34;
+}
+
+.flow-hero .flow-topo.is-on {
+  opacity: 0.6;
+}
+
+@media (max-width: 1024px) {
+  .flow-hero .flow-topo {
+    opacity: 0.28;
+  }
+
+  .flow-hero .flow-topo.is-on {
+    opacity: 0.5;
+  }
+
   .flow-river {
-    opacity: 0.35;
+    opacity: 0.55;
   }
-  .flow-topo .topo-drift {
-    transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-river i {
+    animation: none !important;
   }
-  .flow-topo .topo-shimmer {
-    display: none;
+
+  .flow-river {
+    opacity: 0.4;
   }
 }

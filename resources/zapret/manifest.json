@@ -8,9 +8,9 @@
     "bin/quic_initial_www_google_com.bin": "f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a",
     "bin/tls_clienthello_www_google_com.bin": "936c2bee4cfb80aa3c426b2dcbcc834b3fbcd1adb17172959dc569c73a14275c",
     "bin/winws.exe": "affb4f69d2ea302a7abccd5325d81826e140ddae014f1e070bc4a6c0dd555188",
-    "UndertowDpiService.exe": "aa24bef22eea15b3e3df65d4f440af087f0a66afe08a1be37137a2e4a66a10a9"
+    "UndertowDpiService.exe": "88e70d3ba8df6424f26c9e92decb68f4c91467c0f346983d7939148a6681fcc3"
   },
   "additionalFiles": {
-    "bin/UndertowSmtcService.exe": "ce3e25c27360871ed2a004be98a43e1eaa03e2f7dc3ac0142781782b96fb691b"
+    "bin/UndertowSmtcService.exe": "0abe220b906c9619f6b29288d228d9cdca0681fbc8739cb5130141c4e7ed13b0"
   }
 }

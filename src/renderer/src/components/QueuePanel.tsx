@@ -17,6 +17,8 @@ interface Props {
   shuffled: boolean
   repeat: RepeatMode
   playing: boolean
+  /** id треков, которые выдало текущее «Течение» — для бейджа в строке (F1-5). */
+  flowIds: ReadonlySet<string>
   onClose: () => void
   onPlay: (at: number) => void
   onMove: (from: number, to: number) => void
@@ -42,6 +44,7 @@ export default function QueuePanel({
   shuffled,
   repeat,
   playing,
+  flowIds,
   onClose,
   onPlay,
   onMove,
@@ -262,6 +265,12 @@ export default function QueuePanel({
                         </span>
                       ) : null}
                       <span className="queue-name-text">{t.title}</span>
+                      {flowIds.has(t.id) ? (
+                        <span className="queue-flow-badge" title="Трек из Течения">
+                          <IconWave width={9} height={9} />
+                          Течение
+                        </span>
+                      ) : null}
                     </span>
                     <span className="queue-artist">
                       {t.artist}

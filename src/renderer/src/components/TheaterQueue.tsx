@@ -7,6 +7,8 @@ interface Props {
   queue: Track[]
   index: number
   playing: boolean
+  /** id треков, которые выдало текущее «Течение» — для бейджа в строке (F1-5). */
+  flowIds: ReadonlySet<string>
   onPlay: (at: number) => void
   onMove: (from: number, to: number) => void
   onRemove: (at: number) => void
@@ -21,7 +23,7 @@ const OVERSCAN = 6
  * Список виртуализирован: радио и «Течение» дозаправляют очередь бесконечно,
  * и рисовать её целиком в театре так же дорого, как в QueuePanel.
  */
-export default memo(function TheaterQueue({ queue, index, playing, onPlay, onMove, onRemove }: Props) {
+export default memo(function TheaterQueue({ queue, index, playing, flowIds, onPlay, onMove, onRemove }: Props) {
   const [dragFrom, setDragFrom] = useState<number | null>(null)
   const [overAt, setOverAt] = useState<number | null>(null)
   const [rowH, setRowH] = useState(FALLBACK_ROW_H)
@@ -148,6 +150,12 @@ export default memo(function TheaterQueue({ queue, index, playing, onPlay, onMov
                     </span>
                   ) : null}
                   <span className="tp-qname-text">{t.title}</span>
+                  {flowIds.has(t.id) ? (
+                    <span className="tp-flow-badge" title="Трек из Течения">
+                      <IconWave width={9} height={9} />
+                      Течение
+                    </span>
+                  ) : null}
                 </span>
                 <span className="tp-qartist">
                   {t.artist}

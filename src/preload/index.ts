@@ -100,9 +100,10 @@ const api = {
   flowSeed: (action: 'include' | 'exclude', name: string) =>
     ipcRenderer.invoke('flow:seed', action, name),
   flowPlayed: (track: unknown) => ipcRenderer.invoke('flow:played', track),
-  flowListen: (action: 'completed' | 'skipped', track: unknown, playedSeconds: number) =>
+  flowListen: (action: 'completed' | 'skipped' | 'partial', track: unknown, playedSeconds: number) =>
     ipcRenderer.invoke('flow:listen', action, track, playedSeconds),
   flowLast: () => ipcRenderer.invoke('flow:last'),
+  flowReport: (days?: number) => ipcRenderer.invoke('flow:report', days),
   flowResume: () => ipcRenderer.invoke('flow:resume'),
   flowQueue: (queue: unknown, index: number) => ipcRenderer.invoke('flow:queue', queue, index),
   flowAnchor: (action: 'pin' | 'replace' | 'remove', id: string) =>
@@ -126,6 +127,7 @@ const api = {
   flowMore: () => ipcRenderer.invoke('flow:more'),
   flowInfo: () => ipcRenderer.invoke('flow:info'),
   flowRoute: (trackId: string) => ipcRenderer.invoke('flow:route', trackId),
+  flowRouteIds: () => ipcRenderer.invoke('flow:routes'),
   flowSeeds: () => ipcRenderer.invoke('flow:seeds'),
   flowTracks: () => ipcRenderer.invoke('flow:tracks'),
   flowDiscoveries: () => ipcRenderer.invoke('flow:discoveries'),

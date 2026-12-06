@@ -43,6 +43,8 @@ interface Props {
   queue: Track[]
   queueIndex: number
   queueShuffled: boolean
+  /** id треков Течения — бейджи в theater-очереди (F1-5). */
+  flowIds: ReadonlySet<string>
   onQueuePlay: (at: number) => void
   onQueueMove: (from: number, to: number) => void
   onQueueRemove: (at: number) => void
@@ -282,6 +284,7 @@ export default function NowPlaying(p: Props) {
             queue={p.queue}
             queueIndex={p.queueIndex}
             queueShuffled={p.queueShuffled}
+            flowIds={p.flowIds}
             playing={p.playing}
             onClose={closePanel}
             onSeek={p.onSeek}

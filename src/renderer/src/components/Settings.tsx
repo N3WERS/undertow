@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { DpiStatus, ProviderState, UpdateState } from '../../../shared/types'
+import FlowReportPanel from './FlowReportPanel'
 import { APP_AUTHOR, APP_VERSION } from '../version'
 import {
   bandLabel,
@@ -404,6 +405,9 @@ export default function Settings({
           </p>
         </div>
       </section>
+
+      {/* F2-2/F2-6: локальный недельный отчёт «Течения» — сразу после звука. */}
+      <FlowReportPanel />
 
       <section id="settings-updates" ref={updatesRef} className="panel surface-hero surface-deep">
         <div className="panel-head">

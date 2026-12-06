@@ -6,6 +6,19 @@ import { snapshot } from './library'
 import { artistWeights } from './browse'
 import * as youtube from './providers/youtube'
 import { LruCache } from '../shared/lru'
+import { random, randomInt } from '../shared/rng'
+import { applyModeWeights, contextNovelty, FLOW_MODES, longSessionWeights, normalizeMode } from './flow-context'
+import { cachedArtistsByGenre } from './genres'
+import * as playlists from './playlists'
+import * as savedAlbums from './savedAlbums'
+import { gatherFlowSources, type FlowSourcePool } from './flow-sources'
+import {
+  flushMetrics,
+  recordListen,
+  recordSession,
+  recordStart,
+  report as metricsReport
+} from './flow-metrics'
 
 /**
  * «Течение» — бесконечный поток рекомендаций по библиотеке.
@@ -37,18 +50,43 @@ const ROTATE_COUNT = 2
 const RELATED_TTL = 6 * 60 * 60_000
 
 export type FlowFeedback = 'more' | 'less' | 'skipArtist'
-export type FlowTier = 'hit' | 'recent' | 'deep'
-export type FlowAnchorRole = 'like' | 'top' | 'middle' | 'history' | 'unexpected' | 'manual'
 
-export interface FlowAnchor {
-  track: Track
-  role: FlowAnchorRole
-  /** закреплён вручную — не участвует в ротации */
-  pinned?: boolean
-}
+/**
+ * F0-14: типы «Течения» живут в `shared/types.ts` — единый источник истины для
+ * main и renderer. Здесь только импорт для кода и реэкспорт, чтобы не ломать
+ * старые импорты вида `import type { FlowOptions } from './flow'`.
+ */
+import type {
+  FlowAnchor,
+  FlowAnchorRole,
+  FlowInfo,
+  FlowMode,
+  FlowOptions,
+  FlowReport,
+  FlowRoute,
+  FlowSeed,
+  FlowStats,
+  FlowTier,
+  LastFlowInfo
+} from '../shared/types'
+export type {
+  FlowAnchor,
+  FlowAnchorRole,
+  FlowInfo,
+  FlowMode,
+  FlowOptions,
+  FlowReport,
+  FlowRoute,
+  FlowSeed,
+  FlowStats,
+  FlowTier,
+  LastFlowInfo
+} from '../shared/types'
 
 const MAX_STREAM = 700
 const MAX_ROUTES = 1200
+/** F0-12: сессия старше недели уже не «продолжение» — её не предлагаем. */
+const RESUME_MAX_AGE = 7 * 86_400_000
 
 const PRESET = {
   novelty: 40,
@@ -57,7 +95,7 @@ const PRESET = {
 }
 
 /** Новизна 0 — больше знакомого, 100 — больше нового. */
-function weightsFor(novelty: number): Record<FlowTier, number> {
+export function weightsFor(novelty: number): Record<FlowTier, number> {
   const n = Math.max(0, Math.min(100, novelty)) / 100
   const deep = 0.12 + n * 0.28
   const hit = 0.52 - n * 0.3
@@ -72,71 +110,28 @@ function weightsFor(novelty: number): Record<FlowTier, number> {
  * достигались. При обычной новизне трек-граф получает 0.6–0.8, остальное —
  * соседи по артистам, поэтому сетевое расширение снова имеет смысл.
  */
-function trackShareFor(novelty: number): number {
+export function trackShareFor(novelty: number): number {
   const n = Math.max(0, Math.min(100, novelty)) / 100
   return 0.6 + n * 0.2
 }
 
 function applyNovelty(s: Session, value: number): void {
   s.novelty = Math.max(0, Math.min(100, Math.round(value)))
-  s.tierWeights = weightsFor(s.novelty)
+  s.tierWeights = applyModeWeights(weightsFor(s.novelty), s.mode)
   s.trackShare = trackShareFor(s.novelty)
-  s.shelfChance = 0.02 + (1 - s.novelty / 100) * 0.08
+  const shelf = 0.02 + (1 - s.novelty / 100) * 0.08
+  s.shelfChance = Math.min(0.2, shelf * (FLOW_MODES[s.mode].shelfScale ?? 1))
 }
 
-export interface FlowRoute {
-  /** артист-семя, от которого пришёл трек */
-  seed: string
-  /** сосед, через которого он попал в поток */
-  via?: string
-  /** трек уже был в библиотеке */
-  library?: boolean
-  /** трек-якорь, если рекомендация пришла из Up next */
-  anchor?: string
-  /** 1 — прямо от якоря, 2 — второй шаг по трек-графу */
-  hop?: number
-  /** id якоря, если рекомендация пришла из Up next */
-  anchorId?: string
-  tier?: FlowTier
-}
-
-export interface FlowStats {
-  tracks: number
-  seconds: number
-  newArtists: number
-  started: number
-  completed: number
-  skipped: number
-}
-
-export interface FlowOptions {
-  novelty?: number
-  includeSeeds?: string[]
-  excludeSeeds?: string[]
-  /** начать поток от этих артистов (трек, альбом, плейлист) */
-  startArtists?: string[]
-  /** треки, от которых запущен поток: они становятся ручными якорями */
-  startTracks?: Track[]
-  /** подпись источника для заголовка */
-  sourceTitle?: string
-}
-
-export interface FlowSeed {
-  id?: string
-  name: string
-  coverUrl?: string
-  weight?: number
-}
-
-export interface FlowInfo {
-  active: boolean
-  seeds: FlowSeed[]
-  novelty: number
-  anchors: FlowAnchor[]
-  routes: Record<string, FlowRoute>
-  stats: FlowStats
-  anchorYield: Record<string, number>
-  secondHops: number
+/**
+ * F0-3/F0-15: через сколько треков снова можно вставить «свой» трек.
+ *
+ * Вынесено отдельной чистой функцией, чтобы тест мог проверить частоту:
+ * при `shelfChance` 0.068 (обычная новизна) интервал ≈ 15 треков, а не
+ * «каждый батч» как было с `random < chance * len`.
+ */
+export function shelfTargetGap(shelfChance: number): number {
+  return Math.max(LIBRARY_GAP, Math.round(1 / Math.max(0.005, shelfChance)))
 }
 
 interface Pool {
@@ -148,9 +143,11 @@ interface Pool {
   source: 'artist' | 'track'
   anchor?: Track
   buckets: Record<FlowTier, Track[]>
+  /** F1-3: пул из локальной подборки/плейлиста/новинок, а не из графа */
+  extra?: boolean
 }
 
-interface Session {
+export interface Session {
   seeds: FlowSeed[]
   anchors: FlowAnchor[]
   used: Set<string>
@@ -158,7 +155,13 @@ interface Session {
   keys: Set<string>
   pools: Pool[]
   /** артисты, чьи соседи ещё не подключены (для второго круга) */
-  artists: { id: string; name: string }[]
+  artists: { id: string; name: string; depth?: number }[]
+  /** F1-2: докуда раскрыт artist-граф (0 — семена, 1 — соседи, 2 — глубже) */
+  artistDepth: Map<string, number>
+  /** с какого артиста продолжать раскрытие графа */
+  artistsCursor: number
+  /** F1-7: длительности последних треков — баланс коротких и длинных */
+  recentDurations: number[]
   known: Set<string>
   libraryIds: Set<string>
   /** нормализованные имена артистов, которые есть в библиотеке */
@@ -201,10 +204,16 @@ interface Session {
   longStreak: number
   /** сколько пополнений подряд дали мало треков */
   stagnantRefills: number
+  /** F1-8: сколько было пополнений — чтобы не дёргать дорогое расширение графа */
+  refills: number
   /** сколько раз сработал второй шаг */
   secondHops: number
   /** вероятность вставки своего трека */
   shelfChance: number
+  /** F2-4: режим потока и ограничения по длительности треков */
+  mode: FlowMode
+  durationMin: number
+  durationMax: number
   /** аварийно разрешить глубину, если другие категории закончились */
   deepRelief: boolean
   /** треки, для которых уже запрашивали второй шаг трек-графа */
@@ -237,6 +246,7 @@ interface Session {
     started: number
     completed: number
     skipped: number
+    partial: number
   }
 }
 
@@ -255,12 +265,40 @@ interface Discovery {
 }
 
 let storeLoaded = false
+/**
+ * Вкус трека: не голый счётчик пропусков, а оценка (дослушал — плюс, рано
+ * выключил — минус). Порог бана низкий, а оценка затухает со временем, поэтому
+ * «не понравился 2 раза» — это не пожизненный запрет (F0-1/F0-5).
+ */
+export interface TasteEntry {
+  score: number
+  at: number
+}
+
+/** Ниже этого трек не ставим. 2 ранних скипа подряд ≈ −2.4. */
+export const TRACK_BLOCK_SCORE = -1.6
+/** Ниже этого артист не попадает в поток. */
+export const ARTIST_BLOCK_SCORE = -8
+/** Оценки затухают: через месяц старый бан перестаёт действовать. */
+export const TASTE_DECAY_PER_DAY = 0.98
+const TASTE_MAX = 30
+
 let blockedArtists = new Set<string>()
 let discoveriesMap = new Map<string, Discovery>()
-/** id трека → сколько раз его пропустили; 2+ — больше не ставим. */
-let skippedTracks = new Map<string, number>()
+/** id трека → оценка прослушиваний (см. TasteEntry). */
+let trackTaste = new Map<string, TasteEntry>()
 /** имя артиста → накопленный вкус: чаще/реже. */
-let artistTaste = new Map<string, number>()
+let artistTaste = new Map<string, TasteEntry>()
+
+/**
+ * F0-4: память прослушанного между сессиями. Раньше `used/keys` жили только
+ * в текущей сессии, и после перезапуска «Течение» могло выдать вчерашний трек.
+ * Храним только время последнего прослушивания и не блокируем навсегда.
+ */
+const HEARD_TTL = 14 * 86_400_000
+const HEARD_HARD_TTL = 30 * 86_400_000
+const HEARD_LIMIT = 2000
+let heardAt = new Map<string, number>()
 
 function flowStorePath(name: string): string {
   return path.join(app.getPath('userData'), name)
@@ -268,7 +306,7 @@ function flowStorePath(name: string): string {
 
 const SESSION_FILE = 'flow-session.json'
 
-interface PersistedFlow {
+export interface PersistedFlow {
   v: 1
   at: number
   s: Record<string, unknown>
@@ -276,7 +314,7 @@ interface PersistedFlow {
   index?: number
 }
 
-function serializeSession(s: Session): PersistedFlow {
+export function serializeSession(s: Session): PersistedFlow {
   return {
     v: 1,
     at: Date.now(),
@@ -287,6 +325,9 @@ function serializeSession(s: Session): PersistedFlow {
       keys: [...s.keys],
       pools: s.pools,
       artists: s.artists,
+      artistDepth: [...s.artistDepth],
+      artistsCursor: s.artistsCursor,
+      recentDurations: s.recentDurations,
       known: [...s.known],
       libraryIds: [...s.libraryIds],
       libraryArtists: [...s.libraryArtists],
@@ -312,8 +353,12 @@ function serializeSession(s: Session): PersistedFlow {
       eraRecent: s.eraRecent,
       longStreak: s.longStreak,
       stagnantRefills: s.stagnantRefills,
+      refills: s.refills,
       secondHops: s.secondHops,
       shelfChance: s.shelfChance,
+      mode: s.mode,
+      durationMin: s.durationMin,
+      durationMax: s.durationMax,
       deepRelief: s.deepRelief,
       secondHopSeeds: [...s.secondHopSeeds],
       sourceDrawn: s.sourceDrawn,
@@ -335,13 +380,14 @@ function serializeSession(s: Session): PersistedFlow {
         knownArtists: [...s.stats.knownArtists],
         started: s.stats.started,
         completed: s.stats.completed,
-        skipped: s.stats.skipped
+        skipped: s.stats.skipped,
+        partial: s.stats.partial
       }
     }
   }
 }
 
-function restoreSession(data: Record<string, unknown>): Session {
+export function restoreSession(data: Record<string, unknown>): Session {
   const d = data as Partial<Session> & Record<string, unknown>
   return {
     seeds: d.seeds ?? [],
@@ -350,6 +396,9 @@ function restoreSession(data: Record<string, unknown>): Session {
     keys: new Set(d.keys ?? []),
     pools: d.pools ?? [],
     artists: d.artists ?? [],
+    artistDepth: new Map(d.artistDepth ?? []),
+    artistsCursor: d.artistsCursor ?? 0,
+    recentDurations: d.recentDurations ?? [],
     known: new Set(d.known ?? []),
     libraryIds: new Set(d.libraryIds ?? []),
     libraryArtists: new Set(d.libraryArtists ?? []),
@@ -375,8 +424,12 @@ function restoreSession(data: Record<string, unknown>): Session {
     eraRecent: d.eraRecent ?? [],
     longStreak: d.longStreak ?? 0,
     stagnantRefills: d.stagnantRefills ?? 0,
+    refills: d.refills ?? 0,
     secondHops: d.secondHops ?? 0,
     shelfChance: d.shelfChance ?? 0.05,
+    mode: normalizeMode(d.mode),
+    durationMin: d.durationMin ?? 0,
+    durationMax: d.durationMax ?? 0,
     deepRelief: false,
     secondHopSeeds: new Set(d.secondHopSeeds ?? []),
     sourceDrawn: d.sourceDrawn ?? { artist: 0, track: 0 },
@@ -398,7 +451,8 @@ function restoreSession(data: Record<string, unknown>): Session {
       knownArtists: new Set(d.stats?.knownArtists ?? []),
       started: d.stats?.started ?? 0,
       completed: d.stats?.completed ?? 0,
-      skipped: d.stats?.skipped ?? 0
+      skipped: d.stats?.skipped ?? 0,
+      partial: d.stats?.partial ?? 0
     }
   }
 }
@@ -413,7 +467,7 @@ function restoreSession(data: Record<string, unknown>): Session {
  * `flushFlowStores()` — зона A может вызвать его на `before-quit`, даже если
  * не знает о внутренних таймерах.
  */
-const SESSION_SAVE_DELAY_MS = 1_200
+const SESSION_SAVE_DELAY_MS = 4_000
 const TASTE_SAVE_DELAY_MS = 2_000
 const FLOW_STORE_DELAY_MS = 1_500
 
@@ -429,8 +483,18 @@ function saveSessionNow(): void {
   sessionDirty = false
   trimSession(session)
   const data = serializeSession(session)
-  data.queue = sessionQueue
+  data.queue = sessionQueue.slice(0, 500)
   data.index = sessionIndex
+  // F1-9: в файл сессии пишем только то, что нужно для «продолжить», а не всю
+  // историю: 700 треков и 1200 маршрутов давали запись сотнями КБ каждые 1.2 с.
+  const persisted = data.s as { stream?: Track[]; routes?: [string, FlowRoute][] }
+  if (Array.isArray(persisted.stream) && persisted.stream.length > 200) {
+    persisted.stream = persisted.stream.slice(-200)
+  }
+  if (Array.isArray(persisted.routes) && persisted.routes.length > 200) {
+    const keep = new Set((persisted.stream ?? []).map((track) => track.id))
+    persisted.routes = persisted.routes.filter(([id]) => keep.has(id))
+  }
   // Не блокируем main на каждом пропуске/пополнении: jsonStore сериализует
   // записи по файлу, пишет уникальный tmp, делает fsync и держит `.bak`.
   void writeJson(flowStorePath(SESSION_FILE), data)
@@ -449,11 +513,13 @@ function saveSession(): void {
 function saveTasteNow(): void {
   tasteDirty = false
   // 4.4: файл вкуса не должен расти бесконечно — обрезаем перед записью.
-  dropNeutral(artistTaste)
+  dropWeakTaste(artistTaste)
+  dropWeakTaste(trackTaste)
   capStore(artistTaste, ARTIST_LIMIT)
-  capStore(skippedTracks, SKIP_LIMIT)
+  capStore(trackTaste, SKIP_LIMIT)
   saveFlowStore('flow-taste.json', {
-    tracks: Object.fromEntries(skippedTracks),
+    v: 2,
+    tracks: Object.fromEntries(trackTaste),
     artists: Object.fromEntries(artistTaste)
   })
 }
@@ -493,12 +559,7 @@ export function flushFlowStores(): void {
   }
   if (tasteDirty) saveTasteNow()
   for (const name of flowStoreTimers.keys()) flushFlowStore(name)
-}
-
-export interface LastFlowInfo {
-  available: boolean
-  tracks: number
-  savedAt: number
+  flushMetrics()
 }
 
 function readSession(): PersistedFlow | null {
@@ -515,23 +576,33 @@ function readSession(): PersistedFlow | null {
 
 export function lastFlow(): LastFlowInfo {
   if (session) {
-    return { available: session.stream.length > 0, tracks: session.stream.length, savedAt: Date.now() }
+    return {
+      available: session.stream.length > 0,
+      tracks: session.stream.length,
+      savedAt: Date.now(),
+      stale: false
+    }
   }
   const parsed = readSession()
   const stream = parsed?.s.stream
   if (!parsed || !Array.isArray(stream)) {
-    return { available: false, tracks: 0, savedAt: 0 }
+    return { available: false, tracks: 0, savedAt: 0, stale: false }
   }
+  const savedAt = Number(parsed.at) || 0
   return {
     available: stream.length > 0,
     tracks: stream.length,
-    savedAt: parsed.at
+    savedAt,
+    stale: Date.now() - savedAt > RESUME_MAX_AGE
   }
 }
 
 export function resume(): { tracks: Track[]; info: FlowInfo; queue: Track[]; index: number } {
   const parsed = readSession()
-  if (!parsed) throw new Error('Прошлое течение не найдено')
+  if (!parsed) throw new Error('Прошлого потока нет — запустите новый.')
+  if (Date.now() - (Number(parsed.at) || 0) > RESUME_MAX_AGE) {
+    throw new Error('Прошлый поток уже старый — запустите новый.')
+  }
   session = restoreSession(parsed.s)
   sessionQueue = Array.isArray(parsed.queue) ? parsed.queue : []
   sessionIndex = Math.max(0, Math.min(sessionQueue.length - 1, Number(parsed.index) || 0))
@@ -559,29 +630,118 @@ function loadFlowStores(): void {
       if (item?.name) discoveriesMap.set(flat(item.name), item)
     }
   }
-  const taste = readJson<{ tracks?: Record<string, number>; artists?: Record<string, number> }>(
-    flowStorePath('flow-taste.json'),
-    { fallback: {} }
-  )
-  skippedTracks = new Map()
+  const taste = readJson<unknown>(flowStorePath('flow-taste.json'), { fallback: {} })
+  trackTaste = new Map()
   artistTaste = new Map()
-  for (const [id, count] of Object.entries(taste.value?.tracks ?? {})) {
-    if (typeof count === 'number' && count > 0) skippedTracks.set(id, count)
+  const now = Date.now()
+  const value = (taste.value ?? {}) as {
+    v?: number
+    tracks?: Record<string, unknown>
+    artists?: Record<string, unknown>
   }
-  for (const [name, score] of Object.entries(taste.value?.artists ?? {})) {
-    if (typeof score === 'number' && Math.abs(score) > 0.01) artistTaste.set(flat(name), score)
+  if (value.v === 2) {
+    for (const [id, raw] of Object.entries(value.tracks ?? {})) {
+      const entry = asTasteEntry(raw, now)
+      if (entry) trackTaste.set(id, entry)
+    }
+    for (const [name, raw] of Object.entries(value.artists ?? {})) {
+      const entry = asTasteEntry(raw, now)
+      if (entry) artistTaste.set(flat(name), entry)
+    }
+  } else {
+    // Миграция v1: счётчики пропусков и числовые вкусы артистов.
+    for (const [id, raw] of Object.entries(value.tracks ?? {})) {
+      if (typeof raw === 'number' && raw > 0) trackTaste.set(id, { score: -raw, at: now })
+    }
+    for (const [name, raw] of Object.entries(value.artists ?? {})) {
+      if (typeof raw === 'number' && Math.abs(raw) > 0.01) {
+        artistTaste.set(flat(name), { score: raw, at: now })
+      }
+    }
   }
+  // Старые баны не должны жить вечно (F0-5): оценка затухает со временем.
+  decayTaste(trackTaste)
+  decayTaste(artistTaste)
+  loadHeard()
+}
+
+/** F0-4: загрузка памяти прослушанного (id → время последнего прослушивания). */
+function loadHeard(): void {
+  const raw = readJson<unknown>(flowStorePath('flow-heard.json'), { fallback: {} })
+  heardAt = new Map()
+  const now = Date.now()
+  const value = (raw.value ?? {}) as { tracks?: Record<string, unknown> }
+  for (const [id, at] of Object.entries(value.tracks ?? {})) {
+    if (typeof at !== 'number' || !Number.isFinite(at)) continue
+    if (now - at > HEARD_HARD_TTL) continue
+    heardAt.set(id, at)
+  }
+}
+
+/** Недавно (≤14 дней) уже играл в потоке — второй раз не ставим. */
+function heardRecently(track: Pick<Track, 'id'>): boolean {
+  loadFlowStores()
+  const at = heardAt.get(track.id)
+  return at !== undefined && Date.now() - at < HEARD_TTL
+}
+
+function rememberHeard(track: Track): void {
+  if (!track?.id) return
+  heardAt.delete(track.id)
+  heardAt.set(track.id, Date.now())
+  if (heardAt.size > HEARD_LIMIT) {
+    for (const id of heardAt.keys()) {
+      heardAt.delete(id)
+      if (heardAt.size <= HEARD_LIMIT) break
+    }
+  }
+  saveFlowStore('flow-heard.json', { v: 1, tracks: Object.fromEntries(heardAt) })
+}
+
+export function asTasteEntry(value: unknown, now: number): TasteEntry | null {
+  if (!value || typeof value !== 'object') return null
+  const entry = value as Partial<TasteEntry>
+  const score = typeof entry.score === 'number' && Number.isFinite(entry.score) ? entry.score : null
+  if (score === null || Math.abs(score) < 0.01) return null
+  const at = typeof entry.at === 'number' && Number.isFinite(entry.at) && entry.at > 0 ? entry.at : now
+  return { score, at }
+}
+
+/** Загруженные оценки «стареют»: через месяц старый бан почти не действует. */
+export function decayTaste(map: Map<string, TasteEntry>, now = Date.now()): void {
+  for (const [key, entry] of map) {
+    const days = Math.max(0, (now - entry.at) / 86_400_000)
+    const score = entry.score * Math.pow(TASTE_DECAY_PER_DAY, days)
+    if (Math.abs(score) < 0.1) map.delete(key)
+    else map.set(key, { score, at: now })
+  }
+}
+
+export function tasteOf(map: Map<string, TasteEntry>, key: string): number {
+  return map.get(key)?.score ?? 0
+}
+
+/** Изменяет оценку и запоминает время: затухание считается от последнего события. */
+export function applyTaste(map: Map<string, TasteEntry>, key: string, delta: number, now = Date.now()): void {
+  if (!key || !Number.isFinite(delta) || !delta) return
+  const prev = map.get(key)?.score ?? 0
+  const score = Math.max(-TASTE_MAX, Math.min(TASTE_MAX, prev + delta))
+  if (Math.abs(score) < 0.01) {
+    map.delete(key)
+    return
+  }
+  map.set(key, { score, at: now })
 }
 
 function isTasteBlocked(track: Track): boolean {
   loadFlowStores()
-  return (skippedTracks.get(track.id) ?? 0) >= 2
+  return tasteOf(trackTaste, track.id) <= TRACK_BLOCK_SCORE
 }
 
 /** Слишком часто пропускаемый артист перестаёт попадать в поток. */
 function isArtistTasteBlocked(name: string): boolean {
   loadFlowStores()
-  return (artistTaste.get(flat(name)) ?? 0) <= -8
+  return tasteOf(artistTaste, flat(name)) <= ARTIST_BLOCK_SCORE
 }
 
 /** S10: мелкие файлы «Течения» тоже пишем не чаще раза в 1.5 с на файл. */
@@ -656,7 +816,7 @@ const artistOf = (t: Track): string =>
 
 function shuffle<T>(list: T[]): T[] {
   for (let i = list.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1))
+    const j = randomInt(i + 1)
     ;[list[i], list[j]] = [list[j], list[i]]
   }
   return list
@@ -716,7 +876,8 @@ function tierOrder(s: Session): FlowTier[] {
     .filter((tier) => tier !== 'deep' || !deepBlocked(s))
     .map((tier) => ({
       tier,
-      gap: s.tierWeights[tier] - (total ? s.tierDrawn[tier] / total : 0)
+      // F1-4: длинная сессия сама уходит в глубину.
+      gap: longSessionWeights(s.tierWeights, total)[tier] - (total ? s.tierDrawn[tier] / total : 0)
     }))
     .sort((a, b) => b.gap - a.gap)
     .map((x) => x.tier)
@@ -1045,25 +1206,36 @@ function takeTrack(pool: Pool, track: Track): void {
 }
 
 function trackAllowed(s: Session, pool: Pool, track: Track, lastArtist: string, lastAlbum: string): boolean {
-  if (!track.playable || s.used.has(track.id) || isTasteBlocked(track)) return false
+  if (!track.playable || s.used.has(track.id) || isTasteBlocked(track) || heardRecently(track)) {
+    return false
+  }
   if (recentlyPlayed(s, track)) return false
   if (isDerivative(track.title)) return false
   const artist = flat(artistOf(track))
+  // F0-6: артист, которого пользователь явно включил (контекст запуска,
+  // includeSeeds, «больше такого»), не должен упираться в обычные лимиты.
+  const included = Boolean(artist) && s.included.has(artist)
   if (isArtistTasteBlocked(artistOf(track))) return false
   // Жанровый фильтр работает не только для якорей, но и для каждого кандидата.
   if (!keepArtist(s, artistOf(track))) return false
-  if (artist && (s.artistCounts.get(artist) ?? 0) >= 3) return false
+  if (artist && (s.artistCounts.get(artist) ?? 0) >= (included ? 5 : 3)) return false
   if (artist && artist === lastArtist) return false
   // После двух треков артист должен отдохнуть несколько позиций.
   const totalDrawn = s.tierDrawn.hit + s.tierDrawn.recent + s.tierDrawn.deep
   const lastAt = s.artistLastAt.get(artist)
-  if (artist && lastAt !== undefined && totalDrawn - lastAt < 4 && (s.artistCounts.get(artist) ?? 0) >= 2) {
+  if (
+    !included &&
+    artist &&
+    lastAt !== undefined &&
+    totalDrawn - lastAt < 4 &&
+    (s.artistCounts.get(artist) ?? 0) >= 2
+  ) {
     return false
   }
   const album = flat(track.album ?? '')
   if (album && album === lastAlbum && s.albumCounts.get(album)) return false
   if (album && (s.albumCounts.get(album) ?? 0) >= 2) return false
-  if (pool.source === 'artist' && pool.buckets.hit.some((t) => t.id === track.id)) {
+  if (!included && pool.source === 'artist' && pool.buckets.hit.some((t) => t.id === track.id)) {
     if ((s.hitCounts.get(artist) ?? 0) >= 2) return false
   }
   const year = Number(track.year)
@@ -1072,7 +1244,19 @@ function trackAllowed(s: Session, pool: Pool, track: Track, lastArtist: string, 
     const sameEra = s.eraRecent.filter((x) => x === era).length
     if (s.eraRecent.length >= 20 && sameEra >= Math.ceil(s.eraRecent.length * 0.7)) return false
   }
-  if ((track.durationSec ?? 0) > 360 && s.longStreak >= 2) return false
+  // F1-7: держим не только «два длинных подряд», но и долю длинных и
+  // коротких треков в скользящем окне — поток не залипает на одном темпе.
+  const durationSec = track.durationSec ?? 0
+  // F2-4: режим может ограничивать длительность (спокойное/энергичное).
+  if (durationSec > 0 && s.durationMax > 0 && durationSec > s.durationMax) return false
+  if (durationSec > 0 && s.durationMin > 0 && durationSec < s.durationMin) return false
+  if (durationSec > 0 && s.recentDurations.length >= 5) {
+    const longs = s.recentDurations.filter((d) => d > 360).length
+    const shorts = s.recentDurations.filter((d) => d > 0 && d < 180).length
+    if (durationSec > 360 && longs / s.recentDurations.length >= 0.6) return false
+    if (durationSec < 180 && shorts / s.recentDurations.length >= 0.6) return false
+  }
+  if (durationSec > 360 && s.longStreak >= 2) return false
   return true
 }
 
@@ -1103,6 +1287,113 @@ function chooseFromPool(
 }
 
 /**
+ * F0-3: кандидат из «полки» (свои треки библиотеки) с теми же ограничениями,
+ * что у обычной выдачи: не повторять артиста/альбом подряд и не «выжигать» их.
+ */
+function pickFromShelf(s: Session, out: Track[]): Track | null {
+  if (!s.shelf.length) return null
+  const lastArtist = out.length ? flat(artistOf(out[out.length - 1])) : ''
+  const lastAlbum = out.length ? flat(out[out.length - 1].album ?? '') : ''
+  const allowed = (t: Track): boolean => {
+    if (!t?.id || s.used.has(t.id) || isTasteBlocked(t) || recentlyPlayed(s, t) || heardRecently(t)) {
+      return false
+    }
+    if (isDerivative(t.title) || isArtistTasteBlocked(artistOf(t))) return false
+    const artist = flat(artistOf(t))
+    if (artist && (artist === lastArtist || (s.artistCounts.get(artist) ?? 0) >= 2)) return false
+    const album = flat(t.album ?? '')
+    if (album && (album === lastAlbum || (s.albumCounts.get(album) ?? 0) >= 2)) return false
+    if ((t.durationSec ?? 0) > 360 && s.longStreak >= 2) return false
+    return true
+  }
+  const start = randomInt(s.shelf.length)
+  for (let i = 0; i < s.shelf.length; i++) {
+    const candidate = s.shelf[(start + i) % s.shelf.length]
+    if (allowed(candidate)) return candidate
+  }
+  return null
+}
+
+/**
+ * F1-3: пулы из готовых локальных источников. Свои треки в них встречаются,
+ * поэтому вес у таких пулов понижен, а маршрут показывает название подборки,
+ * а не «похоже на трек».
+ */
+function poolsFromSources(s: Session, sources: FlowSourcePool[]): Pool[] {
+  const pools: Pool[] = []
+  for (const source of sources) {
+    const buckets: Record<FlowTier, Track[]> = { hit: [], recent: [], deep: [] }
+    const tracks: Track[] = []
+    source.tracks.forEach((track, index) => {
+      if (s.used.has(track.id) || s.keys.has(trackKey(track))) return
+      if (!track.playable || isTasteBlocked(track) || heardRecently(track)) return
+      const tier = tierOf(track, index)
+      buckets[tier].push(track)
+      tracks.push(track)
+    })
+    if (tracks.length < 3) continue
+    pools.push({
+      id: source.id,
+      name: source.name,
+      tracks,
+      known: false,
+      source: 'track',
+      anchor: tracks[0],
+      buckets,
+      extra: true
+    })
+  }
+  return pools
+}
+
+/**
+ * F1-1: вес пула для вероятностного выбора вместо жёсткой очереди.
+ *
+ * Жёсткие фильтры `trackAllowed` остаются для «нельзя подряд/дубль», но
+ * «какой из допустимых артистов сейчас уместнее» решается взвешенной
+ * случайностью: любимые и закреплённые артисты чаще, уставшие и низко
+ * оценённые якоря — реже. Это даёт разные потоки от одного старта, не
+ * превращаясь в чистый рандом.
+ */
+function poolWeight(s: Session, pool: Pool, wantNew: boolean): number {
+  const name = pool.source === 'artist' ? pool.name : pool.anchor ? artistOf(pool.anchor) : ''
+  const key = flat(name)
+  // F1-3: подборки и плейлисты — добавка к потоку, а не его основа.
+  let weight = pool.extra ? 0.45 : 1
+  if (key) {
+    if (s.boosted.has(key)) weight *= 2.5
+    if (s.included.has(key)) weight *= 1.6
+    // Накопленный вкус артиста: ±10 очков меняют частоту в 1.5–2.5 раза.
+    weight *= Math.max(0.2, 1 + tasteOf(artistTaste, key) * 0.05)
+    // Усталость артиста внутри сессии.
+    const count = s.artistCounts.get(key) ?? 0
+    weight *= Math.max(0.25, 1 - count * 0.2)
+  }
+  if (pool.anchor) {
+    const score = s.anchorScore.get(pool.anchor.id) ?? 0
+    weight *= Math.max(0.25, 1 + score * 0.08)
+    if ((s.anchorYield.get(pool.anchor.id) ?? 0) >= 8) weight *= 0.7
+  }
+  // Баланс знакомых/новых артистов — в сторону выбранной новизны.
+  if (wantNew === pool.known) weight *= 0.5
+  return weight
+}
+
+/** Взвешенный выбор: как рулетка, но с предсказуемым полом на нулевых весах. */
+function weightedPick<T>(items: T[], weightOf: (entry: T) => number): T {
+  const weights = items.map((entry) => Math.max(0, weightOf(entry)))
+  let total = 0
+  for (const weight of weights) total += weight
+  if (total <= 0) return items[randomInt(items.length)]
+  let roll = random() * total
+  for (let i = 0; i < items.length; i++) {
+    roll -= weights[i]
+    if (roll <= 0) return items[i]
+  }
+  return items[items.length - 1]
+}
+
+/**
  * Набирает порцию: смешивает трек-граф и артист-граф, держит доли
  * хитов/новинок/глубины, не повторяет артиста и альбом подряд.
  */
@@ -1118,7 +1409,7 @@ function draw(s: Session, want: number): Track[] {
     const wantTrack =
       s.trackPools.length > 0 &&
       (totalSource === 0
-        ? Math.random() < s.trackShare
+        ? random() < s.trackShare
         : s.sourceDrawn.track / totalSource < s.trackShare)
     const sourceOrder: ('track' | 'artist')[] = wantTrack ? ['track', 'artist'] : ['artist', 'track']
 
@@ -1131,23 +1422,26 @@ function draw(s: Session, want: number): Track[] {
       if (!pools.length) continue
       const start = s.cursor % pools.length
       const ordered = start ? [...pools.slice(start), ...pools.slice(0, start)] : pools
+      // F1-1: «больше такого», включённые артисты, вкус и усталость влияют на
+      // вес, а не на жёсткий порядок. Баланс знакомых/новых — тоже здесь.
+      const totalDrawn = s.knownDrawn + s.newDrawn
+      const wantNew = totalDrawn === 0 ? s.novelty >= 50 : s.newDrawn / totalDrawn < s.novelty / 100
       const tiers = tierOrder(s)
       // Сначала держим категорию, затем источник: так доли не разъезжаются.
       for (const tier of tiers) {
         // На старте специально ставим хит → новинку → глубину.
+        const candidates: { item: Track; weight: number; pool: Pool }[] = []
         for (const pool of ordered) {
           const t = chooseFromPool(s, pool, tier, lastArtist, lastAlbum)
           if (!t) continue
-          picked = t
-          pickedPool = pool
-          pickedTier = pool.buckets.hit.some((x) => x.id === t.id)
-            ? 'hit'
-            : pool.buckets.recent.some((x) => x.id === t.id)
-              ? 'recent'
-              : 'deep'
-          break
+          candidates.push({ item: t, weight: poolWeight(s, pool, wantNew), pool })
         }
-        if (picked) break
+        if (!candidates.length) continue
+        const best = weightedPick(candidates, (entry) => entry.weight)
+        picked = best.item
+        pickedPool = best.pool
+        pickedTier = tier
+        break
       }
       if (picked) break
     }
@@ -1175,6 +1469,9 @@ function draw(s: Session, want: number): Track[] {
     if (poolRole(s, pickedPool) === 'unexpected') s.unexpectedDrawn += 1
     if (pickedPool.source === 'track') s.sourceDrawn.track += 1
     else s.sourceDrawn.artist += 1
+    // F0-6: раньше эти счётчики никогда не росли.
+    if (pickedPool.known) s.knownDrawn += 1
+    else s.newDrawn += 1
     const artist = flat(artistOf(picked))
     if (artist) {
       s.artistCounts.set(artist, (s.artistCounts.get(artist) ?? 0) + 1)
@@ -1194,8 +1491,19 @@ function draw(s: Session, want: number): Track[] {
       if (s.eraRecent.length > 30) s.eraRecent.shift()
     }
     s.longStreak = (picked.durationSec ?? 0) > 360 ? s.longStreak + 1 : 0
+    if ((picked.durationSec ?? 0) > 0) {
+      s.recentDurations.push(picked.durationSec as number)
+      if (s.recentDurations.length > 8) s.recentDurations.shift()
+    }
 
-    if (pickedPool.source === 'track' && pickedPool.anchor) {
+    if (pickedPool.extra) {
+      // F1-3: у подборки нет «якоря-трека» — честно показываем её название.
+      s.routes.set(picked.id, {
+        seed: pickedPool.name,
+        tier: pickedTier,
+        library: s.libraryIds.has(picked.id)
+      })
+    } else if (pickedPool.source === 'track' && pickedPool.anchor) {
       s.routes.set(picked.id, {
         seed: artistOf(pickedPool.anchor),
         via: pickedPool.anchor.title,
@@ -1213,17 +1521,32 @@ function draw(s: Session, want: number): Track[] {
 
   // «своё» — редко и не зависит от новизны: слайдер отвечает за состав
   // артистов, а не за количество треков из библиотеки.
+  //
+  // F0-3: раньше вставка была `random < shelfChance * out.length` — на порции
+  // из 20 треков это > 1, то есть детерминированно каждый раз. Теперь частота
+  // задаётся промежутком 1/shelfChance (≈1 трек на 15–50), а кандидат проходит
+  // те же ограничения, что и обычный трек потока.
   s.sinceLibrary += out.length
-  if (s.shelf.length && s.sinceLibrary >= LIBRARY_GAP && Math.random() < s.shelfChance * out.length) {
-    const pick = s.shelf[Math.floor(Math.random() * s.shelf.length)]
-    if (pick && !s.used.has(pick.id) && !recentlyPlayed(s, pick)) {
-      s.used.add(pick.id)
-      s.keys.add(trackKey(pick))
-      s.routes.set(pick.id, { seed: 'ваша библиотека', library: true, tier: 'deep' })
-      out.splice(Math.max(1, out.length - 4), 0, pick)
-      s.sinceLibrary = 0
+  if (s.shelf.length) {
+    const target = shelfTargetGap(s.shelfChance)
+    if (s.sinceLibrary >= target) {
+      const pick = pickFromShelf(s, out)
+      if (pick) {
+        s.used.add(pick.id)
+        s.keys.add(trackKey(pick))
+        s.routes.set(pick.id, { seed: 'ваша библиотека', library: true, tier: tierOf(pick, out.length) })
+        const album = flat(pick.album ?? '')
+        if (album) s.albumCounts.set(album, (s.albumCounts.get(album) ?? 0) + 1)
+        const shelfArtist = flat(artistOf(pick))
+        if (shelfArtist) s.artistCounts.set(shelfArtist, (s.artistCounts.get(shelfArtist) ?? 0) + 1)
+        out.splice(Math.max(1, out.length - 4), 0, pick)
+        s.sinceLibrary = 0
+      }
     }
   }
+
+  // F0-4: запоминаем на диск, чтобы следующие сессии не повторяли этот трек.
+  for (const track of out) rememberHeard(track)
 
   for (const track of out) {
     const artist = artistOf(track)
@@ -1311,20 +1634,29 @@ async function trackPoolsFor(
 async function expand(sessionArg: Session | null = session): Promise<boolean> {
   const s = sessionArg
   if (!s) return false
-  const anchors = s.artists.slice(0, 5)
-  if (!anchors.length) return false
+  if (!s.artists.length) return false
+  // F1-2: ходим по кругу artist-графа, а не только по первым пяти семенам,
+  // иначе второй круг всегда топчется на одних и тех же соседях.
+  const start = s.artistsCursor % s.artists.length
+  const ordered = [...s.artists.slice(start), ...s.artists.slice(0, start)]
+  const anchors = ordered.slice(0, 5)
+  s.artistsCursor = (start + anchors.length) % s.artists.length
   const profiles = await mapLimit(anchors, 3, (a) => youtube.musicArtist({ id: a.id }).catch(() => null))
   const seen = new Set<string>()
-  const candidates: { id: string; name: string; parent: { id: string; name: string } }[] = []
+  const candidates: { id: string; name: string; parent: { id: string; name: string }; depth: number }[] = []
   for (let i = 0; i < profiles.length; i++) {
     const p = profiles[i]
     const anchor = anchors[i]
     if (!p || !anchor) continue
+    const parentDepth = s.artistDepth.get(anchor.id) ?? anchor.depth ?? 0
+    const depth = parentDepth + 1
+    // Глубже двух шагов не уходим: граф размывается и тянет лишнюю сеть.
+    if (depth > 2) continue
     for (const r of p.related) {
       if (seen.has(r.id) || s.known.has(r.id)) continue
       if (!keepArtist(s, r.name)) continue
       seen.add(r.id)
-      candidates.push({ id: r.id, name: r.name, parent: anchor })
+      candidates.push({ id: r.id, name: r.name, parent: anchor, depth })
       if (candidates.length >= RING2_PICKS) break
     }
     if (candidates.length >= RING2_PICKS) break
@@ -1333,6 +1665,8 @@ async function expand(sessionArg: Session | null = session): Promise<boolean> {
   for (const c of candidates) {
     s.known.add(c.id)
     s.parents.set(c.id, s.parents.get(c.parent.id) ?? c.parent.name)
+    s.artistDepth.set(c.id, c.depth)
+    s.artists.push({ id: c.id, name: c.name, depth: c.depth })
   }
   const withTracks = await mapLimit(candidates, 3, (c) =>
     youtube.musicArtist({ id: c.id, name: c.name }).catch(() => null)
@@ -1430,9 +1764,38 @@ export async function start(
   options: FlowOptions = {}
 ): Promise<{ title: string; seeds: FlowSeed[]; tracks: Track[] }> {
   loadFlowStores()
-  const novelty = Math.max(0, Math.min(100, Math.round(options.novelty ?? PRESET.novelty)))
+  // F1-4: если новизну не задали явно, вечером тянет к знакомому, ночью — к новому.
+  // F2-4: режим потока задаёт пресет новизны и весов; явная новизна важнее.
+  const mode = normalizeMode(options.mode)
+  const preset = FLOW_MODES[mode]
+  const requested =
+    options.novelty ?? preset.novelty ?? contextNovelty(PRESET.novelty, new Date().getHours())
+  const novelty = Math.max(0, Math.min(100, Math.round(requested)))
   const lib = snapshot()
-  const ctx = startContext(lib, options)
+  // F2-1: контекст из своей музыки — плейлист, сохранённый альбом, жанр из
+  // кэша genres.json. Явно переданные startTracks остаются первыми.
+  const contextTracks: Track[] = []
+  if (options.startPlaylistId) {
+    const playlist = playlists.get(String(options.startPlaylistId))
+    if (playlist?.tracks.length) contextTracks.push(...playlist.tracks.slice(0, 24))
+  }
+  if (options.startAlbumId) {
+    const album = savedAlbums.list().find((item) => item.id === String(options.startAlbumId))
+    if (album?.tracks.length) contextTracks.push(...album.tracks.slice(0, 24))
+  }
+  let startArtists = options.startArtists
+  if (options.startGenre) {
+    const byGenre = cachedArtistsByGenre(options.startGenre)
+    if (byGenre.length) startArtists = [...(startArtists ?? []), ...byGenre.slice(0, 12)]
+  }
+  const flowOptions: FlowOptions = {
+    ...options,
+    startArtists,
+    startTracks: contextTracks.length
+      ? [...contextTracks, ...(options.startTracks ?? [])].slice(0, ANCHORS * 2)
+      : options.startTracks
+  }
+  const ctx = startContext(lib, flowOptions)
   const includeNames = [
     ...new Set([
       ...(options.includeSeeds ?? []).map((n) => n.trim()).filter(Boolean),
@@ -1457,7 +1820,7 @@ export async function start(
 
   const anchors = pickAnchors(lib, ctx.manualTracks, passName)
   if (!anchors.length) {
-    throw new Error('В библиотеке мало треков: лайкните несколько, и течение соберётся')
+    throw new Error('Пока мало любимых треков — добавьте несколько лайков, и поток соберётся.')
   }
 
   const used = new Set<string>()
@@ -1530,8 +1893,12 @@ export async function start(
     used,
     keys,
     pools: [],
-    artists: seededArtists,
-    known: new Set<string>(),
+    artists: seededArtists.map((a) => ({ ...a, depth: 0 })),
+    // F1-2: семена уже известны — их нельзя заново подключить как «соседей».
+    known: new Set(seededIds),
+    artistDepth: new Map(seededArtists.map((a) => [a.id, 0])),
+    artistsCursor: 0,
+    recentDurations: [],
     libraryIds,
     libraryArtists,
     shelf,
@@ -1539,8 +1906,8 @@ export async function start(
     cursor: 0,
     novelty,
     // S19: доля трек-графа зависит от новизны (0.6–0.8), а не жёсткая 1.
-    trackShare: trackShareFor(novelty),
-    tierWeights: weightsFor(novelty),
+    trackShare: preset.trackShare ?? trackShareFor(novelty),
+    tierWeights: applyModeWeights(weightsFor(novelty), mode),
     recentDays: PRESET.recentDays,
     playedAt: lib.playedAt,
     trackPools,
@@ -1555,8 +1922,12 @@ export async function start(
     eraRecent: [],
     longStreak: 0,
     stagnantRefills: 0,
+    refills: 0,
     secondHops: 0,
-    shelfChance: 0.02 + (1 - novelty / 100) * 0.08,
+    shelfChance: Math.min(0.2, (0.02 + (1 - novelty / 100) * 0.08) * (preset.shelfScale ?? 1)),
+    mode,
+    durationMin: preset.minDurationSec ?? 0,
+    durationMax: preset.maxDurationSec ?? 0,
     deepRelief: false,
     secondHopSeeds: new Set<string>(),
     sourceDrawn: { artist: 0, track: 0 },
@@ -1580,7 +1951,8 @@ export async function start(
       knownArtists,
       started: 0,
       completed: 0,
-      skipped: 0
+      skipped: 0,
+      partial: 0
     }
   }
 
@@ -1589,13 +1961,28 @@ export async function start(
     // по артистам-семенам (expand), иначе поток не из чего собрать.
     const expanded = await expand(sess).catch(() => false)
     if (!expanded) {
-      throw new Error('Не удалось найти похожие треки для якорей — попробуйте ещё раз')
+      throw new Error('Не нашлось похожих треков. Попробуйте ещё раз.')
     }
   }
-  sess.cursor = Math.floor(Math.random() * Math.max(1, sess.trackPools.length))
+  // F1-3: подмешиваем локальные подборки, свои плейлисты и новинки любимых
+  // артистов. Источники необязательные — их сбой не должен ломать запуск.
+  sess.trackPools.push(...poolsFromSources(sess, await gatherFlowSources().catch(() => [])))
+
+  sess.cursor = randomInt(Math.max(1, sess.trackPools.length))
   session = sess
   sessionQueue = []
   sessionIndex = 0
+  recordSession()
+
+  // F0-2: годы нужны ДО первой выдачи — иначе `recent`-tier на старте пуст
+  // и первая порция уезжает в «хиты». Заполняем у якорей (≤8 альбомов), а не
+  // у уже выданных треков.
+  await youtube
+    .fillYears(
+      sess.anchors.map((a) => a.track),
+      8
+    )
+    .catch(() => undefined)
 
   let tracks = draw(sess, FIRST_FILL)
   tracks = strengthenOpening(sess, tracks)
@@ -1751,6 +2138,7 @@ export async function anchorAction(
 /** Дозаправка: меняет часть якорей и добирает следующие 20 треков. */
 export async function more(): Promise<Track[]> {
   if (!session) return []
+  session.refills += 1
   await rotateAnchors(session).catch(() => undefined)
   let batch = draw(session, REFILL)
   // Сначала пробуем второй шаг по трек-графу: похожие на уже сыгранные
@@ -1772,7 +2160,10 @@ export async function more(): Promise<Track[]> {
     saveSession()
     return filled
   }
-  const expanded = await expand(session).catch(() => false)
+  // F1-8: расширение графа — самая дорогая часть (до 11 запросов), поэтому
+  // не чаще раза в три пополнения и только если без него совсем пусто.
+  const expandNeeded = filled.length < 4 || session.refills % 3 === 0
+  const expanded = expandNeeded ? await expand(session).catch(() => false) : false
   if (!expanded) {
     session.stagnantRefills += 1
     if (session.stagnantRefills >= 3) {
@@ -1799,8 +2190,25 @@ function statsOf(s: Session): FlowStats {
     newArtists: artists.filter((a) => !s.stats.knownArtists.has(a.toLowerCase())).length,
     started: s.stats.started,
     completed: s.stats.completed,
-    skipped: s.stats.skipped
+    skipped: s.stats.skipped,
+    partial: s.stats.partial
   }
+}
+
+/** F0-13: в IPC не нужны все маршруты (их до 1200) — только свежие. */
+const INFO_ROUTE_LIMIT = 40
+
+function recentRoutes(s: Session): Record<string, FlowRoute> {
+  const ids = new Set<string>(s.stream.slice(-INFO_ROUTE_LIMIT).map((t) => t.id))
+  for (const track of sessionQueue.slice(sessionIndex, sessionIndex + INFO_ROUTE_LIMIT)) {
+    ids.add(track.id)
+  }
+  const routes: Record<string, FlowRoute> = {}
+  for (const id of ids) {
+    const route = s.routes.get(id)
+    if (route) routes[id] = route
+  }
+  return routes
 }
 
 export function info(): FlowInfo {
@@ -1810,9 +2218,18 @@ export function info(): FlowInfo {
       active: false,
       seeds: [],
       novelty: 40,
+      mode: 'auto',
       anchors: [],
       routes: {},
-      stats: { tracks: 0, seconds: 0, newArtists: 0, started: 0, completed: 0, skipped: 0 },
+      stats: {
+        tracks: 0,
+        seconds: 0,
+        newArtists: 0,
+        started: 0,
+        completed: 0,
+        skipped: 0,
+        partial: 0
+      },
       anchorYield: {},
       secondHops: 0
     }
@@ -1821,8 +2238,9 @@ export function info(): FlowInfo {
     active: true,
     seeds: s.seeds.map((seed) => ({ ...seed, weight: s.seedWeights.get(seed.name) ?? seed.weight ?? 0 })),
     novelty: s.novelty,
+    mode: s.mode,
     anchors: s.anchors.map((a) => ({ ...a, pinned: s.pinnedAnchors.has(a.track.id) })),
-    routes: Object.fromEntries(s.routes.entries()),
+    routes: recentRoutes(s),
     stats: statsOf(s),
     anchorYield: Object.fromEntries(s.anchorYield.entries()),
     secondHops: s.secondHops
@@ -1832,6 +2250,11 @@ export function info(): FlowInfo {
 /** Лёгкий ответ для плашки в мини-плеере: только причина одного трека. */
 export function route(trackId: string): FlowRoute | null {
   return session?.routes.get(trackId) ?? null
+}
+
+/** F1-5: id треков, которые выдало текущее течение — для пометок в очереди. */
+export function routeIds(): string[] {
+  return session ? [...session.routes.keys()] : []
 }
 
 /** Пропуски за последние секунды: ручной skip приходит из двух мест сразу. */
@@ -1857,8 +2280,8 @@ function capStore<V>(map: Map<string, V>, limit: number): void {
 }
 
 /** Убираем записи с «нулевым» счётом: они ничего не значат, но занимают место. */
-function dropNeutral(map: Map<string, number>): void {
-  for (const [key, value] of map) if (!value) map.delete(key)
+function dropWeakTaste(map: Map<string, TasteEntry>): void {
+  for (const [key, entry] of map) if (Math.abs(entry.score) < 0.1) map.delete(key)
 }
 
 function countSkip(s: Session, track: Track): boolean {
@@ -1869,33 +2292,36 @@ function countSkip(s: Session, track: Track): boolean {
   if (recentSkips.size > 500) {
     for (const [id, at] of recentSkips) if (now - at > 60_000) recentSkips.delete(id)
   }
-  countSkipTotal(s, track)
+  s.stats.skipped += 1
   return true
 }
 
-/** 4.4: применяет пропуск к счётчикам вкуса с ограничением размера. */
-function countSkipTotal(s: Session, track: Track): void {
-  s.stats.skipped += 1
-  skippedTracks.set(track.id, (skippedTracks.get(track.id) ?? 0) + 1)
-  capStore(skippedTracks, SKIP_LIMIT)
-}
-
-/** Учитывает фактически начатый трек: треки, минуты, новые артисты. */
+/** Учитывает фактически начатый трек: треки и новые артисты (минуты — в listen). */
 export function notePlayed(track: Track): void {
   const s = session
   if (!s) return
   const artist = artistOf(track)
   s.stats.tracks += 1
   s.stats.started += 1
-  s.stats.seconds += Math.max(0, track.durationSec ?? 0)
   if (artist) s.stats.artists.add(artist)
+  recordStart()
 }
 
-/** Автоматическая телеметрия: дослушал или пропустил. */
+/**
+ * Автоматическая телеметрия (F0-1).
+ *
+ * Раньше `playedSeconds` приходил из плеера, но игнорировался: «выключил через
+ * 3 секунды» и «выключил на 75%» влияли на вкус одинаково, а «минуты» в
+ * статистике считались по полной длительности запущенных треков. Теперь глубина
+ * прослушивания (`playedSeconds / durationSec`) определяет силу сигнала.
+ *
+ * `partial` — новый исход: трек не дослушан до конца, но и не брошен в первые
+ * секунды (самый частый случай, раньше он терялся целиком).
+ */
 export function listen(
-  action: 'completed' | 'skipped',
+  action: 'completed' | 'skipped' | 'partial',
   track: Track,
-  _playedSeconds = 0
+  playedSeconds = 0
 ): void {
   const s = session
   if (!s || !track?.id) return
@@ -1903,26 +2329,45 @@ export function listen(
   const anchorId = route?.anchorId
   const artist = artistOf(track)
   const artistKey = flat(artist)
+  const duration = track.durationSec && track.durationSec > 0 ? track.durationSec : 0
+  const ratio = duration > 0 ? Math.max(0, Math.min(1, playedSeconds / duration)) : null
+  s.stats.seconds += Math.max(0, Math.round(playedSeconds))
+  recordListen(action, playedSeconds)
 
   if (action === 'completed') {
     s.stats.completed += 1
+    applyTaste(trackTaste, track.id, 1)
     if (anchorId) s.anchorScore.set(anchorId, (s.anchorScore.get(anchorId) ?? 0) + 2)
-    if (artistKey) artistTaste.set(artistKey, Math.min(30, (artistTaste.get(artistKey) ?? 0) + 0.35))
-    saveTaste()
+    applyTaste(artistTaste, artistKey, 0.35)
+  } else if (action === 'partial') {
+    s.stats.partial += 1
+    const positive = ratio == null ? playedSeconds >= 90 : ratio >= 0.5
+    applyTaste(trackTaste, track.id, positive ? 0.15 : -0.2)
+    if (anchorId) {
+      s.anchorScore.set(anchorId, (s.anchorScore.get(anchorId) ?? 0) + (positive ? 0.5 : -0.5))
+    }
+    applyTaste(artistTaste, artistKey, positive ? 0.1 : -0.15)
   } else {
     // 4.3: ручной пропуск приходит и сюда, и в feedback('less') — считаем один раз.
-    countSkip(s, track)
+    if (!countSkip(s, track)) {
+      saveSession()
+      return
+    }
+    // Чем раньше выключили, тем сильнее минус треку и артисту.
+    const early = ratio == null ? playedSeconds < 15 : ratio < 0.15
+    const shallow = ratio == null ? playedSeconds < 45 : ratio < 0.4
+    applyTaste(trackTaste, track.id, early ? -1.2 : shallow ? -0.8 : -0.3)
     if (anchorId) s.anchorScore.set(anchorId, (s.anchorScore.get(anchorId) ?? 0) - 2)
-    if (artistKey) artistTaste.set(artistKey, Math.max(-30, (artistTaste.get(artistKey) ?? 0) - 0.6))
-    saveTaste()
+    applyTaste(artistTaste, artistKey, early ? -0.7 : shallow ? -0.45 : -0.2)
   }
+  saveTaste()
   saveSession()
 }
 
 /** Полный сброс выученных вкусов: веса артистов, пропуски и рейтинги якорей. */
 export function resetTaste(): FlowInfo {
   artistTaste.clear()
-  skippedTracks.clear()
+  trackTaste.clear()
   blockedArtists.clear()
   saveFlowStore('flow-blocked.json', [])
   if (session) {
@@ -1990,6 +2435,9 @@ export async function seedAction(
   if (action === 'include') {
     loadFlowStores()
     if (blockedArtists.delete(key)) saveFlowStore('flow-blocked.json', [...blockedArtists])
+    // F0-5: ручное «включить» снимает накопленный минус — иначе include
+    // молча не срабатывает, пока оценка артиста ниже порога.
+    if (artistTaste.delete(key)) saveTaste()
     await addSeedArtist(s, name)
   } else {
     loadFlowStores()
@@ -2020,12 +2468,12 @@ export async function feedback(
 
   const bumpTaste = (delta: number): void => {
     if (!artistKey) return
-    const next = Math.max(-30, Math.min(30, (artistTaste.get(artistKey) ?? 0) + delta))
-    artistTaste.set(artistKey, next)
+    applyTaste(artistTaste, artistKey, delta)
   }
 
   if (action === 'less') {
-    // 4.3: этот же пропуск уже мог прийти через listen('skipped').
+    // 4.3: этот же пропуск уже мог прийти через listen('skipped') — счётчик
+    // статистики защищён дедупом, а вкус трека не штрафуем повторно.
     countSkip(s, track)
     const anchorId = s.routes.get(track.id)?.anchorId
     if (anchorId) s.anchorScore.set(anchorId, (s.anchorScore.get(anchorId) ?? 0) - 2)
@@ -2077,6 +2525,18 @@ export function stream(): Track[] {
 export function discoveries(): { name: string; coverUrl?: string; at: number }[] {
   loadFlowStores()
   return [...discoveriesMap.values()].sort((a, b) => b.at - a.at)
+}
+
+/**
+ * F2-2: отчёт «Течение за неделю» — посекундная/потрековая статистика из
+ * flow-metrics.json плюс число новых артистов из списка открытий.
+ */
+export function weeklyReport(days = 7): FlowReport & { newArtists: number } {
+  loadFlowStores()
+  const base = metricsReport(Math.max(1, Math.min(90, Math.round(days))))
+  const since = Date.now() - Math.max(1, days) * 86_400_000
+  const found = [...discoveriesMap.values()].filter((item) => item.at >= since)
+  return { ...base, newArtists: found.length }
 }
 
 /** Постоянный список исключённых артистов. */

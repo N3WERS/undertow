@@ -763,6 +763,46 @@
   font-size: 11px;
   color: var(--text-mute);
 }
+/* F2-1: карточка + отдельная кнопка «течение» — вложенные кнопки недопустимы */
+.playlist-card-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+.playlist-card-wrap .playlist-card {
+  width: 100%;
+}
+.playlist-card-flow {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  min-height: 26px;
+  padding: 0 9px;
+  border: 1px solid rgba(55, 214, 207, 0.22);
+  border-radius: 999px;
+  background: rgba(55, 214, 207, 0.06);
+  color: #9debe5;
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+.playlist-card-flow:hover:not(:disabled) {
+  border-color: rgba(55, 214, 207, 0.45);
+  background: rgba(55, 214, 207, 0.12);
+}
+.playlist-card-flow:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.playlist-card-flow:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.6);
+  outline-offset: 2px;
+}
 .playlist-actions {
   display: flex;
   align-items: center;
@@ -3206,6 +3246,25 @@
 }
 .tp-qrow.current .tp-qname-text {
   color: var(--text);
+}
+/* F1-5: пометка трека, который выдало текущее Течение */
+.tp-flow-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  height: 13px;
+  padding: 0 4px;
+  border: 1px solid rgba(94, 234, 212, 0.2);
+  border-radius: 5px;
+  background: rgba(94, 234, 212, 0.09);
+  color: #9df5ed;
+  font-size: 7px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  text-transform: uppercase;
+  white-space: nowrap;
 }
 .tp-qartist {
   display: flex;

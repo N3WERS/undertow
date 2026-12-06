@@ -25,6 +25,8 @@ interface Props {
   /** «радио артиста»: своё + похожие, сразу в очередь */
   onRadio?: () => void
   onFlow?: (tracks: Track[], title: string) => void
+  /** F2-1: Течение из сохранённого альбома этой страницы. */
+  onFlowAlbum?: () => void
   radioLoading?: boolean
   /** альбом уже сохранён в библиотеке */
   albumSaved?: boolean
@@ -55,6 +57,7 @@ export default function BrowseView({
   onOpenArtist,
   onRadio,
   onFlow,
+  onFlowAlbum,
   radioLoading,
   albumSaved,
   onToggleAlbum
@@ -188,6 +191,18 @@ export default function BrowseView({
               >
                 <IconWave width={14} height={14} />
                 Течение
+              </button>
+            ) : null}
+            {/* F2-1: течение от самого сохранённого альбома — main берёт его
+                треки как якоря, поэтому кнопка есть только у сохранённых. */}
+            {kind === 'album' && albumSaved && onFlowAlbum && page.tracks.length > 0 ? (
+              <button
+                className="ghost-btn flow-from-btn"
+                title={`Течение из альбома «${page.title}»`}
+                onClick={onFlowAlbum}
+              >
+                <IconWave width={14} height={14} />
+                Течение из альбома
               </button>
             ) : null}
             {kind === 'artist' && onRadio ? (

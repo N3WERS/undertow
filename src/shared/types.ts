@@ -328,12 +328,41 @@ export interface PlayerReport {
 
 export type FlowTier = 'hit' | 'recent' | 'deep'
 
+/** F2-4: режимы потока — пресеты поверх новизны. */
+export type FlowMode = 'auto' | 'calm' | 'energetic' | 'discovery' | 'familiar'
+
+/** F2-1: жанры для запуска потока — id совпадают с бакетами genres.json. */
+export const FLOW_GENRES: { id: string; name: string }[] = [
+  { id: 'hiphop', name: 'хип-хоп' },
+  { id: 'indie', name: 'инди' },
+  { id: 'rock', name: 'рок' },
+  { id: 'pop', name: 'поп' },
+  { id: 'electronic', name: 'электроника' },
+  { id: 'rnb', name: 'R&B и соул' },
+  { id: 'jazz', name: 'джаз' },
+  { id: 'classical', name: 'классика' },
+  { id: 'soundtrack', name: 'саундтреки' },
+  { id: 'folk', name: 'фолк' },
+  { id: 'reggae', name: 'регги' },
+  { id: 'latin', name: 'латина' },
+  { id: 'blues', name: 'блюз' },
+  { id: 'chanson', name: 'шансон' }
+]
+
 export interface FlowOptions {
   novelty?: number
   includeSeeds?: string[]
   excludeSeeds?: string[]
   startArtists?: string[]
   startTracks?: Track[]
+  /** F2-1: запустить поток из своего плейлиста. */
+  startPlaylistId?: string
+  /** F2-1: запустить поток из сохранённого альбома. */
+  startAlbumId?: string
+  /** F2-1: запустить поток по жанру из кэша genres.json. */
+  startGenre?: string
+  /** F2-4: режим потока (спокойное/энергичное/открытия/знакомое). */
+  mode?: FlowMode
   sourceTitle?: string
 }
 
@@ -349,9 +378,11 @@ export interface FlowRoute {
   tier?: FlowTier
 }
 
+export type FlowAnchorRole = 'like' | 'top' | 'middle' | 'history' | 'unexpected' | 'manual'
+
 export interface FlowAnchor {
   track: Track
-  role: 'like' | 'top' | 'middle' | 'history' | 'unexpected' | 'manual'
+  role: FlowAnchorRole
   pinned?: boolean
 }
 
@@ -362,18 +393,61 @@ export interface FlowStats {
   started: number
   completed: number
   skipped: number
+  /** Дослушано частично — не до конца и не ранний скип. */
+  partial: number
+}
+
+/** F2-2: статистика одного дня «Течения». */
+export interface FlowReportDay {
+  date: string
+  tracks: number
+  seconds: number
+  completed: number
+  skipped: number
+  partial: number
+  sessions: number
+}
+
+/** F2-2/F2-6: локальный отчёт о потоке без внешней аналитики. */
+export interface FlowReport {
+  days: FlowReportDay[]
+  totals: {
+    tracks: number
+    seconds: number
+    completed: number
+    skipped: number
+    partial: number
+    sessions: number
+  }
+  daysActive: number
+  completionRate: number
+  skipRate: number
+  averageSessionMinutes: number
+  /** F2-2: сколько новых артистов поток открыл за период. */
+  newArtists?: number
 }
 
 export interface LastFlowInfo {
   available: boolean
   tracks: number
   savedAt: number
+  /** Прошлое течение старше недели — «продолжить» предлагать не нужно. */
+  stale?: boolean
+}
+
+export interface FlowSeed {
+  id?: string
+  name: string
+  coverUrl?: string
+  weight?: number
 }
 
 export interface FlowInfo {
   active: boolean
-  seeds: { id?: string; name: string; coverUrl?: string; weight?: number }[]
+  seeds: FlowSeed[]
   novelty: number
+  /** F2-4: текущий режим потока. */
+  mode?: FlowMode
   anchors: FlowAnchor[]
   routes: Record<string, FlowRoute>
   stats: FlowStats
@@ -440,9 +514,13 @@ export interface UndertowApi {
   flowMore(): Promise<Track[]>
   flowInfo(): Promise<FlowInfo>
   flowRoute(trackId: string): Promise<FlowRoute | null>
+  /** id треков, которые выдало текущее «Течение» — для пометок в очереди. */
+  flowRouteIds(): Promise<string[]>
   flowFeedback(action: 'more' | 'less' | 'skipArtist', track: Track): Promise<{ tracks: Track[] }>
-  flowListen(action: 'completed' | 'skipped', track: Track, playedSeconds: number): Promise<void>
+  flowListen(action: 'completed' | 'skipped' | 'partial', track: Track, playedSeconds: number): Promise<void>
   flowLast(): Promise<LastFlowInfo>
+  /** F2-2: локальный отчёт о потоке за последние N дней. */
+  flowReport(days?: number): Promise<FlowReport>
   flowResume(): Promise<{ tracks: Track[]; info: FlowInfo; queue: Track[]; index: number }>
   flowQueue(queue: Track[], index: number): Promise<void>
   flowAnchor(action: 'pin' | 'replace' | 'remove', id: string): Promise<FlowInfo>

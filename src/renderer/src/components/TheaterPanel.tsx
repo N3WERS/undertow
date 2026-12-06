@@ -14,6 +14,7 @@ interface Props {
   queue: Track[]
   queueIndex: number
   queueShuffled: boolean
+  flowIds: ReadonlySet<string>
   playing: boolean
   onClose: () => void
   onSeek: (sec: number) => void
@@ -100,6 +101,7 @@ export default function TheaterPanel(p: Props) {
             queue={p.queue}
             index={p.queueIndex}
             playing={p.playing}
+            flowIds={p.flowIds}
             onPlay={p.onQueuePlay}
             onMove={p.onQueueMove}
             onRemove={p.onQueueRemove}

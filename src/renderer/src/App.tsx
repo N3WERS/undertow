@@ -17,6 +17,7 @@ import PlayerBar from './components/PlayerBar'
 const NowPlaying = lazy(() => import('./components/NowPlaying'))
 const MiniPlayer = lazy(() => import('./components/MiniPlayer'))
 import CloseDialog from './components/CloseDialog'
+import ConfirmDialog from './components/ConfirmDialog'
 import { IconShrink } from './components/Icons'
 import { AudioEngine, type RepeatMode, type Snapshot } from './audio/engine'
 import { loadEq, saveEq, type EqSettings } from './audio/eq'
@@ -31,6 +32,7 @@ import type {
   SavedAlbum,
   ChartScope,
   DpiStatus,
+  FlowMode,
   FlowOptions,
   FlowRoute,
   Section,
@@ -60,6 +62,18 @@ const readNum = (key: string, fallback: number) => {
   const raw = localStorage.getItem(key)
   const n = raw === null ? NaN : Number(raw)
   return Number.isFinite(n) ? n : fallback
+}
+
+/** F2-4: режим, выбранный на экране «Течения», действует на любой запуск. */
+const FLOW_MODES: readonly FlowMode[] = ['auto', 'calm', 'energetic', 'discovery', 'familiar']
+
+function savedFlowMode(): FlowMode | undefined {
+  try {
+    const raw = localStorage.getItem('undertow.flowMode')
+    return raw && (FLOW_MODES as readonly string[]).includes(raw) ? (raw as FlowMode) : undefined
+  } catch {
+    return undefined
+  }
 }
 
 const EMPTY_SNAP: Snapshot = {
@@ -112,6 +126,11 @@ export default function App() {
     shuffled: false
   })
   const [queueOpen, setQueueOpen] = useState(false)
+  /**
+   * F1-5: ручной выбор трека при активном Течении. Пока подтверждение не
+   * получено, играет поток; после «Остановить» запускается выбранный трек.
+   */
+  const [flowStopAsk, setFlowStopAsk] = useState<{ track: Track; list: Track[] } | null>(null)
   const [repeat, setRepeat] = useState<RepeatMode>('off')
   const [mini, setMini] = useState(false)
   const [closeAsk, setCloseAsk] = useState(false)
@@ -723,6 +742,12 @@ export default function App() {
               void window.undertow
                 .flowListen('skipped', prev.track, prev.time)
                 .catch(() => undefined)
+            } else if (prev.time >= 5) {
+              // F0-1: середина трека раньше терялась — теперь это отдельный
+              // сигнал «дослушал частично», а не «скип» и не «дослушал».
+              void window.undertow
+                .flowListen('partial', prev.track, prev.time)
+                .catch(() => undefined)
             }
           }
         }
@@ -746,6 +771,8 @@ export default function App() {
         setQueueState({ queue, index, shuffled })
         queueMetaRef.current = { index, shuffled }
         persistQueue(queue, index, shuffled)
+        // F1-5: правки очереди (удаление/перестановка/очистка/дозаправка) сразу
+        // уходят в сессию Течения, чтобы main знал фактическую очередь.
         if (flowRef.current) void window.undertow.flowQueue(queue, index).catch(() => undefined)
         refillRadio(queue.length, index)
         refillFlow(queue.length, index)
@@ -905,6 +932,8 @@ export default function App() {
   // «Течение»: пока оно активно, очередь дозаправляется после каждого трека
   const flowBusy = useRef(false)
   const [flowActive, setFlowActive] = useState(false)
+  /** Почему поток закончился: «всё кончилось» и «сеть подвела» — разные сообщения. */
+  const [flowEnded, setFlowEnded] = useState<'exhausted' | 'error' | null>(null)
   const [flowRoute, setFlowRoute] = useState<FlowRoute | null>(null)
   const [flowSaving, setFlowSaving] = useState(false)
   const [releases, setReleases] = useState<{
@@ -925,6 +954,7 @@ export default function App() {
         if (!tracks.length) {
           flowRef.current = false
           setFlowActive(false)
+          setFlowEnded('exhausted')
           return
         }
         engineRef.current?.appendQueue(tracks)
@@ -932,6 +962,7 @@ export default function App() {
       .catch(() => {
         flowRef.current = false
         setFlowActive(false)
+        setFlowEnded('error')
       })
       .finally(() => {
         flowBusy.current = false
@@ -946,7 +977,8 @@ export default function App() {
    */
   const playGen = useRef(0)
 
-  const playTrack = useCallback((t: Track, list: Track[]) => {
+  /** Запуск трека без вопросов: используется самим Течением и после подтверждения. */
+  const playTrackNow = useCallback((t: Track, list: Track[]) => {
     playGen.current += 1
     cancelPrewarm()
     const playable = list.filter((x) => x.playable)
@@ -959,6 +991,37 @@ export default function App() {
     setFlowActive(false)
     void engineRef.current?.setQueue(playable, at >= 0 ? at : 0)
   }, [cancelPrewarm])
+
+  /**
+   * F1-5: ручной выбор трека из библиотеки, поиска, плейлиста или радио.
+   * Если играет Течение, сначала спрашиваем «Остановить Течение?» — раньше
+   * поток выключался молча. Запуск самого потока идёт через `playTrackNow`.
+   */
+  const playTrack = useCallback(
+    (t: Track, list: Track[]) => {
+      if (flowRef.current) {
+        setFlowStopAsk({ track: t, list })
+        return
+      }
+      playTrackNow(t, list)
+    },
+    [playTrackNow]
+  )
+
+  /** «Остановить»: гасим поток и играем выбранный трек. */
+  const confirmFlowStop = useCallback(() => {
+    const pending = flowStopAsk
+    if (!pending) return
+    setFlowStopAsk(null)
+    flowRef.current = false
+    setFlowActive(false)
+    setFlowEnded(null)
+    setFlowRoute(null)
+    playTrackNow(pending.track, pending.list)
+  }, [flowStopAsk, playTrackNow])
+
+  /** «Отмена»: ничего не меняем — поток продолжает играть. */
+  const cancelFlowStop = useCallback(() => setFlowStopAsk(null), [])
 
   /**
    * Открыть страницу по вставленной ссылке.
@@ -1055,30 +1118,42 @@ export default function App() {
     [playTrack, toast]
   )
 
-  const startFlow = useCallback(async (options?: FlowOptions) => {
+  const startFlow = useCallback(async (options?: FlowOptions): Promise<boolean> => {
     const gen = playGen.current
     setFlowLoading(true)
+    setFlowEnded(null)
+    // F2-4: если экран не задал режим сам, берём выбранный в настройках Течения.
+    const merged: FlowOptions = { ...options }
+    if (!merged.mode) {
+      const mode = savedFlowMode()
+      if (mode) merged.mode = mode
+    }
     try {
-      const flow = await window.undertow.flowStart(options)
-      if (gen !== playGen.current) return
-      if (!flow.tracks.length) throw new Error('Не удалось собрать поток')
-      flowRef.current = true
-      playTrack(flow.tracks[0], flow.tracks)
+      const flow = await window.undertow.flowStart(merged)
+      // пока собирали поток, пользователь мог запустить другое — это не ошибка
+      if (gen !== playGen.current) return true
+      if (!flow.tracks.length) throw new Error('Не получилось собрать поток')
+      // это запуск Течения, а не ручной выбор: диалог «Остановить?» не нужен
+      playTrackNow(flow.tracks[0], flow.tracks)
       flowRef.current = true
       setFlowActive(true)
+      setFlowEnded(null)
       void window.undertow.flowQueue(flow.tracks, 0).catch(() => undefined)
       toast(`${flow.title}: ${flow.tracks.length} треков, дальше подмешается само`)
+      return true
     } catch (e) {
-      if (gen !== playGen.current) return
+      if (gen !== playGen.current) return false
       toast(e instanceof Error ? e.message : String(e), 'error')
+      return false
     } finally {
       setFlowLoading(false)
     }
-  }, [playTrack, toast])
+  }, [playTrackNow, toast])
 
   const resumeFlow = useCallback(async () => {
     const gen = playGen.current
     setFlowLoading(true)
+    setFlowEnded(null)
     try {
       const flow = await window.undertow.flowResume()
       if (gen !== playGen.current) return
@@ -1092,7 +1167,10 @@ export default function App() {
         setProgress(0, current?.durationSec ?? 0, 0, current?.id ?? null)
         setQueueState({ queue: flow.queue, index: flow.index, shuffled: false })
       } else if (flow.tracks.length) {
-        playTrack(flow.tracks[0], flow.tracks)
+        playTrackNow(flow.tracks[0], flow.tracks)
+        flowRef.current = true
+        // playTrackNow гасит флаг потока — после восстановления он снова активен
+        setFlowActive(true)
       }
       toast(`Продолжаю прошлое течение: треков ${flow.info.stats.tracks || flow.tracks.length}`)
     } catch (e) {
@@ -1100,7 +1178,7 @@ export default function App() {
     } finally {
       setFlowLoading(false)
     }
-  }, [playTrack, toast])
+  }, [playTrackNow, toast])
 
   const startFlowFrom = useCallback(
     (tracks: Track[], title: string) => {
@@ -1127,10 +1205,45 @@ export default function App() {
     [startFlow, toast]
   )
 
+  /** F2-1: поток из своего плейлиста — main сам возьмёт его треки как якоря. */
+  const startFlowFromPlaylist = useCallback(
+    (playlistId: string, title: string) => {
+      setView('flow')
+      void startFlow({ startPlaylistId: playlistId, sourceTitle: title })
+    },
+    [startFlow]
+  )
+
+  /** F2-1: поток из сохранённого альбома открытой страницы. */
+  const startFlowFromAlbum = useCallback(() => {
+    const page = browsePage
+    if (!page) return
+    // у сохранённой копии id может отличаться от id страницы провайдера
+    const album = savedAlbum ?? savedAlbums.find((item) => item.id === page.id)
+    if (!album) {
+      toast('Сначала сохраните альбом — поток собирается из сохранённых альбомов', 'error')
+      return
+    }
+    setView('flow')
+    void startFlow({ startAlbumId: album.id, sourceTitle: album.title })
+  }, [browsePage, savedAlbum, savedAlbums, startFlow, toast])
+
+  /** F2-1: поток по жанру — артисты из кэша genres.json. */
+  const startFlowFromGenre = useCallback(
+    (genreId: string, genreName: string) => {
+      setView('flow')
+      void startFlow({ startGenre: genreId, sourceTitle: `жанр: ${genreName}` })
+    },
+    [startFlow]
+  )
+
   const saveFlow = useCallback(async () => {
     setFlowSaving(true)
     try {
-      const tracks = await window.undertow.flowTracks()
+      // F1-5: сохраняем фактическую очередь сессии, а не весь stream: поток
+      // держит в очереди ближайшие треки, остальное — история для refill.
+      const actual = queueState.queue
+      const tracks = actual.length ? actual : await window.undertow.flowTracks()
       if (!tracks.length) throw new Error('В потоке пока нет треков')
       const date = fmtDayShort(Date.now())
       const playlist = await window.undertow.playlistCreate(`Течение · ${date}`)
@@ -1141,21 +1254,25 @@ export default function App() {
     } finally {
       setFlowSaving(false)
     }
-  }, [toast])
+  }, [queueState.queue, toast])
 
   const flowFeedback = useCallback(
-    async (action: 'more' | 'less' | 'skipArtist', t: Track) => {
+    async (
+      action: 'more' | 'less' | 'skipArtist',
+      t: Track,
+      opts?: { silent?: boolean }
+    ) => {
       try {
         const res = await window.undertow.flowFeedback(action, t)
         if (res.tracks.length) engineRef.current?.appendQueue(res.tracks)
         if (action === 'more') {
-          toast(res.tracks.length ? 'Добавил ещё такого же' : 'Этот артист будет звучать чаще')
+          if (!opts?.silent) toast(res.tracks.length ? 'Добавил похожие треки' : 'Этот артист будет звучать чаще')
         } else if (action === 'less') {
           suppressSkipRef.current = t.id
           window.setTimeout(() => {
             if (suppressSkipRef.current === t.id) suppressSkipRef.current = null
           }, 3000)
-          toast('Больше не поставлю этот трек')
+          if (!opts?.silent) toast('Больше не поставлю этот трек')
           void engineRef.current?.next()
         } else {
           suppressSkipRef.current = t.id
@@ -1163,7 +1280,7 @@ export default function App() {
             if (suppressSkipRef.current === t.id) suppressSkipRef.current = null
           }, 3000)
           engineRef.current?.removeUpcomingByArtist(t.artist)
-          toast(`Пропускаю ${t.artist || 'артиста'} в этом течении`)
+          if (!opts?.silent) toast(`Пропускаю ${t.artist || 'артиста'} в этом течении`)
           void engineRef.current?.next()
         }
       } catch (e) {
@@ -1193,6 +1310,33 @@ export default function App() {
       .catch(() => undefined)
     return () => {
       alive = false
+    }
+  }, [flowActive, track?.id])
+
+  /**
+   * F1-5: id треков текущего Течения — для бейджа «Течение» в очередях.
+   * Запрашиваем один раз при включении потока и на каждой смене трека
+   * (с небольшой задержкой: main фиксирует маршрут после flowPlayed).
+   * Пока идёт воспроизведение, по таймеру не опрашиваем — не спамим IPC.
+   */
+  const [flowIds, setFlowIds] = useState<ReadonlySet<string>>(() => new Set())
+  useEffect(() => {
+    if (!flowActive) {
+      setFlowIds((prev) => (prev.size ? new Set() : prev))
+      return
+    }
+    let alive = true
+    const timer = window.setTimeout(() => {
+      void window.undertow
+        .flowRouteIds()
+        .then((ids) => {
+          if (alive) setFlowIds(new Set(ids))
+        })
+        .catch(() => undefined)
+    }, 350)
+    return () => {
+      alive = false
+      window.clearTimeout(timer)
     }
   }, [flowActive, track?.id])
 
@@ -1777,6 +1921,7 @@ export default function App() {
               onOpenArtist={openArtist}
               onRadio={() => void startRadio({ id: browse.id, name: browse.name ?? browse.title })}
               onFlow={startFlowFrom}
+              onFlowAlbum={startFlowFromAlbum}
               radioLoading={radioLoading}
               onAddToPlaylist={setPickerTrack}
               onSimilar={similarProp}
@@ -1833,7 +1978,9 @@ export default function App() {
               playing={snap.playing}
               active={flowActive}
               loading={flowLoading}
-              onStart={(options) => void startFlow(options)}
+              flowEnded={flowEnded}
+              onStart={(options) => startFlow(options)}
+              onStartGenre={startFlowFromGenre}
               onResume={() => void resumeFlow()}
               onPlayFlow={playFlowTrack}
               onToggle={toggle}
@@ -1896,6 +2043,7 @@ export default function App() {
               onAddToPlaylist={setPickerTrack}
               onSimilar={similarProp}
               onFlow={startFlowFrom}
+              onStartFlow={startFlowFromPlaylist}
               onOpenArtist={openArtist}
               onOpenAlbum={openAlbum}
               onToast={toast}
@@ -2093,6 +2241,7 @@ export default function App() {
           queue={queueState.queue}
           queueIndex={queueState.index}
           queueShuffled={queueState.shuffled}
+          flowIds={flowIds}
           onQueuePlay={(i) => void engineRef.current?.playAt(i)}
           onQueueMove={(from, to) => engineRef.current?.moveInQueue(from, to)}
           onQueueRemove={(i) => engineRef.current?.removeFromQueue(i)}
@@ -2133,7 +2282,7 @@ export default function App() {
           onFlow={() => startFlowFromTrack(track)}
           radioLoading={radioLoading}
           onAddToPlaylist={() => setPickerTrack(track)}
-          escBlocked={Boolean(pickerTrack) || palette !== null || closeAsk}
+          escBlocked={Boolean(pickerTrack) || palette !== null || closeAsk || flowStopAsk !== null}
           onClose={() => {
             setTheaterOpen(false)
             setVersions(null)
@@ -2162,6 +2311,7 @@ export default function App() {
           shuffled={queueState.shuffled}
           repeat={repeat}
           playing={snap.playing}
+          flowIds={flowIds}
           onClose={() => setQueueOpen(false)}
           onPlay={(i) => void engineRef.current?.playAt(i)}
           onMove={(from, to) => engineRef.current?.moveInQueue(from, to)}
@@ -2209,6 +2359,18 @@ export default function App() {
           onShuffle={(on) => engineRef.current?.setShuffle(on)}
           onCycleRepeat={() => engineRef.current?.cycleRepeat()}
           onRestore={() => void window.undertow.setMini(false)}
+        />
+      ) : null}
+
+      {/* F1-5: ручной выбор трека не должен молча выключать Течение */}
+      {flowStopAsk ? (
+        <ConfirmDialog
+          title="Остановить Течение?"
+          text={`Сейчас играет Течение. «${flowStopAsk.track.title}» включится вручную, а поток остановится. Вкусы и настройки сохранятся — вернуться можно кнопкой «Запустить течение».`}
+          confirmLabel="Остановить"
+          cancelLabel="Отмена"
+          onConfirm={confirmFlowStop}
+          onCancel={cancelFlowStop}
         />
       ) : null}
 

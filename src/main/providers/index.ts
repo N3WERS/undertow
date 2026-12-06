@@ -31,7 +31,7 @@ import * as lyrics from '../lyrics'
 import { log } from '../log'
 import { ErrorCodes, ProviderError, isProviderError, isYandexAuthError } from '../errors'
 import { userMessage } from './types'
-import type { BrowsePage, ResolvedStream, Section, Track } from '../../shared/types'
+import type { BrowsePage, FlowReport, ResolvedStream, Section, Track } from '../../shared/types'
 
 export interface ProviderState {
   youtube: {
@@ -326,6 +326,11 @@ export function flowRoute(trackId: string): flow.FlowRoute | null {
   return flow.route(trackId)
 }
 
+/** F1-5: пометки «из течения» в очереди. */
+export function flowRouteIds(): string[] {
+  return flow.routeIds()
+}
+
 export function flowFeedback(
   action: flow.FlowFeedback,
   track: Track
@@ -346,7 +351,7 @@ export function flowPlayed(track: Track): void {
 }
 
 export function flowListen(
-  action: 'completed' | 'skipped',
+  action: 'completed' | 'skipped' | 'partial',
   track: Track,
   playedSeconds = 0
 ): void {
@@ -355,6 +360,11 @@ export function flowListen(
 
 export function flowLast(): flow.LastFlowInfo {
   return flow.lastFlow()
+}
+
+/** F2-2: локальный отчёт «Течения» за N дней. */
+export function flowReport(days = 7): FlowReport {
+  return flow.weeklyReport(days)
 }
 
 export function flowResume(): {

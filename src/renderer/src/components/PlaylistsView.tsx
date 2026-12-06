@@ -22,6 +22,8 @@ interface Props {
   onAddToPlaylist?: (track: Track) => void
   onSimilar?: (track: Track) => void
   onFlow?: (tracks: Track[], title: string) => void
+  /** F2-1: запуск потока именно из плейлиста (по id, с учётом его треков в main). */
+  onStartFlow?: (playlistId: string, title: string) => void
   onToast: (text: string, kind?: 'info' | 'error') => void
   /** чтобы App мог обновить счётчики/тосты при изменении списка */
   onChanged?: () => void
@@ -42,6 +44,7 @@ export default function PlaylistsView({
   onAddToPlaylist,
   onSimilar,
   onFlow,
+  onStartFlow,
   onToast,
   onChanged
 }: Props) {
@@ -269,6 +272,18 @@ export default function PlaylistsView({
                 течение
               </button>
             ) : null}
+            {/* F2-1: поток строится по самому плейлисту (его треки — якоря в main) */}
+            {onStartFlow ? (
+              <button
+                className="ghost-btn flow-from-btn"
+                disabled={!playlist.count}
+                title={`Течение из плейлиста «${playlist.title}»`}
+                onClick={() => onStartFlow(playlist.id, playlist.title)}
+              >
+                <IconWave width={13} height={13} />
+                из плейлиста
+              </button>
+            ) : null}
             <button
               className="ghost-btn"
               disabled={!playlist.tracks.length}
@@ -365,17 +380,31 @@ export default function PlaylistsView({
       ) : items.length ? (
         <div className="playlist-grid">
           {items.map((p) => (
-            <button key={p.id} className="playlist-card" onClick={() => void open(p.id)}>
-              <div className="playlist-cover">
-                {p.coverUrl ? (
-                  <img src={p.coverUrl} alt="" loading="lazy" />
-                ) : (
-                  <span className="playlist-cover-empty">♪</span>
-                )}
-              </div>
-              <div className="playlist-card-title">{p.title}</div>
-              <div className="playlist-card-sub">{tracksCount(p.count)}</div>
-            </button>
+            <div className="playlist-card-wrap" key={p.id}>
+              <button className="playlist-card" onClick={() => void open(p.id)}>
+                <div className="playlist-cover">
+                  {p.coverUrl ? (
+                    <img src={p.coverUrl} alt="" loading="lazy" />
+                  ) : (
+                    <span className="playlist-cover-empty">♪</span>
+                  )}
+                </div>
+                <div className="playlist-card-title">{p.title}</div>
+                <div className="playlist-card-sub">{tracksCount(p.count)}</div>
+              </button>
+              {onStartFlow ? (
+                <button
+                  className="playlist-card-flow"
+                  disabled={!p.count}
+                  title={`Течение из плейлиста «${p.title}»`}
+                  aria-label={`Течение из плейлиста «${p.title}»`}
+                  onClick={() => onStartFlow(p.id, p.title)}
+                >
+                  <IconWave width={12} height={12} />
+                  течение
+                </button>
+              ) : null}
+            </div>
           ))}
         </div>
       ) : (
