@@ -47,6 +47,60 @@ export function canCommitSwitch(g: SwitchGuard): boolean {
 }
 
 /**
+ * Состояние входящего слота в момент отложенного коммита.
+ *
+ * Между `play()` на входящем элементе и срабатыванием таймера коммита
+ * проходят миллисекунды (gapless) или секунды (кроссфейд). За это время
+ * входящий поток мог оборваться: прокси отдаёт 502, googlevideo рвёт
+ * соединение, элемент ловит MEDIA_ERR_*. Старый `canCommitSwitch` этого не
+ * видел и «включал» пустой слот: в панели новый трек, в динамиках тишина,
+ * а `playing` остаётся true — поэтому пользователь жал play несколько раз.
+ */
+export interface IncomingState {
+  /** что движок считает загруженным в этот слот */
+  loadedId: string | null
+  /** у медиаэлемента выставлена ошибка (MEDIA_ERR_*) */
+  error: boolean
+  /** HTMLMediaElement.readyState */
+  readyState: number
+  /** HTMLMediaElement.paused */
+  paused: boolean
+}
+
+/** Может ли входящий слот реально звучать прямо сейчас. */
+export function incomingPlayable(state: IncomingState, expectedId: string | null): boolean {
+  if (!expectedId) return false
+  // слот перезаписан/освобождён (например, обработчиком «preload failed»)
+  if (state.loadedId !== expectedId) return false
+  if (state.error) return false
+  // readyState < HAVE_CURRENT_DATA: play() ещё не дал звука
+  if (state.readyState < 2) return false
+  if (state.paused) return false
+  return true
+}
+
+export type CommitAction = 'commit' | 'skip' | 'recover'
+
+/**
+ * Судьба отложенного переключения.
+ *
+ * skip    — состояние устарело (пауза/новый переход/уничтожение), молчим;
+ * commit  — входящий жив, очередь та же, переключаем;
+ * recover — «включать» этот слот нельзя: входящий мёртв или очередь сдвинулась.
+ *           Пересобираем переход обычным путём (hardSwitch со свежим resolve),
+ *           вместо того чтобы коммитить тишину или навсегда залипнуть в
+ *           `switching = true` (тогда `ended` больше не обрабатывается).
+ */
+export function commitAction(g: SwitchGuard & { incoming: IncomingState }): CommitAction {
+  if (g.destroyed) return 'skip'
+  if (!g.playing) return 'skip'
+  if (g.token !== g.currentToken) return 'skip'
+  if (g.expectedId !== g.actualId) return 'recover'
+  if (!incomingPlayable(g.incoming, g.expectedId)) return 'recover'
+  return 'commit'
+}
+
+/**
  * Целевые значения гейнов слотов после отмены кроссфейда: активный — 1,
  * входящий — 0. Возвращает пару в порядке [slot0, slot1].
  */

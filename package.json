@@ -1,6 +1,6 @@
 {
   "name": "undertow",
-  "version": "0.9.5",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "Undertow — personal music streaming client",
@@ -19,7 +19,8 @@
     "verify:release": "node --experimental-strip-types scripts/verify-release.ts",
     "build:helper": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-helper.ps1",
     "zapret:manifest": "node --experimental-strip-types scripts/zapret-manifest.ts",
-    "lint": "oxlint src"
+    "lint": "oxlint src",
+    "ytdlp:dev": "node scripts/dev-ytdlp.mjs"
   },
   "devDependencies": {
     "@types/react": "^19.3.0",

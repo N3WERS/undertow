@@ -2,12 +2,15 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   canCommitSwitch,
+  commitAction,
+  incomingPlayable,
   otherSlot,
   retryShouldApply,
   shouldPauseLoser,
   steadyGainTargets,
   trimQueueOverflow,
   watchdogShouldFire,
+  type IncomingState,
   type SwitchGuard
 } from './switch.ts'
 
@@ -159,5 +162,85 @@ describe('trimQueueOverflow (A-13)', () => {
     assert.deepEqual(trimQueueOverflow(0, -1, 0), { drop: 0, keep: 0, index: 0 })
     const trim = trimQueueOverflow(10, 9, Number.NaN)
     assert.equal(trim.index + trim.drop, 9)
+  })
+})
+
+/** Входящий слот в «живом» состоянии — база для тестов коммита. */
+const okIncoming: IncomingState = {
+  loadedId: 'a',
+  error: false,
+  readyState: 4,
+  paused: false
+}
+
+const commitGuard = (
+  patch: Partial<SwitchGuard & { incoming: IncomingState }> = {}
+): SwitchGuard & { incoming: IncomingState } => ({
+  ...okGuard,
+  ...patch,
+  incoming: patch.incoming ?? okIncoming
+})
+
+describe('incomingPlayable: входящий слот реально звучит', () => {
+  it('валидный поток, данные есть, элемент не на паузе', () => {
+    assert.equal(incomingPlayable(okIncoming, 'a'), true)
+  })
+
+  it('слот освобождён обработчиком ошибки — не играет', () => {
+    assert.equal(incomingPlayable({ ...okIncoming, loadedId: null }, 'a'), false)
+  })
+
+  it('в слоте другой трек (перезаписан) — не играет', () => {
+    assert.equal(incomingPlayable({ ...okIncoming, loadedId: 'z' }, 'a'), false)
+  })
+
+  it('MEDIA_ERR_* на элементе — не играет', () => {
+    assert.equal(incomingPlayable({ ...okIncoming, error: true }, 'a'), false)
+  })
+
+  it('readyState < 2: play() ещё не дал звука', () => {
+    assert.equal(incomingPlayable({ ...okIncoming, readyState: 1 }, 'a'), false)
+  })
+
+  it('элемент на паузе (play() отменили подменой src) — не играет', () => {
+    assert.equal(incomingPlayable({ ...okIncoming, paused: true }, 'a'), false)
+  })
+
+  it('без ожидаемого id коммитить нечего', () => {
+    assert.equal(incomingPlayable(okIncoming, null), false)
+  })
+})
+
+describe('commitAction: судьба отложенного перехода', () => {
+  it('живой входящий и та же очередь — коммитим', () => {
+    assert.equal(commitAction(commitGuard()), 'commit')
+  })
+
+  it('входящий оборвался — пересобираем переход, а не включаем тишину', () => {
+    assert.equal(commitAction(commitGuard({ incoming: { ...okIncoming, error: true } })), 'recover')
+  })
+
+  it('входящий на паузе — recover (баг «трек сменился, но не играет»)', () => {
+    assert.equal(commitAction(commitGuard({ incoming: { ...okIncoming, paused: true } })), 'recover')
+  })
+
+  it('слот очищен ошибкой — recover', () => {
+    assert.equal(commitAction(commitGuard({ incoming: { ...okIncoming, loadedId: null } })), 'recover')
+  })
+
+  it('очередь сдвинулась за время фейда — recover, а не залипший switching', () => {
+    assert.equal(commitAction(commitGuard({ actualId: 'b' })), 'recover')
+  })
+
+  it('пауза пользователя — молчим', () => {
+    assert.equal(commitAction(commitGuard({ playing: false })), 'skip')
+  })
+
+  it('новый переход/ручное переключение — старый таймер молчит', () => {
+    assert.equal(commitAction(commitGuard({ currentToken: 8 })), 'skip')
+  })
+
+  it('уничтоженный движок — молчим', () => {
+    assert.equal(commitAction(commitGuard({ destroyed: true })), 'skip')
   })
 })

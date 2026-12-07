@@ -67,7 +67,9 @@ import type {
   FlowSeed,
   FlowStats,
   FlowTier,
-  LastFlowInfo
+  FlowTimelineItem,
+  LastFlowInfo,
+  TasteArtist
 } from '../shared/types'
 export type {
   FlowAnchor,
@@ -80,7 +82,9 @@ export type {
   FlowSeed,
   FlowStats,
   FlowTier,
-  LastFlowInfo
+  FlowTimelineItem,
+  LastFlowInfo,
+  TasteArtist
 } from '../shared/types'
 
 const MAX_STREAM = 700
@@ -289,6 +293,12 @@ let discoveriesMap = new Map<string, Discovery>()
 let trackTaste = new Map<string, TasteEntry>()
 /** имя артиста → накопленный вкус: чаще/реже. */
 let artistTaste = new Map<string, TasteEntry>()
+/**
+ * Идея 10: артисты, чью оценку пользователь выставил вручную, и их
+ * отображаемые имена (ключ taste-файла — нормализованное имя).
+ */
+let manualArtists = new Set<string>()
+let artistNames = new Map<string, string>()
 
 /**
  * F0-4: память прослушанного между сессиями. Раньше `used/keys` жили только
@@ -520,7 +530,9 @@ function saveTasteNow(): void {
   saveFlowStore('flow-taste.json', {
     v: 2,
     tracks: Object.fromEntries(trackTaste),
-    artists: Object.fromEntries(artistTaste)
+    artists: Object.fromEntries(artistTaste),
+    manual: [...manualArtists],
+    names: Object.fromEntries(artistNames)
   })
 }
 
@@ -609,6 +621,50 @@ export function resume(): { tracks: Track[]; info: FlowInfo; queue: Track[]; ind
   return { tracks: session.stream, info: info(), queue: sessionQueue, index: sessionIndex }
 }
 
+/**
+ * Идея 4: история сыгранного для «Реки сессии».
+ *
+ * Берём stream (что поток реально выдал) и playedAt (когда трек играл), плюс
+ * маршруты «почему он здесь». После перезапуска данные читаются из
+ * persisted-сессии: река должна переживать закрытие приложения.
+ */
+export function timeline(limit = 60): FlowTimelineItem[] {
+  const max = Math.max(1, Math.min(Math.floor(Number(limit) || 60), 200))
+  if (session) return buildTimeline(session.stream, session.playedAt, session.routes, max)
+  const parsed = readSession()
+  if (!parsed) return []
+  const rawRoutes = parsed.s.routes
+  const routes = new Map<string, FlowRoute>(
+    Array.isArray(rawRoutes) ? (rawRoutes as [string, FlowRoute][]) : []
+  )
+  const rawStream = parsed.s.stream
+  const stream = Array.isArray(rawStream) ? (rawStream as Track[]) : []
+  const rawPlayedAt = parsed.s.playedAt
+  const playedAt =
+    rawPlayedAt && typeof rawPlayedAt === 'object'
+      ? (rawPlayedAt as Record<string, number>)
+      : {}
+  return buildTimeline(stream, playedAt, routes, max)
+}
+
+/** Общая сборка «реки»: порядок по времени, маршруты — если ещё в памяти. */
+function buildTimeline(
+  stream: Track[],
+  playedAt: Record<string, number>,
+  routes: Map<string, FlowRoute>,
+  limit: number
+): FlowTimelineItem[] {
+  const items: FlowTimelineItem[] = stream.map((track) => ({
+    track,
+    playedAt: Number(playedAt[track.id]) || 0,
+    route: routes.get(track.id)
+  }))
+  // stream уже хронологический; сортируем по времени там, где оно известно,
+  // чтобы «река» не путалась после повторного проигрывания трека
+  items.sort((a, b) => (a.playedAt || 0) - (b.playedAt || 0))
+  return items.slice(-limit)
+}
+
 /** Очередь, которую сейчас показывает плеер, — для точного продолжения. */
 export function setQueue(queue: Track[], index: number): void {
   sessionQueue = Array.isArray(queue) ? queue : []
@@ -633,11 +689,25 @@ function loadFlowStores(): void {
   const taste = readJson<unknown>(flowStorePath('flow-taste.json'), { fallback: {} })
   trackTaste = new Map()
   artistTaste = new Map()
+  manualArtists = new Set()
+  artistNames = new Map()
   const now = Date.now()
   const value = (taste.value ?? {}) as {
     v?: number
     tracks?: Record<string, unknown>
     artists?: Record<string, unknown>
+    manual?: unknown
+    names?: Record<string, unknown>
+  }
+  // Идея 10: ручные пометки и красивые имена живут рядом с оценками.
+  if (Array.isArray(value.manual)) {
+    for (const raw of value.manual) {
+      const key = flat(String(raw))
+      if (key) manualArtists.add(key)
+    }
+  }
+  for (const [key, raw] of Object.entries(value.names ?? {})) {
+    if (typeof raw === 'string' && raw.trim()) artistNames.set(flat(key), raw.trim())
   }
   if (value.v === 2) {
     for (const [id, raw] of Object.entries(value.tracks ?? {})) {
@@ -793,6 +863,13 @@ function flat(s: string): string {
     .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
+}
+
+/** Запоминает человеческое имя артиста: ключ вкуса нормализован. */
+function rememberArtistName(key: string, name: string): void {
+  const clean = name?.trim()
+  if (!key || !clean) return
+  if (artistNames.get(key) !== clean) artistNames.set(key, clean)
 }
 
 /** Ключ трека по названию: без фитов и скобок, слова по алфавиту. */
@@ -1364,7 +1441,10 @@ function poolWeight(s: Session, pool: Pool, wantNew: boolean): number {
     if (s.boosted.has(key)) weight *= 2.5
     if (s.included.has(key)) weight *= 1.6
     // Накопленный вкус артиста: ±10 очков меняют частоту в 1.5–2.5 раза.
-    weight *= Math.max(0.2, 1 + tasteOf(artistTaste, key) * 0.05)
+    // Идея 10: ручная настройка действует заметнее авто-обучения.
+    const taste = tasteOf(artistTaste, key)
+    const manual = manualArtists.has(key)
+    weight *= Math.max(manual ? 0.1 : 0.2, 1 + taste * (manual ? 0.12 : 0.05))
     // Усталость артиста внутри сессии.
     const count = s.artistCounts.get(key) ?? 0
     weight *= Math.max(0.25, 1 - count * 0.2)
@@ -2329,6 +2409,7 @@ export function listen(
   const anchorId = route?.anchorId
   const artist = artistOf(track)
   const artistKey = flat(artist)
+  rememberArtistName(artistKey, artist)
   const duration = track.durationSec && track.durationSec > 0 ? track.durationSec : 0
   const ratio = duration > 0 ? Math.max(0, Math.min(1, playedSeconds / duration)) : null
   s.stats.seconds += Math.max(0, Math.round(playedSeconds))
@@ -2369,6 +2450,8 @@ export function resetTaste(): FlowInfo {
   artistTaste.clear()
   trackTaste.clear()
   blockedArtists.clear()
+  manualArtists.clear()
+  artistNames.clear()
   saveFlowStore('flow-blocked.json', [])
   if (session) {
     session.anchorScore.clear()
@@ -2393,6 +2476,7 @@ export function setNovelty(value: number): FlowInfo {
 async function addSeedArtist(s: Session, name: string): Promise<boolean> {
   const key = flat(name)
   if (!key) return false
+  rememberArtistName(key, name)
   s.excluded.delete(key)
   s.blocked.delete(key)
   s.included.add(key)
@@ -2463,6 +2547,7 @@ export async function feedback(
   if (!s) return { tracks: [] }
   const artist = artistOf(track)
   const artistKey = flat(artist)
+  rememberArtistName(artistKey, artist)
   s.used.add(track.id)
   s.keys.add(trackKey(track))
 
@@ -2543,4 +2628,109 @@ export function weeklyReport(days = 7): FlowReport & { newArtists: number } {
 export function blocked(): string[] {
   loadFlowStores()
   return [...blockedArtists]
+}
+
+/** Идея 10: человекочитаемое имя из нормализованного ключа. */
+function displayName(key: string): string {
+  return key.replace(/(^|[\s-])(\p{L})/gu, (_m, p1: string, p2: string) => p1 + p2.toUpperCase())
+}
+
+/** Идея 10: «Вкусы» — то, что поток запомнил об артистах. */
+export function tasteList(limit = 200): TasteArtist[] {
+  loadFlowStores()
+  const seedNames = new Map<string, string>()
+  for (const seed of seeds()) seedNames.set(flat(seed.name), seed.name)
+  const keys = new Set<string>([...artistTaste.keys(), ...manualArtists, ...blockedArtists])
+  const items: TasteArtist[] = []
+  for (const key of keys) {
+    items.push({
+      name: artistNames.get(key) ?? seedNames.get(key) ?? displayName(key),
+      key,
+      score: Math.round((artistTaste.get(key)?.score ?? 0) * 10) / 10,
+      manual: manualArtists.has(key),
+      blocked: blockedArtists.has(key)
+    })
+  }
+  items.sort(
+    (a, b) =>
+      Number(b.blocked) - Number(a.blocked) ||
+      Math.abs(b.score) - Math.abs(a.score) ||
+      a.name.localeCompare(b.name, 'ru')
+  )
+  return items.slice(0, Math.max(1, Math.min(500, Math.round(limit))))
+}
+
+/**
+ * Идея 10: ручная правка вкуса.
+ *
+ * - число −2…+2 — «реже ↔ чаще»: оценка артиста становится кратной 3 очкам,
+ *   ручную пометку затухание не съедает (TTL всё равно есть, но оценка
+ *   перезаписывается при каждом изменении);
+ * - 'block' — «не ставить»: глобальный бан + чистка пулов текущей сессии;
+ * - 'reset' — вернуть артиста авто-обучению.
+ */
+export function tasteSet(name: string, value: number | 'block' | 'reset'): TasteArtist[] {
+  loadFlowStores()
+  const key = flat(name)
+  if (!key) return tasteList()
+  rememberArtistName(key, name)
+  const s = session
+
+  if (value === 'reset') {
+    artistTaste.delete(key)
+    manualArtists.delete(key)
+    artistNames.delete(key)
+    const wasBlocked = blockedArtists.delete(key)
+    if (wasBlocked) saveFlowStore('flow-blocked.json', [...blockedArtists])
+    if (s) {
+      s.blocked.delete(key)
+      s.excluded.delete(key)
+      s.boosted.delete(key)
+      s.included.delete(key)
+    }
+    saveTaste()
+    saveSession()
+    return tasteList()
+  }
+
+  if (value === 'block') {
+    manualArtists.add(key)
+    blockedArtists.add(key)
+    // Ниже порога isArtistTasteBlocked (-8): авто-обучение не должно
+    // «разбанить» артиста одним случайным дослушиванием.
+    artistTaste.set(key, { score: ARTIST_BLOCK_SCORE - 2, at: Date.now() })
+    saveFlowStore('flow-blocked.json', [...blockedArtists])
+    if (s) {
+      s.blocked.add(key)
+      s.excluded.add(key)
+      s.included.delete(key)
+      s.boosted.delete(key)
+      s.pools = s.pools.filter((p) => flat(p.name) !== key)
+      s.trackPools = s.trackPools.filter((p) => !p.anchor || flat(artistOf(p.anchor)) !== key)
+      s.seeds = s.seeds.filter((seed) => flat(seed.name) !== key)
+    }
+    saveTaste()
+    saveSession()
+    return tasteList()
+  }
+
+  const pos = Math.max(-2, Math.min(2, Math.round(Number(value) || 0)))
+  if (pos === 0) {
+    // «нейтрально» возвращает артиста авто-обучению
+    artistTaste.delete(key)
+    manualArtists.delete(key)
+  } else {
+    manualArtists.add(key)
+    artistTaste.set(key, { score: pos * 3, at: Date.now() })
+    if (blockedArtists.delete(key)) saveFlowStore('flow-blocked.json', [...blockedArtists])
+    if (s) {
+      s.blocked.delete(key)
+      s.excluded.delete(key)
+      if (pos > 0) s.boosted.add(key)
+      else s.boosted.delete(key)
+    }
+  }
+  saveTaste()
+  saveSession()
+  return tasteList()
 }

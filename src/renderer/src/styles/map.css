@@ -1,0 +1,709 @@
+/* ==================== Идея 9: «Карта музыки» ============================== */
+/*
+ * Карта рисуется на canvas; здесь — только каркас экрана: шапка с поиском,
+ * рамка холста, оверлеи состояний, всплывающая карточка артиста и подсказки.
+ * Цвета берём из переменных темы (base.css / flow.css), новых палитр не вводим.
+ */
+
+.music-map {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+}
+
+/* ------------------------------- шапка ----------------------------------- */
+
+.music-map-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.music-map-heading {
+  min-width: 0;
+}
+
+.music-map-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+}
+
+.music-map-sub {
+  margin: 3px 0 0;
+  color: var(--text-mute);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.music-map-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.music-map-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 232px;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-mute);
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+.music-map-search:focus-within {
+  border-color: rgba(55, 214, 207, 0.35);
+  background: rgba(55, 214, 207, 0.035);
+}
+
+.music-map-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+  user-select: text;
+  appearance: none;
+}
+
+.music-map-search input::placeholder {
+  color: var(--text-mute);
+}
+
+.music-map-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.music-map-search input:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.music-map-search-clear {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-mute);
+  cursor: pointer;
+}
+
+.music-map-search-clear:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.music-map-refreshing {
+  color: var(--text-mute);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.music-map-hint {
+  margin: -4px 0 0;
+  color: var(--text-mute);
+  font-size: 10.5px;
+}
+
+/* ------------------------------- ошибки ---------------------------------- */
+
+.music-map-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 13px;
+  border: 1px solid rgba(255, 138, 138, 0.32);
+  border-radius: 11px;
+  background: rgba(255, 138, 138, 0.07);
+  color: #ffc9c9;
+  font-size: 11.5px;
+}
+
+.music-map-error button {
+  flex: none;
+  min-height: 27px;
+  padding: 0 11px;
+  border: 1px solid rgba(255, 138, 138, 0.42);
+  border-radius: 7px;
+  background: rgba(255, 138, 138, 0.1);
+  color: #ffd9d9;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.music-map-error button:hover {
+  background: rgba(255, 138, 138, 0.18);
+}
+
+/* ------------------------------ рамка карты ------------------------------ */
+
+.music-map-frame {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 390px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background:
+    radial-gradient(120% 90% at 50% 0%, rgba(20, 34, 48, 0.75) 0%, transparent 62%),
+    radial-gradient(80% 70% at 50% 100%, rgba(8, 14, 20, 0.9) 0%, transparent 70%),
+    #080c12;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.015);
+}
+
+.music-map-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  outline: none;
+  user-select: none;
+}
+
+.music-map-canvas:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.55);
+  outline-offset: -2px;
+}
+
+/* ---------------------------- скелетон карты ----------------------------- */
+
+.music-map-skeleton {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.music-map-skeleton::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.025) 50%, transparent 100%),
+    radial-gradient(50% 46% at 50% 50%, rgba(55, 214, 207, 0.03), transparent 72%);
+  animation: music-map-scan 2.6s ease-in-out infinite;
+}
+
+.music-map-skeleton-dot {
+  position: absolute;
+  border-radius: 50%;
+  background: rgba(55, 214, 207, 0.34);
+  box-shadow: 0 0 9px rgba(55, 214, 207, 0.18);
+  animation: music-map-pulse 1.7s ease-in-out infinite alternate;
+}
+
+.music-map-skeleton-note {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: var(--text-mute);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+@keyframes music-map-pulse {
+  from {
+    opacity: 0.22;
+    transform: scale(0.82);
+  }
+  to {
+    opacity: 0.9;
+    transform: scale(1.08);
+  }
+}
+
+@keyframes music-map-scan {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* ------------------------ пустое/ошибочное состояние --------------------- */
+
+.music-map-state {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 4px;
+  padding: 28px 24px;
+  text-align: center;
+}
+
+.music-map-state-icon {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  margin-bottom: 7px;
+  border: 1px solid rgba(55, 214, 207, 0.22);
+  border-radius: 50%;
+  background: rgba(55, 214, 207, 0.07);
+  color: var(--accent);
+}
+
+.music-map-state-icon.is-error {
+  border-color: rgba(255, 138, 138, 0.32);
+  background: rgba(255, 138, 138, 0.08);
+  color: #ff9b8a;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.music-map-state h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.music-map-state p {
+  max-width: 420px;
+  margin: 3px 0 11px;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.music-map-retry {
+  min-height: 31px;
+  padding: 0 14px;
+  border: 1px solid rgba(55, 214, 207, 0.3);
+  border-radius: 999px;
+  background: rgba(55, 214, 207, 0.08);
+  color: #b8efe9;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.music-map-retry:hover {
+  border-color: rgba(55, 214, 207, 0.5);
+  background: rgba(55, 214, 207, 0.14);
+}
+
+/* --------------------------- подсказка при hover ------------------------- */
+
+.music-map-tooltip {
+  position: absolute;
+  z-index: 6;
+  max-width: 220px;
+  overflow: hidden;
+  padding: 4px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 7px;
+  background: rgba(9, 14, 20, 0.95);
+  color: var(--text);
+  font-size: 10.5px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.48);
+  pointer-events: none;
+  transform: translate(-50%, -100%);
+}
+
+/* --------------------------- карточка артиста ---------------------------- */
+
+.music-map-panel {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  width: 268px;
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  padding: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 14px;
+  background: rgba(11, 18, 27, 0.94);
+  box-shadow:
+    0 22px 48px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(55, 214, 207, 0.035);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  scrollbar-width: thin;
+  user-select: text;
+}
+
+.music-map-panel-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 23px;
+  height: 23px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-mute);
+  cursor: pointer;
+}
+
+.music-map-panel-close:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.music-map-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-right: 20px;
+}
+
+.music-map-panel-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 42px;
+  height: 42px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: rgba(55, 214, 207, 0.1);
+  object-fit: cover;
+}
+
+.music-map-panel-avatar.is-letter {
+  color: #9debe5;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.music-map-panel-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.music-map-panel-copy b {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.music-map-panel-copy span {
+  color: var(--text-mute);
+  font-size: 10px;
+}
+
+.music-map-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.music-map-chip {
+  padding: 2px 7px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-dim);
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
+.music-map-chip.is-more {
+  border-color: rgba(55, 214, 207, 0.2);
+  background: rgba(55, 214, 207, 0.07);
+  color: #9debe5;
+}
+
+.music-map-panel-muted {
+  margin: 0;
+  color: var(--text-mute);
+  font-size: 10px;
+}
+
+.music-map-panel-weight {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.music-map-panel-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.music-map-btn {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    color 0.14s ease,
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+.music-map-btn:hover {
+  color: var(--text);
+  border-color: rgba(55, 214, 207, 0.38);
+  background: rgba(55, 214, 207, 0.07);
+}
+
+.music-map-btn.is-primary {
+  border-color: transparent;
+  background: linear-gradient(135deg, #37d6cf, #6f8cff);
+  color: #04110f;
+  font-weight: 600;
+}
+
+.music-map-btn.is-primary:hover {
+  color: #04110f;
+  filter: brightness(1.07);
+}
+
+.music-map-btn:focus-visible,
+.music-map-retry:focus-visible,
+.music-map-panel-close:focus-visible,
+.music-map-search-clear:focus-visible,
+.music-map-error button:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.65);
+  outline-offset: 2px;
+}
+
+/* --------------------------- легенда и подсказки ------------------------- */
+
+.music-map-legend {
+  position: absolute;
+  bottom: 10px;
+  left: 12px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 4px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  border-radius: 999px;
+  background: rgba(7, 12, 18, 0.55);
+  color: var(--text-mute);
+  font-size: 9.5px;
+  pointer-events: none;
+}
+
+.music-map-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.music-map-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgba(143, 163, 187, 0.85);
+}
+
+.music-map-dot.is-liked {
+  background: var(--accent);
+  box-shadow: 0 0 6px rgba(55, 214, 207, 0.55);
+}
+
+.music-map-help {
+  position: absolute;
+  right: 12px;
+  bottom: 11px;
+  z-index: 2;
+  margin: 0;
+  color: rgba(154, 171, 192, 0.52);
+  font-size: 9px;
+  pointer-events: none;
+}
+
+/* ------------------------------- адаптив --------------------------------- */
+
+@media (max-width: 1080px) {
+  .music-map-panel {
+    width: 244px;
+  }
+}
+
+@media (max-width: 900px) {
+  .music-map-frame {
+    min-height: 340px;
+  }
+
+  .music-map-help {
+    display: none;
+  }
+
+  .music-map-panel {
+    top: auto;
+    right: 10px;
+    bottom: 10px;
+    left: 10px;
+    width: auto;
+    max-height: 52%;
+    padding: 13px;
+  }
+
+  .music-map-legend {
+    display: none;
+  }
+}
+
+@media (max-width: 700px) {
+  .music-map-head {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .music-map-tools {
+    width: 100%;
+  }
+
+  .music-map-search {
+    width: 100%;
+  }
+
+  .music-map-frame {
+    min-height: 300px;
+  }
+
+  .music-map-sub {
+    font-size: 10.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .music-map-skeleton::before,
+  .music-map-skeleton-dot {
+    animation: none;
+  }
+
+  .music-map-skeleton-dot {
+    opacity: 0.5;
+  }
+
+  .music-map-skeleton::before {
+    opacity: 0.6;
+  }
+}
+
+/* ==================== Полировка страницы «Карта музыки» =================== */
+/*
+ * Страница живёт в .scroll (общие отступы страниц), а карта занимает
+ * оставшуюся высоту. Раньше .music-map растягивался на весь контейнер и
+ * прилипал к краям — теперь это обычная страница с аккуратной «сценой».
+ */
+
+.music-map {
+  height: auto;
+  min-height: 100%;
+  gap: 14px;
+}
+
+.music-map .music-map-head {
+  align-items: flex-end;
+  gap: 12px 18px;
+}
+
+.music-map .music-map-title {
+  font-size: 25px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+}
+
+.music-map .music-map-sub {
+  margin-top: 5px;
+  color: var(--text-mute);
+  font-size: 12.5px;
+}
+
+.music-map .music-map-tools {
+  gap: 8px;
+}
+
+.music-map .music-map-search {
+  width: 252px;
+  height: 34px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.music-map .music-map-frame {
+  flex: 0 0 auto;
+  height: clamp(380px, 56vh, 720px);
+  min-height: 340px;
+  border-radius: 18px;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.015),
+    0 22px 48px rgba(0, 0, 0, 0.24);
+}
+
+.music-map .music-map-legend {
+  gap: 6px 14px;
+}
+
+.music-map .music-map-error {
+  margin-top: 2px;
+}
+
+@media (max-width: 1100px) {
+  .music-map .music-map-search {
+    width: 208px;
+  }
+}
+
+@media (max-width: 900px) {
+  .music-map .music-map-frame {
+    height: clamp(320px, 58vh, 560px);
+    min-height: 300px;
+  }
+}

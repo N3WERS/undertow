@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import type { KeyboardEvent, ReactNode } from 'react'
 import type { SavedAlbum, Track } from '../../../shared/types'
 import TrackList from './TrackList'
 import { enqueueDownloads } from '../downloads'
@@ -6,6 +7,11 @@ import { plural, tracksCount } from '../format'
 import { IconPlay, IconSearch, IconX } from './Icons'
 
 interface Props {
+  /** Вкладка библиотеки: треки, «Река» или «Карта» (экраны переехали сюда). */
+  viewTab?: 'tracks' | 'river' | 'map'
+  onViewTab?: (tab: 'tracks' | 'river' | 'map') => void
+  riverContent?: ReactNode
+  mapContent?: ReactNode
   likes: Track[]
   history: Track[]
   albums: SavedAlbum[]
@@ -36,6 +42,8 @@ interface Props {
 
 type Tab = 'likes' | 'albums' | 'history'
 type Sort = 'default' | 'title' | 'artist' | 'album' | 'duration'
+/** Порядок вкладок в панели: нужен для переключения стрелками. */
+const TAB_ORDER = ['likes', 'albums', 'history', 'river', 'map'] as const
 
 const norm = (value: string): string => value.toLowerCase().replace(/ё/g, 'е').trim()
 
@@ -159,6 +167,26 @@ export default function LibraryView(p: Props) {
     return p.albums.filter((album) => norm(`${album.title} ${album.artist}`).includes(q))
   }, [p.albums, query])
 
+  const tracksTab = p.viewTab !== 'river' && p.viewTab !== 'map'
+
+  /** Стрелки ←/→ переключают вкладки библиотеки (семантика tablist). */
+  const onTabsKey = (event: KeyboardEvent<HTMLDivElement>): void => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+    const buttons = Array.from(
+      event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="tab"]')
+    )
+    if (buttons.length === 0) return
+    // текущую вкладку берём из состояния, а не из фокуса: после клика мышью
+    // фокус может остаться на прошлом элементе
+    const current = p.viewTab === 'river' ? 'river' : p.viewTab === 'map' ? 'map' : tab
+    const at = TAB_ORDER.indexOf(current)
+    if (at < 0) return
+    event.preventDefault()
+    const step = event.key === 'ArrowRight' ? 1 : -1
+    const next = buttons[(at + step + buttons.length) % buttons.length]
+    next.focus()
+    next.click()
+  }
   const allSelected =
     filtered.length > 0 && filtered.every((track) => selected.has(track.id))
 
@@ -196,12 +224,20 @@ export default function LibraryView(p: Props) {
         <div>
           <h1>Библиотека</h1>
           <p>
-            {tracksCount(p.likes.length)} в «Мне нравится» · {p.albums.length} {albumWord(p.albums.length)} ·{' '}
-            {tracksCount(p.history.length)} в истории
+            {tracksTab ? (
+              <>
+                {tracksCount(p.likes.length)} в «Мне нравится» · {p.albums.length}{' '}
+                {albumWord(p.albums.length)} · {tracksCount(p.history.length)} в истории
+              </>
+            ) : p.viewTab === 'river' ? (
+              'Река сессии: история потока и маршруты между треками'
+            ) : (
+              'Карта музыки: связи между артистами и жанрами'
+            )}
           </p>
         </div>
         <div className="head-actions">
-          {tab === 'likes' && (
+          {tracksTab && tab === 'likes' && (
             <button
               className="play-btn ghost"
               onClick={p.canImport ? p.onImport : () => p.onToast('Яндекс не подключён — сначала подключите его в настройках', 'error')}
@@ -212,7 +248,7 @@ export default function LibraryView(p: Props) {
               {p.importing ? 'Импортирую…' : 'Импортировать лайки из Яндекса'}
             </button>
           )}
-          {tab === 'likes' && (
+          {tracksTab && tab === 'likes' && (
             <button
               className="play-btn ghost"
               onClick={
@@ -233,12 +269,12 @@ export default function LibraryView(p: Props) {
                 : `Импорт из Яндекса → YouTube${hasYandexLikes ? ` · ${yandexLikes}` : ''}`}
             </button>
           )}
-          {tab === 'likes' && p.likes.length > 0 && (
+          {tracksTab && tab === 'likes' && p.likes.length > 0 && (
             <button className="play-btn" onClick={() => filtered[0] && p.onPlay(filtered[0], filtered)}>
               Слушать всё
             </button>
           )}
-          {tab === 'history' && p.history.length > 0 && (
+          {tracksTab && tab === 'history' && p.history.length > 0 && (
             <button className="link-btn" onClick={p.onClearHistory}>
               Очистить историю
             </button>
@@ -246,28 +282,84 @@ export default function LibraryView(p: Props) {
         </div>
       </div>
 
-      {!p.yandexActive && p.likes.some((t) => t.provider === 'yandex') && (
+      {tracksTab && !p.yandexActive && p.likes.some((t) => t.provider === 'yandex') && (
         <div className="notice">
           Яндекс отключён — его треки в библиотеке будут играть найденными копиями с YouTube (первый запуск трека ищет
           пару 2–3 секунды, дальше запоминается).
         </div>
       )}
 
-      <div className="tabs">
-        <button className={`tab${tab === 'likes' ? ' on' : ''}`} onClick={() => setTab('likes')}>
+      <div
+        className="tabs"
+        role="tablist"
+        aria-label="Разделы библиотеки"
+        onKeyDown={onTabsKey}
+      >
+        <button
+          role="tab"
+          aria-selected={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'likes'}
+          tabIndex={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'likes' ? 0 : -1}
+          className={`tab${p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'likes' ? ' on' : ''}`}
+          onClick={() => {
+            p.onViewTab?.('tracks')
+            setTab('likes')
+          }}
+        >
           Мне нравится
           <span className="tab-count">{p.likes.length}</span>
         </button>
-        <button className={`tab${tab === 'albums' ? ' on' : ''}`} onClick={() => setTab('albums')}>
+        <button
+          role="tab"
+          aria-selected={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'albums'}
+          tabIndex={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'albums' ? 0 : -1}
+          className={`tab${p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'albums' ? ' on' : ''}`}
+          onClick={() => {
+            p.onViewTab?.('tracks')
+            setTab('albums')
+          }}
+        >
           Альбомы
           <span className="tab-count">{p.albums.length}</span>
         </button>
-        <button className={`tab${tab === 'history' ? ' on' : ''}`} onClick={() => setTab('history')}>
+        <button
+          role="tab"
+          aria-selected={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'history'}
+          tabIndex={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'history' ? 0 : -1}
+          className={`tab${p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'history' ? ' on' : ''}`}
+          onClick={() => {
+            p.onViewTab?.('tracks')
+            setTab('history')
+          }}
+        >
           История
           <span className="tab-count">{p.history.length}</span>
         </button>
+        <button
+          role="tab"
+          aria-selected={p.viewTab === 'river'}
+          tabIndex={p.viewTab === 'river' ? 0 : -1}
+          className={`tab lib-tab-extra${p.viewTab === 'river' ? ' on' : ''}`}
+          onClick={() => p.onViewTab?.('river')}
+        >
+          Река
+        </button>
+        <button
+          role="tab"
+          aria-selected={p.viewTab === 'map'}
+          tabIndex={p.viewTab === 'map' ? 0 : -1}
+          className={`tab lib-tab-extra${p.viewTab === 'map' ? ' on' : ''}`}
+          onClick={() => p.onViewTab?.('map')}
+        >
+          Карта
+        </button>
       </div>
 
+      {p.viewTab === 'river' || p.viewTab === 'map' ? (
+        <div className="lib-embed">
+          {p.viewTab === 'river' ? (p.riverContent ?? null) : (p.mapContent ?? null)}
+        </div>
+      ) : (
+        <>
       <div className="library-tools">
         <label className="library-search">
           <IconSearch width={14} height={14} />
@@ -458,6 +550,8 @@ export default function LibraryView(p: Props) {
           onSelect={selecting ? select : undefined}
           showSource
         />
+      )}
+        </>
       )}
     </div>
   )

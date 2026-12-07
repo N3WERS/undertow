@@ -1,0 +1,337 @@
+/* ==================== «Живой свет»: только то, что оставили ============== */
+/*
+ * После ревью из пакета редизайна оставлены две вещи:
+ *  1. свет от обложки на всё окно;
+ *  2. вода на дне плеера, реагирующая на звук.
+ * Всё остальное (hero на главной, мини-плеер в сайдбаре, смена шкалы
+ * заголовков, стеклянные панели, подсветка активного пункта) откачено.
+ */
+
+/* ------------------------- 1. Свет от обложки на всё окно ---------------- */
+
+.ambient-on .app::before {
+  content: '';
+  position: fixed;
+  inset: -12%;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(46vw 62vh at 12% 6%, rgba(var(--ambient-a), 0.11), transparent 64%),
+    radial-gradient(50vw 64vh at 94% 4%, rgba(var(--ambient-b), 0.085), transparent 66%),
+    radial-gradient(56vw 60vh at 78% 102%, rgba(var(--ambient-c), 0.09), transparent 70%);
+  opacity: 0.95;
+  transition: background 1.8s var(--ease), opacity 0.6s var(--ease);
+}
+
+/* ------------------------- 2. Вода на дне плеера ------------------------- */
+
+/*
+ * Вода живёт на самом дне панели: тело уходит вниз к кромке окна, поверхность
+ * с зыбью и рябью поднимается вверх и реагирует на спектр. Отрицательный
+ * z-index внутри stacking-контекста плеера — вода над фоном панели, но под
+ * контентом; в grid-раскладке не участвует.
+ */
+.player-water {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: -1;
+  height: 74px;
+  pointer-events: none;
+  opacity: 0.7;
+  /* гребни мягко растворяются, чтобы вода не упиралась в контент стеной */
+  mask-image: linear-gradient(to top, #000 0%, #000 72%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 72%, transparent 100%);
+  transition: opacity 0.35s var(--ease);
+}
+
+.water-line-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/*
+ * Отражение воды в «стекле» панели: тот же контур, но прижатый к верхней
+ * кромке и перевёрнутый. Маска в локальных координатах после flip даёт
+ * плотное отражение у стекла и мягкое растворение вниз.
+ */
+.player-water-reflection {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: -1;
+  height: 27px;
+  pointer-events: none;
+  opacity: 0.2;
+  transform: scaleY(-1);
+  mask-image: linear-gradient(to top, #000 0%, #000 34%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 34%, transparent 100%);
+  transition: opacity 0.35s var(--ease);
+}
+
+.player.paused .player-water {
+  opacity: 0.24;
+}
+
+.player.paused .player-water-reflection {
+  opacity: 0.08;
+}
+
+.player.idle .player-water,
+.player.idle .player-water-reflection {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ambient-on .app::before,
+  .player-water {
+    transition: none;
+  }
+}
+
+/* «Река» и «Карта» внутри библиотеки: убираем двойные отступы и прокрутку */
+.lib-embed {
+  display: block;
+  min-height: 0;
+}
+
+.lib-embed > .scroll {
+  padding: 0;
+  overflow: visible;
+}
+
+.lib-embed > .scroll::after {
+  display: none;
+}
+
+/* ==================== G3: стекло оверлеев =============================== */
+
+/*
+ * Blur только для плавающих поверхностей: палитра, меню версий, alt-меню,
+ * панель театра и тосты. Списки и карточки не трогаем — читаемость и fps.
+ */
+.palette,
+.versions-menu,
+.alt-menu,
+.theater-panel,
+.toast {
+  backdrop-filter: blur(18px) saturate(1.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 22px 54px rgba(0, 0, 0, 0.4);
+}
+
+/* ==================== G7: акцент из обложки ============================= */
+
+/*
+ * Прогресс и активная вкладка подкрашиваются цветом текущего трека. Цвет уже
+ * смешан с фирменным в lib/ambient (--accent-track), поэтому контраст держится.
+ */
+.ambient-on .player-progress-fill {
+  background-image: linear-gradient(
+    90deg,
+    rgb(var(--accent-track, 55, 214, 207)),
+    rgb(var(--accent-track-2, 111, 140, 255))
+  );
+}
+
+.ambient-on .tab.on::after {
+  background: linear-gradient(
+    90deg,
+    rgb(var(--accent-track, 55, 214, 207)),
+    rgb(var(--accent-track-2, 111, 140, 255))
+  );
+}
+
+/* ==================== G4: сворачиваемый сайдбар ========================= */
+
+/*
+ * По умолчанию панель развёрнута — новому пользователю понятны подписи.
+ * В свёрнутом виде (класс на .app) она превращается в рейл 64 px.
+ */
+.app.sidebar-collapsed {
+  --sidebar: 64px;
+}
+
+.body {
+  transition: grid-template-columns 0.22s var(--ease);
+}
+
+/* --- свёрнутый рейл --- */
+.app.sidebar-collapsed .sidebar {
+  align-items: center;
+  gap: 12px;
+  padding: 14px 8px 10px;
+}
+
+.app.sidebar-collapsed .sidebar .nav {
+  width: 100%;
+  align-items: center;
+}
+
+.app.sidebar-collapsed .sidebar .nav-label {
+  display: none;
+}
+
+.app.sidebar-collapsed .sidebar .nav-item {
+  justify-content: center;
+  gap: 0;
+  padding: 10px;
+  border-radius: 12px;
+}
+
+/* подписи в рейле не рисуем: они живут в title/aria-label */
+.app.sidebar-collapsed .sidebar .nav-item > span:not(.nav-icon),
+.app.sidebar-collapsed .sidebar .sidebar-toggle > span:not(.nav-icon) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.app.sidebar-collapsed .sidebar .nav-item.active {
+  background: linear-gradient(90deg, rgba(55, 214, 207, 0.16), rgba(55, 214, 207, 0.04));
+  box-shadow: inset 2px 0 0 rgba(55, 214, 207, 0.75);
+}
+
+.app.sidebar-collapsed .sidebar .sidebar-bottom {
+  width: 100%;
+  align-items: center;
+  gap: 10px;
+}
+
+/* блок «Источники» в узком рейле не помещается — статусы есть в настройках */
+.app.sidebar-collapsed .sidebar .sidebar-foot {
+  display: none;
+}
+
+/* --- кнопка «свернуть/развернуть» --- */
+.sidebar-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 10px;
+  color: var(--text-mute);
+  font-size: 13px;
+  transition:
+    color 0.15s var(--ease),
+    background 0.15s var(--ease);
+}
+
+.sidebar-toggle:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.app.sidebar-collapsed .sidebar-toggle {
+  justify-content: center;
+  padding: 10px;
+}
+
+/* ==================== G5: микроанимации ================================= */
+
+/* появление экрана: короткий подъём вместо резкой подмены */
+.content > * {
+  animation: viewIn 0.26s var(--ease) both;
+}
+
+@keyframes viewIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+/* строки списка проявляются каскадом — первые восемь, дальше сразу */
+.track-row {
+  animation: rowIn 0.22s var(--ease) both;
+}
+
+.track-row:nth-child(1) { animation-delay: 0ms; }
+.track-row:nth-child(2) { animation-delay: 30ms; }
+.track-row:nth-child(3) { animation-delay: 60ms; }
+.track-row:nth-child(4) { animation-delay: 90ms; }
+.track-row:nth-child(5) { animation-delay: 120ms; }
+.track-row:nth-child(6) { animation-delay: 150ms; }
+.track-row:nth-child(7) { animation-delay: 180ms; }
+.track-row:nth-child(8) { animation-delay: 210ms; }
+
+@keyframes rowIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+/* карточки: лёгкий подъём на hover */
+.album-card,
+.saved-album-card,
+.release-card {
+  transition:
+    transform 0.18s var(--ease),
+    box-shadow 0.18s var(--ease);
+}
+
+.album-card:hover,
+.saved-album-card:hover,
+.release-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.3);
+}
+
+/* ==================== G9: вода в полноэкранном плеере =================== */
+
+/*
+ * Полоски спектра в театре заменили на ту же воду, что в нижней панели:
+ * широкий «горизонт» у нижнего края, растворяющийся кверху. Контент лежит
+ * выше (.theater-inner — z-index 1), поэтому читаемость не страдает.
+ */
+.theater-water {
+  position: absolute;
+  inset: auto 0 0 0;
+  z-index: 0;
+  height: clamp(190px, 32vh, 320px) !important;
+  opacity: 0.62;
+  pointer-events: none;
+  mask-image: linear-gradient(to top, #000 40%, transparent 98%);
+  -webkit-mask-image: linear-gradient(to top, #000 40%, transparent 98%);
+  transition: opacity 0.5s var(--ease);
+}
+
+.theater.paused .theater-water {
+  opacity: 0.28;
+}
+
+/* ==================== G10: мини-плеер =================================== */
+
+/*
+ * Мини-плеер — это отдельное окно на весь экран: рамку и скругление ему не
+ * добавляем (обрезались бы по периметру окна), хватает внутренней полировки,
+ * которая уже есть в screens.css.
+ */
+.mini-dot.live {
+  box-shadow: 0 0 10px rgba(55, 214, 207, 0.8);
+}
+
+/* ==================== G8: ритм секций главной =========================== */
+
+/* не меняем раскладку, но даём глазу «передышку» между блоками */
+.section + .section {
+  margin-top: 30px;
+}
+
+.section:nth-of-type(even) .section-head {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.section:nth-of-type(even) .section-head h2 {
+  font-size: 17px;
+}

@@ -1,0 +1,125 @@
+/* ==================== Ambient-подсветка от обложки (идея 2) =================
+ *
+ * ambient.ts считает три цвета трека и кладёт их в `--ambient-a/b/c` на <html>,
+ * добавляя класс `ambient-on`. Здесь — только рисование.
+ *
+ * Принципы:
+ *  1. существующие фоны не переписываем: слои живут в ::before/::after с
+ *     pointer-events: none, низкой прозрачностью (≤ 0.16) и z-index не выше
+ *     контента — текст остаётся читаемым;
+ *  2. цвет меняется плавно (1.5 s), а не скачком при смене трека;
+ *  3. без класса `ambient-on` на <html> не рисуется ни один слой;
+ *  4. при prefers-reduced-motion переходы/анимации отключены.
+ *
+ * Значения цветов — "r,g,b", поэтому альфа подставляется legacy-синтаксисом
+ * `rgba(var(--ambient-a), .12)`: гибрид `rgb(var() / .12)` невалиден.
+ */
+
+:root {
+  --ambient-a: 55, 214, 207;
+  --ambient-b: 141, 124, 246;
+  --ambient-c: 37, 84, 178;
+  /* смена палитры при переключении трека: 1.2–1.8 s */
+  --ambient-fade: 1.5s;
+}
+
+/* ------------------------- нижняя панель плеера --------------------------- */
+/* Свечение снизу по краям: обложка светит «в пол», центральная зона, где
+   текст и транспорт, остаётся почти чистой. */
+.ambient-on .player::before,
+.ambient-on .player-bar::before {
+  content: '';
+  position: absolute;
+  inset: -1px 0 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(42% 180% at 7% 124%, rgba(var(--ambient-a), 0.16), transparent 70%),
+    radial-gradient(36% 150% at 93% 118%, rgba(var(--ambient-b), 0.13), transparent 72%),
+    radial-gradient(58% 130% at 50% 140%, rgba(var(--ambient-c), 0.1), transparent 74%);
+  transition: background-image var(--ambient-fade) var(--ease, ease);
+}
+
+/* ------------------------------ театр ------------------------------------ */
+/* Обложка уже размыта в .theater-bg, поэтому слой кладём поверх затемнения
+   (.theater-wash) и под контент (.theater-inner, z-index: 1). */
+.ambient-on .theater::after,
+.ambient-on .now-playing::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(48% 58% at 10% 14%, rgba(var(--ambient-a), 0.15), transparent 68%),
+    radial-gradient(44% 56% at 90% 18%, rgba(var(--ambient-b), 0.12), transparent 70%),
+    radial-gradient(66% 62% at 52% 108%, rgba(var(--ambient-c), 0.14), transparent 72%);
+  transition: background-image var(--ambient-fade) var(--ease, ease);
+  animation: ambient-breathe 18s ease-in-out infinite alternate;
+}
+
+/* ---------------------------- мини-плеер ---------------------------------- */
+.ambient-on .mini-player::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(54% 42% at 4% 2%, rgba(var(--ambient-a), 0.16), transparent 70%),
+    radial-gradient(58% 46% at 98% 8%, rgba(var(--ambient-b), 0.12), transparent 72%),
+    radial-gradient(72% 54% at 74% 106%, rgba(var(--ambient-c), 0.13), transparent 74%);
+  transition: background-image var(--ambient-fade) var(--ease, ease);
+}
+
+/* --------------------------- шапка «Течения» ------------------------------- */
+/* У .flow-hero уже заняты и ::before (виньетка под текст), и ::after (зерно),
+   поэтому цветное свечение добавляем в box-shadow: фон и читаемость не
+   затрагиваются. Список теней повторяет базовый .flow-hero плюс ambient-слой. */
+.ambient-on .flow-hero {
+  border-color: rgba(var(--ambient-a), 0.16);
+  box-shadow:
+    0 26px 64px rgba(0, 0, 0, 0.44),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    inset 0 0 0 1px rgba(var(--ambient-a), 0.1),
+    inset 0 -64px 120px rgba(0, 0, 0, 0.3),
+    inset 0 0 120px rgba(var(--ambient-a), 0.06),
+    inset 0 -40px 90px rgba(var(--ambient-b), 0.05);
+  transition:
+    box-shadow var(--ambient-fade) var(--ease, ease),
+    border-color var(--ambient-fade) var(--ease, ease);
+}
+
+/* ------------------------------ анимации ---------------------------------- */
+@keyframes ambient-breathe {
+  from {
+    opacity: 0.78;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* ------------------------------ отключение -------------------------------- */
+/* Переменные и класс ставит ambient.ts; без него слоёв быть не должно. */
+html:not(.ambient-on) .player::before,
+html:not(.ambient-on) .player-bar::before,
+html:not(.ambient-on) .theater::after,
+html:not(.ambient-on) .now-playing::before,
+html:not(.ambient-on) .mini-player::after {
+  content: none;
+  display: none;
+}
+
+/* ------------------------- беречь чувствительных -------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  .ambient-on .player::before,
+  .ambient-on .player-bar::before,
+  .ambient-on .theater::after,
+  .ambient-on .now-playing::before,
+  .ambient-on .mini-player::after,
+  .ambient-on .flow-hero {
+    transition: none;
+    animation: none;
+  }
+}

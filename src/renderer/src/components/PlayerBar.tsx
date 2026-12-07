@@ -3,6 +3,7 @@ import type { Track, TrackVersion } from '../../../shared/types'
 import type { RepeatMode } from '../audio/engine'
 import { fmtTime } from '../format'
 import Slider from './Slider'
+import WaterLine from './WaterLine'
 import { useProgress } from '../audio/progress'
 import { coverAt } from '../covers'
 import ArtistLine from './ArtistLine'
@@ -84,6 +85,15 @@ interface Props {
   onFindMusic: () => void
   eq: EqSettings
   onEq: (v: EqSettings) => void
+  /** последний DJ-стык (идея 12): короткий бейдж возле качества */
+  dj?: {
+    state: 'synced' | 'fallback'
+    currentBpm?: number
+    incomingBpm?: number
+    rate?: number
+  } | null
+  /** данные спектра для живой волны на «полу» плеера */
+  getSpectrum: (out: Uint8Array) => boolean
   /** закрыть другие поповеры плеера, чтобы открытым был только один */
   onClosePanels: () => void
   /** плеер под модальным оверлеем не должен получать фокус */
@@ -283,6 +293,13 @@ export default function PlayerBar(p: Props) {
       }}
     >
       <RmsBinder level={p.level} />
+      <WaterLine getSpectrum={p.getSpectrum} height={74} className="player-water" />
+      <WaterLine
+        getSpectrum={p.getSpectrum}
+        height={27}
+        reflection
+        className="player-water-reflection"
+      />
       <PlayerProgress
         track={p.track}
         resolving={p.resolving}
@@ -352,6 +369,22 @@ export default function PlayerBar(p: Props) {
                     {p.quality}
                   </span>
                 )}
+                {p.dj ? (
+                  <span
+                    className={`dj-chip${p.dj.state === 'synced' ? ' synced' : ''}`}
+                    title={
+                      p.dj.state === 'synced'
+                        ? `DJ-переход: темп ×${(p.dj.rate ?? 1).toFixed(3)}`
+                        : 'DJ-режим: для стыка не хватило BPM, прошёл обычный кроссфейд'
+                    }
+                  >
+                    {p.dj.state === 'synced' && p.dj.currentBpm && p.dj.incomingBpm
+                      ? `DJ ${p.dj.currentBpm}→${p.dj.incomingBpm}`
+                      : p.dj.state === 'synced'
+                        ? 'DJ'
+                        : 'DJ без BPM'}
+                  </span>
+                ) : null}
                 {p.track.year ? (
                   <span className="year-pill" title="Год выпуска">
                     {p.track.year}

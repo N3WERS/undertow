@@ -427,6 +427,36 @@ export interface FlowReport {
   newArtists?: number
 }
 
+/** Идея 4: один проигранный трек «Течения» для «Реки сессии». */
+export interface FlowTimelineItem {
+  track: Track
+  /** Когда трек последний раз звучал в этом потоке (мс). 0 — время неизвестно. */
+  playedAt: number
+  /** Почему трек здесь: семя/сосед/якорь. Может отсутствовать у старых сессий. */
+  route?: FlowRoute
+}
+
+/** Идея 9: узел карты музыки — артист из библиотеки пользователя. */
+export interface MusicMapNode {
+  /** нормализованное имя артиста (используется как id) */
+  id: string
+  name: string
+  coverUrl?: string
+  /** жанровые названия из кэша genres.json (может быть пусто) */
+  genres: string[]
+  /** сколько раз артист встречается в библиотеке/плейлистах */
+  weight: number
+  liked: boolean
+}
+
+/** Идея 9: карта музыки — узлы-артисты и связи между ними. */
+export interface MusicMap {
+  nodes: MusicMapNode[]
+  /** пары id узлов: общий жанр или совместное появление */
+  edges: [string, string][]
+  generatedAt: number
+}
+
 export interface LastFlowInfo {
   available: boolean
   tracks: number
@@ -440,6 +470,19 @@ export interface FlowSeed {
   name: string
   coverUrl?: string
   weight?: number
+}
+
+/**
+ * Идея 10: одна строка ручной настройки вкуса.
+ * score — оценка артиста в «Течении» (как в flow-taste.json), manual —
+ * выставлена ползунком вручную, blocked — «не ставить» (глобальный бан).
+ */
+export interface TasteArtist {
+  name: string
+  key: string
+  score: number
+  manual: boolean
+  blocked: boolean
 }
 
 export interface FlowInfo {
@@ -531,6 +574,15 @@ export interface UndertowApi {
   flowSeeds(): Promise<{ name: string; weight: number }[]>
   flowTracks(): Promise<Track[]>
   flowDiscoveries(): Promise<{ name: string; coverUrl?: string; at: number }[]>
+  /** Идея 10: ручная настройка вкуса — список артистов и правка оценки. */
+  flowTasteList(): Promise<TasteArtist[]>
+  flowTasteSet(name: string, value: number | 'block' | 'reset'): Promise<TasteArtist[]>
+  /** Идея 4: история текущего/прошлого потока для «Реки сессии». */
+  flowTimeline(limit?: number): Promise<FlowTimelineItem[]>
+  /** Идея 9: данные карты музыки. */
+  musicMap(): Promise<MusicMap>
+  /** Идея 2: байты обложки через main (обход CORS для палитры). */
+  imageProxy(url: string): Promise<Uint8Array>
   artistRadio(ref: { id?: string; name?: string }): Promise<{ title: string; tracks: Track[] }>
   radioMore(ref: { id?: string; name?: string }): Promise<Track[]>
   radioTrack(track: Track): Promise<{ title: string; tracks: Track[] }>

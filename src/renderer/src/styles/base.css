@@ -19,6 +19,14 @@
   --danger: #ff6b6b;
   --radius: 14px;
   --radius-sm: 10px;
+  --radius-lg: 20px;
+  /* Шкала отступов: новые правила берут шаг отсюда, старые не ломаем. */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
   --titlebar: 46px;
   --player: 84px;
   --sidebar: 222px;
@@ -60,6 +68,36 @@ button {
   background: none;
   border: 0;
   cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* Видимый фокус для клавиатуры: мышь его не показывает, клавиатура — да. */
+:where(button, a, input, select, textarea, [role='tab']):focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.55);
+  outline-offset: 2px;
+}
+
+/* Системное «меньше движения»: гасим все переходы и анимации, кроме идущих
+   в canvas/JS (их компоненты уважают флаг самостоятельно). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  /* спиннер — индикатор загрузки, а не декорация: без вращения он «врёт» */
+  .spinner {
+    animation-duration: 1.2s !important;
+    animation-iteration-count: infinite !important;
+  }
 }
 
 input {
@@ -445,14 +483,15 @@ img {
   margin-bottom: 22px;
 }
 .page-head h1 {
-  font-size: 25px;
-  font-weight: 620;
-  letter-spacing: -0.015em;
+  font-size: 28px;
+  font-weight: 640;
+  letter-spacing: -0.022em;
+  line-height: 1.12;
 }
 .page-head p {
-  margin-top: 4px;
+  margin-top: 5px;
   color: var(--text-mute);
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .head-actions {
@@ -1320,9 +1359,9 @@ img {
   transform: translateX(1px);
 }
 .section-head h2 {
-  font-size: 15.5px;
-  font-weight: 600;
-  letter-spacing: -0.005em;
+  font-size: 16px;
+  font-weight: 620;
+  letter-spacing: -0.008em;
 }
 .section-head .count {
   margin-left: auto;
@@ -1713,16 +1752,19 @@ img {
 }
 
 .empty {
-  padding: 54px 20px;
+  max-width: 520px;
+  margin: 0 auto;
+  padding: 54px 24px;
   text-align: center;
   color: var(--text-mute);
   font-size: 13px;
+  line-height: 1.65;
 }
 .empty b {
   display: block;
   color: var(--text-dim);
-  font-weight: 500;
-  margin-bottom: 5px;
+  font-weight: 560;
+  margin-bottom: 6px;
   font-size: 14px;
 }
 

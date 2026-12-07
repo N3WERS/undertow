@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { DpiStatus, ProviderState, UpdateState } from '../../../shared/types'
 import FlowReportPanel from './FlowReportPanel'
+import TastePanel from './TastePanel'
+import DjPanel, { type DjIntensity } from './DjPanel'
 import { APP_AUTHOR, APP_VERSION } from '../version'
 import {
   bandLabel,
@@ -18,6 +20,12 @@ interface Props {
   onCrossfade: (v: number) => void
   normalize: boolean
   onNormalize: (v: boolean) => void
+  ambient: boolean
+  onAmbient: (v: boolean) => void
+  dj: boolean
+  djIntensity: DjIntensity
+  onDj: (v: boolean) => void
+  onDjIntensity: (v: DjIntensity) => void
   eq: EqSettings
   onEq: (v: EqSettings) => void
   dpi: DpiStatus | null
@@ -34,6 +42,12 @@ export default function Settings({
   onCrossfade,
   normalize,
   onNormalize,
+  ambient,
+  onAmbient,
+  dj,
+  djIntensity,
+  onDj,
+  onDjIntensity,
   eq,
   onEq,
   dpi,
@@ -333,6 +347,22 @@ export default function Settings({
           </span>
         </label>
 
+        <label className="check">
+          <input type="checkbox" checked={ambient} onChange={(e) => onAmbient(e.target.checked)} />
+          <span className="check-box" aria-hidden="true" />
+          <span className="check-copy">
+            <b>Подсветка от обложки</b>
+            <em>Плеер и «Течение» мягко окрашиваются в цвета текущей обложки. Можно выключить.</em>
+          </span>
+        </label>
+
+        <DjPanel
+          enabled={dj}
+          intensity={djIntensity}
+          onEnabled={onDj}
+          onIntensity={onDjIntensity}
+        />
+
         <div className={`eq-block${eq.enabled ? '' : ' off'}`}>
           <div className="eq-head">
             <label className="check eq-switch">
@@ -408,6 +438,8 @@ export default function Settings({
 
       {/* F2-2/F2-6: локальный недельный отчёт «Течения» — сразу после звука. */}
       <FlowReportPanel />
+
+      <TastePanel onToast={onToast} />
 
       <section id="settings-updates" ref={updatesRef} className="panel surface-hero surface-deep">
         <div className="panel-head">

@@ -13,6 +13,8 @@ const ReleasesViewBase = lazy(() => import('./components/ReleasesView'))
 const PlaylistsView = lazy(() => import('./components/PlaylistsView'))
 const PlaylistPicker = lazy(() => import('./components/PlaylistPicker'))
 const LyricsPanel = lazy(() => import('./components/LyricsPanel'))
+const FlowRiver = lazy(() => import('./components/FlowRiver'))
+const MusicMapView = lazy(() => import('./components/MusicMap'))
 import PlayerBar from './components/PlayerBar'
 const NowPlaying = lazy(() => import('./components/NowPlaying'))
 const MiniPlayer = lazy(() => import('./components/MiniPlayer'))
@@ -24,6 +26,8 @@ import { loadEq, saveEq, type EqSettings } from './audio/eq'
 import { getProgress, setProgress } from './audio/progress'
 import { fmtDayShort, tracksCount } from './format'
 import { onNotify } from './notify'
+import { applyPalette, clearPalette, paletteFromUrl } from './lib/ambient'
+import type { DjIntensity } from './components/DjPanel'
 import type {
   BrowsePage,
   LibrarySnapshot,
@@ -35,6 +39,9 @@ import type {
   FlowMode,
   FlowOptions,
   FlowRoute,
+  FlowTimelineItem,
+  MusicMap,
+  MusicMapNode,
   Section,
   TopChart,
   Track,
@@ -88,6 +95,27 @@ const EMPTY_SNAP: Snapshot = {
 
 export default function App() {
   const [view, setView] = useState<View>('home')
+  /** Сайдбар: развёрнут (подписи) или свёрнут в рейл; выбор запоминается. */
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('undertow.sidebar') !== 'rail'
+    } catch {
+      return true
+    }
+  })
+  const toggleSidebar = useCallback(() => {
+    setSidebarOpen((open) => {
+      const next = !open
+      try {
+        localStorage.setItem('undertow.sidebar', next ? 'open' : 'rail')
+      } catch {
+        /* приватный режим — просто не запоминаем */
+      }
+      return next
+    })
+  }, [])
+  /** Вкладки библиотеки: сами треки, «Река» и «Карта» (были отдельными экранами). */
+  const [libView, setLibView] = useState<'tracks' | 'river' | 'map'>('tracks')
   const [pickerTrack, setPickerTrack] = useState<Track | null>(null)
   const [lyricsOpen, setLyricsOpen] = useState(false)
   const [hasLyrics, setHasLyrics] = useState(false)
@@ -250,7 +278,37 @@ export default function App() {
     Math.max(0, Math.min(15, Math.round(readNum('undertow.crossfade', 0))))
   )
   const [normalize, setNormalize] = useState(() => localStorage.getItem('undertow.normalize') !== '0')
+  const [ambient, setAmbient] = useState(() => localStorage.getItem('undertow.ambient') !== '0')
+  // Идея 12: DJ-режим и его интенсивность.
+  const [dj, setDj] = useState(() => localStorage.getItem('undertow.dj') === '1')
+  const [djIntensity, setDjIntensity] = useState<DjIntensity>(() => {
+    const saved = localStorage.getItem('undertow.djIntensity')
+    return saved === 'light' || saved === 'hard' ? saved : 'medium'
+  })
+  /** последний DJ-стык — для короткого бейджа в плеере */
+  const [djStatus, setDjStatus] = useState<{
+    state: 'synced' | 'fallback'
+    currentBpm?: number
+    incomingBpm?: number
+    rate?: number
+  } | null>(null)
+  const djStatusTimer = useRef<number | null>(null)
+  /** Один стабильный колбэк спектра: движок читается по ref. */
+  const getSpectrum = useCallback(
+    (out: Uint8Array): boolean => engineRef.current?.getSpectrum(out) ?? false,
+    []
+  )
   const [eq, setEq] = useState<EqSettings>(() => loadEq())
+  // Идея 4: «Река сессии» — лента сыгранного и её состояния.
+  const [river, setRiver] = useState<{
+    items: FlowTimelineItem[]
+    loading: boolean
+    error: string | null
+  }>({ items: [], loading: false, error: null })
+  // Идея 9: «Карта музыки».
+  const [mapData, setMapData] = useState<MusicMap | null>(null)
+  const [mapLoading, setMapLoading] = useState(false)
+  const [mapError, setMapError] = useState<string | null>(null)
 
   const [lib, setLib] = useState<LibrarySnapshot>({ likes: [], history: [], stats: { likes: 0, history: 0, updatedAt: null } })
   const [savedAlbums, setSavedAlbums] = useState<SavedAlbum[]>([])
@@ -785,6 +843,14 @@ export default function App() {
         toastRef.current(m, 'error', retry ? { label: 'Повторить', run: retry } : undefined)
       },
       onQuality: setQuality,
+      onDj: (info) => {
+        setDjStatus(info)
+        if (djStatusTimer.current !== null) window.clearTimeout(djStatusTimer.current)
+        // бейдж живёт пару секунд после стыка и не мешает слушать
+        djStatusTimer.current = info
+          ? window.setTimeout(() => setDjStatus(null), 9000)
+          : null
+      },
       onCopy: (sub, kind, approximate, main) => {
         setCopyLabel(sub)
         if (!sub || !main) return
@@ -864,6 +930,13 @@ export default function App() {
     engineRef.current?.setOptions({ crossfadeSec: crossfade })
     localStorage.setItem('undertow.crossfade', String(crossfade))
   }, [crossfade])
+
+  // Идея 12: DJ-режим живёт в localStorage и передаётся движку как опция.
+  useEffect(() => {
+    engineRef.current?.setOptions({ dj, djIntensity })
+    localStorage.setItem('undertow.dj', dj ? '1' : '0')
+    localStorage.setItem('undertow.djIntensity', djIntensity)
+  }, [dj, djIntensity])
 
   // клик вне открытого окна закрывает его — так же, как эквалайзер
   useEffect(() => {
@@ -1161,11 +1234,11 @@ export default function App() {
       setFlowActive(true)
       const engine = engineRef.current
       if (flow.queue.length && engine) {
-        engine.restore(flow.queue, flow.index, false)
-        const current = flow.queue[flow.index] ?? null
-        setTrack(current)
-        setProgress(0, current?.durationSec ?? 0, 0, current?.id ?? null)
-        setQueueState({ queue: flow.queue, index: flow.index, shuffled: false })
+        // «Продолжить» — это реальный запуск звука: restore(..., true) чистит
+        // старые слоты и сразу включает текущий трек потока. Раньше здесь был
+        // restore без автозапуска: панель показывала трек потока, а играл
+        // предыдущий трек из библиотеки.
+        await engine.restore(flow.queue, flow.index, false, true)
       } else if (flow.tracks.length) {
         playTrackNow(flow.tracks[0], flow.tracks)
         flowRef.current = true
@@ -1312,6 +1385,99 @@ export default function App() {
       alive = false
     }
   }, [flowActive, track?.id])
+
+  /**
+   * Идея 2: ambient-подсветка от обложки.
+   * Цвета считает lib/ambient: картинка идёт через main (CORS), затем
+   * CSS-переменные на <html> мягко подкрашивают плеер и «Течение».
+   */
+  useEffect(() => {
+    if (!ambient) {
+      clearPalette()
+      return
+    }
+    const url = track?.coverUrl
+    if (!url) {
+      clearPalette()
+      return
+    }
+    let alive = true
+    void paletteFromUrl(url).then((palette) => {
+      if (alive && palette) applyPalette(palette)
+    })
+    return () => {
+      alive = false
+    }
+  }, [ambient, track?.coverUrl])
+
+  const loadRiver = useCallback(async (): Promise<void> => {
+    setRiver((prev) => ({ ...prev, loading: true, error: null }))
+    try {
+      const items = await window.undertow.flowTimeline(120)
+      setRiver({ items, loading: false, error: null })
+    } catch (e) {
+      setRiver((prev) => ({
+        ...prev,
+        loading: false,
+        error: e instanceof Error ? e.message : String(e)
+      }))
+    }
+  }, [])
+
+  useEffect(() => {
+    if (view === 'library' && libView === 'river') void loadRiver()
+  }, [view, libView, loadRiver])
+
+  // пока вкладка «Река» открыта, она обновляется на каждой смене трека в потоке
+  useEffect(() => {
+    if (view === 'library' && libView === 'river' && flowActive) void loadRiver()
+  }, [view, libView, flowActive, track?.id, loadRiver])
+
+  const riverPlay = useCallback(
+    (item: FlowTimelineItem) => {
+      const at = queueState.queue.findIndex((t) => t.id === item.track.id)
+      if (at >= 0) {
+        void engineRef.current?.playAt(at)
+        return
+      }
+      // если поток уже не активен, «играть из реки» — обычный запуск трека,
+      // а не тихое включение бейджа Течения без сессии в main
+      if (!flowRef.current) {
+        playTrackNow(item.track, [item.track, ...queueState.queue])
+        return
+      }
+      playFlowTrack(item.track, [...queueState.queue, item.track])
+    },
+    [queueState.queue, playFlowTrack, playTrackNow]
+  )
+
+  const riverQueue = useCallback((item: FlowTimelineItem) => {
+    engineRef.current?.appendQueue([item.track])
+  }, [])
+
+  const loadMap = useCallback(async (): Promise<void> => {
+    setMapLoading(true)
+    setMapError(null)
+    try {
+      setMapData(await window.undertow.musicMap())
+    } catch (e) {
+      setMapError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setMapLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (view === 'library' && libView === 'map' && !mapData) void loadMap()
+  }, [view, libView, mapData, loadMap])
+
+  const mapStartFlow = useCallback(
+    (node: MusicMapNode) => {
+      setView('flow')
+      void startFlow({ startArtists: [node.name], sourceTitle: node.name })
+    },
+    [startFlow]
+  )
 
   /**
    * F1-5: id треков текущего Течения — для бейджа «Течение» в очередях.
@@ -1782,7 +1948,11 @@ export default function App() {
         : 'yt-dlp не найден'
 
   return (
-    <div className={`app${theaterOpen ? ' theater-on' : ''}${mini ? ' mini-on' : ''}`}>
+    <div
+      className={`app${theaterOpen ? ' theater-on' : ''}${mini ? ' mini-on' : ''}${
+        sidebarOpen ? '' : ' sidebar-collapsed'
+      }`}
+    >
       <header className="titlebar" inert={theaterOpen || undefined}>
         <div className="brand">
           <img className="brand-mark" src={appIcon} alt="" draggable={false} />
@@ -1895,9 +2065,14 @@ export default function App() {
           onChange={(v) => {
             closeBrowse()
             setSettingsFocus(null)
+            // клик по «Библиотеке» в сайдбаре — это вкладка с треками,
+            // а не последняя открытая «Река»/«Карта»
+            if (v === 'library') setLibView('tracks')
             setView(v)
           }}
           state={state}
+          collapsed={!sidebarOpen}
+          onToggle={toggleSidebar}
         />
 
         <main className="content">
@@ -1994,8 +2169,7 @@ export default function App() {
           )}
 
           {!browse && view === 'search' && (
-            <SearchView
-              currentId={currentId}
+            <SearchView              currentId={currentId}
               playing={snap.playing}
               onPlay={playTrack}
               onToggle={toggle}
@@ -2062,6 +2236,15 @@ export default function App() {
               onCrossfade={(v) => setCrossfade(Math.max(0, Math.min(15, Math.round(v))))}
               normalize={normalize}
               onNormalize={setNormalize}
+              ambient={ambient}
+              onAmbient={(v) => {
+                setAmbient(v)
+                localStorage.setItem('undertow.ambient', v ? '1' : '0')
+              }}
+              dj={dj}
+              djIntensity={djIntensity}
+              onDj={setDj}
+              onDjIntensity={setDjIntensity}
               eq={eq}
               onEq={setEq}
               dpi={dpi}
@@ -2073,6 +2256,31 @@ export default function App() {
 
           {!browse && view === 'library' && (
             <LibraryView
+              viewTab={libView}
+              onViewTab={setLibView}
+              riverContent={
+                <FlowRiver
+                  items={river.items}
+                  loading={river.loading}
+                  error={river.error}
+                  currentId={currentId}
+                  playing={snap.playing}
+                  onRetry={() => void loadRiver()}
+                  onPlay={riverPlay}
+                  onQueue={riverQueue}
+                  onGoFlow={() => setView('flow')}
+                />
+              }
+              mapContent={
+                <MusicMapView
+                  data={mapData}
+                  loading={mapLoading}
+                  error={mapError}
+                  onRetry={() => void loadMap()}
+                  onOpenArtist={(node) => openArtist({ name: node.name })}
+                  onStartFlow={mapStartFlow}
+                />
+              }
               likes={lib.likes}
               history={lib.history}
               albums={savedAlbums}
@@ -2122,6 +2330,8 @@ export default function App() {
         volume={volume}
         quality={quality}
         source={source}
+        dj={djStatus}
+        getSpectrum={getSpectrum}
         copyLabel={copyLabel}
         versions={versions}
         onVersions={() => {
@@ -2222,6 +2432,7 @@ export default function App() {
           playing={snap.playing}
           resolving={resolving}
           duration={snap.duration}
+          getSpectrum={(out) => engineRef.current?.getSpectrum(out) ?? false}
           volume={volume}
           quality={quality}
           source={source}

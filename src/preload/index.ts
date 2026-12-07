@@ -131,6 +131,12 @@ const api = {
   flowSeeds: () => ipcRenderer.invoke('flow:seeds'),
   flowTracks: () => ipcRenderer.invoke('flow:tracks'),
   flowDiscoveries: () => ipcRenderer.invoke('flow:discoveries'),
+  flowTasteList: () => ipcRenderer.invoke('flow:taste-list'),
+  flowTasteSet: (name: string, value: number | 'block' | 'reset') =>
+    ipcRenderer.invoke('flow:taste-set', name, value),
+  flowTimeline: (limit?: number) => ipcRenderer.invoke('flow:timeline', limit),
+  musicMap: () => ipcRenderer.invoke('map:data'),
+  imageProxy: (url: string) => ipcRenderer.invoke('image:proxy', url),
   refreshHome: () => ipcRenderer.invoke('home:refresh'),
   enrichLibrary: () => ipcRenderer.invoke('library:enrich'),
   hideSection: (id: string) => ipcRenderer.invoke('rec:hide', id),

@@ -1,0 +1,634 @@
+/* ===================== Вкусы и DJ-режим (идеи 10 и 12) ==================== */
+/*
+ * Новый слой настроек поверх общих классов (.panel, .surface-hero, .pill,
+ * .check, .link-btn). Все классы с префиксами .taste- / .dj-: ничего из
+ * существующих файлов не переопределяем.
+ */
+
+.taste-panel .panel-head {
+  margin-bottom: 10px;
+}
+
+/* Подсказка под заголовком секции: почему правки не слышны сразу. */
+.taste-hint {
+  margin: -4px 0 14px;
+  color: var(--text-mute);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* ------------------------------ поиск и счётчик --------------------------- */
+
+.taste-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.taste-search {
+  display: flex;
+  flex: 1 1 240px;
+  align-items: center;
+  gap: 8px;
+  max-width: 340px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-mute);
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease;
+}
+
+.taste-search:focus-within {
+  border-color: rgba(55, 214, 207, 0.4);
+  background: rgba(55, 214, 207, 0.04);
+}
+
+.taste-search svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.taste-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.taste-search input::placeholder {
+  color: var(--text-mute);
+}
+
+/* Нативный крестик search-поля в Electron выглядит чужеродно — свой. */
+.taste-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.taste-search-clear {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-mute);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    color 0.14s ease,
+    background 0.14s ease;
+}
+
+.taste-search-clear:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.11);
+}
+
+.taste-count {
+  color: var(--text-mute);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* -------------------------------- список ---------------------------------- */
+
+.taste-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  transition: opacity 0.18s ease;
+}
+
+/* Фоновое обновление: старые данные остаются, но явно неактуальны. */
+.taste-list.is-loading {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.taste-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.014);
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    opacity 0.16s ease;
+}
+
+.taste-row:hover {
+  border-color: rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.taste-row.busy {
+  opacity: 0.55;
+}
+
+.taste-main {
+  display: flex;
+  flex: 1 1 210px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.taste-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12.8px;
+  font-weight: 520;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.taste-score {
+  flex: none;
+  min-width: 34px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.taste-score.plus {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.taste-score.minus {
+  background: rgba(255, 107, 107, 0.09);
+  color: #ff9b9b;
+}
+
+.taste-score.zero {
+  color: var(--text-mute);
+}
+
+/* Бейджи повторяют спокойные «чипы» Течения: не кричат цветом. */
+.taste-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 8.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.taste-badge.manual {
+  border: 1px solid rgba(141, 124, 246, 0.24);
+  background: rgba(141, 124, 246, 0.13);
+  color: #b5a9ff;
+}
+
+.taste-badge.blocked {
+  border: 1px solid rgba(255, 107, 107, 0.26);
+  background: rgba(255, 107, 107, 0.1);
+  color: #ffadad;
+}
+
+/* ------------------------- управление в строке ---------------------------- */
+
+.taste-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.taste-seg {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.taste-seg-btn {
+  min-width: 28px;
+  height: 25px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-mute);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    color 0.14s ease,
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+.taste-seg-btn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.taste-seg-btn.pos:hover:not(:disabled) {
+  border-color: rgba(55, 214, 207, 0.35);
+  color: var(--accent);
+}
+
+.taste-seg-btn.neg:hover:not(:disabled) {
+  border-color: rgba(255, 107, 107, 0.32);
+  color: #ffb0b0;
+}
+
+.taste-seg-btn.on.pos {
+  border-color: rgba(55, 214, 207, 0.45);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.taste-seg-btn.on.neg {
+  border-color: rgba(255, 107, 107, 0.4);
+  background: rgba(255, 107, 107, 0.1);
+  color: #ffadad;
+  font-weight: 650;
+}
+
+.taste-seg-btn.on.zero {
+  border-color: var(--line-strong);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+
+.taste-seg-btn:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.taste-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.taste-action {
+  height: 25px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 10px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 0.14s ease,
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+.taste-action:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+}
+
+.taste-action.on {
+  border-color: rgba(255, 107, 107, 0.35);
+  background: rgba(255, 107, 107, 0.08);
+  color: #ffadad;
+}
+
+.taste-action.ghost {
+  border-color: transparent;
+  color: var(--text-mute);
+}
+
+.taste-action.ghost:hover:not(:disabled) {
+  border-color: transparent;
+  background: rgba(255, 107, 107, 0.06);
+  color: #ffadad;
+}
+
+.taste-action:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.taste-seg-btn:focus-visible,
+.taste-action:focus-visible,
+.taste-search-clear:focus-visible,
+.taste-error button:focus-visible,
+.dj-seg-btn:focus-visible {
+  outline: 2px solid rgba(55, 214, 207, 0.55);
+  outline-offset: 1px;
+}
+
+/* --------------------------- ошибка и пустые состояния -------------------- */
+
+.taste-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 0 0 14px;
+  padding: 9px 12px;
+  border: 1px solid rgba(255, 138, 138, 0.32);
+  border-radius: 10px;
+  background: rgba(255, 138, 138, 0.07);
+  color: #ffc9c9;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.taste-error button {
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid rgba(255, 138, 138, 0.35);
+  border-radius: 8px;
+  background: transparent;
+  color: #ffc9c9;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease;
+}
+
+.taste-error button:hover:not(:disabled) {
+  background: rgba(255, 138, 138, 0.12);
+}
+
+.taste-error button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.taste-empty {
+  padding: 26px 16px 22px;
+  color: var(--text-mute);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.taste-empty b {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--text-dim);
+  font-size: 13px;
+  font-weight: 560;
+}
+
+/* --------------------------- скелетон загрузки ---------------------------- */
+
+.taste-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0;
+}
+
+.taste-skeleton-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 9px 10px;
+}
+
+.taste-skeleton-line {
+  display: block;
+  height: 14px;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.04) 25%,
+    rgba(255, 255, 255, 0.085) 50%,
+    rgba(255, 255, 255, 0.04) 75%
+  );
+  background-size: 200% 100%;
+  animation: taste-shimmer 1.3s linear infinite;
+}
+
+.taste-skeleton-name {
+  width: min(220px, 42%);
+}
+
+.taste-skeleton-seg {
+  width: 190px;
+  height: 24px;
+  border-radius: 8px;
+}
+
+@keyframes taste-shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+.taste-foot-hint {
+  margin-left: auto;
+  color: var(--text-mute);
+  font-size: 10.5px;
+}
+
+/* -------------------------------- DJ-режим -------------------------------- */
+
+.dj-intensity {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  transition: opacity 0.18s ease;
+}
+
+.dj-intensity-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.dj-intensity-head b {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dj-intensity-head span {
+  color: var(--text-mute);
+  font-size: 10.5px;
+}
+
+.dj-seg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dj-seg-btn {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 110px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-dim);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+
+.dj-seg-btn b {
+  font-size: 12px;
+  font-weight: 560;
+}
+
+.dj-seg-btn em {
+  color: var(--text-mute);
+  font-size: 10px;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.dj-seg-btn:hover:not(:disabled) {
+  border-color: rgba(55, 214, 207, 0.32);
+  background: rgba(55, 214, 207, 0.045);
+}
+
+.dj-seg-btn.on {
+  border-color: rgba(55, 214, 207, 0.42);
+  background: var(--accent-soft);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px rgba(55, 214, 207, 0.08);
+}
+
+.dj-seg-btn.on b {
+  color: var(--accent);
+}
+
+.dj-seg-btn.on em {
+  color: rgba(120, 235, 226, 0.8);
+}
+
+.dj-seg-btn:disabled {
+  cursor: default;
+  opacity: 0.42;
+}
+
+.dj-seg-btn:disabled:hover {
+  border-color: var(--line);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+/* Выключенный режим: заголовок блока остаётся читаемым, кнопки приглушены. */
+.dj-intensity.off .dj-intensity-head b {
+  color: var(--text-dim);
+}
+
+.dj-note {
+  max-width: 72ch;
+  margin: 14px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  color: var(--text-mute);
+  font-size: 10.5px;
+  line-height: 1.55;
+}
+
+/* -------------------------------- адаптив --------------------------------- */
+
+/* Узкое окно: строка вкуса честно делится на две — имя и управление. */
+@media (max-width: 760px) {
+  .taste-row {
+    align-items: flex-start;
+  }
+
+  .taste-main {
+    flex-basis: 100%;
+  }
+
+  .taste-controls {
+    width: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+  }
+
+  .taste-skeleton-seg {
+    width: 140px;
+  }
+}
+
+@media (max-width: 460px) {
+  .taste-seg {
+    width: 100%;
+  }
+
+  .taste-seg-btn {
+    flex: 1 1 0;
+  }
+
+  .taste-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .dj-seg-btn {
+    min-width: 100%;
+  }
+}
+
+/* -------------------------- без лишнего движения -------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .taste-skeleton-line {
+    animation: none;
+  }
+
+  .taste-row,
+  .taste-list,
+  .taste-search,
+  .taste-search-clear,
+  .taste-seg-btn,
+  .taste-action,
+  .taste-error button,
+  .dj-intensity,
+  .dj-seg-btn {
+    transition: none;
+  }
+}

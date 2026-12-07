@@ -33,6 +33,27 @@ export const IconWave = (p: P) => (
   </svg>
 )
 
+/** Идея 4: «Река» — лента прослушанного с точками. */
+export const IconRiver = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M3 9c3.5 0 3.5-3 7-3s3.5 3 7 3 3.5-2 4-2" />
+    <path d="M3 15c3.5 0 3.5 3 7 3s3.5-3 7-3 3.5 2 4 2" />
+    <circle cx="8" cy="7.2" r="1.1" fill="currentColor" stroke="none" />
+    <circle cx="15.5" cy="17.2" r="1.1" fill="currentColor" stroke="none" />
+  </svg>
+)
+
+/** Идея 9: «Карта» — связанные узлы-артисты. */
+export const IconMap = (p: P) => (
+  <svg {...base(p)}>
+    <circle cx="6" cy="6" r="2.1" />
+    <circle cx="18" cy="8" r="2.1" />
+    <circle cx="9.5" cy="18" r="2.1" />
+    <circle cx="19" cy="17.5" r="1.7" />
+    <path d="m7.9 7 8-.6M7.2 8l1.6 7.9M11.6 17.8l5.6-.3M16.4 9.5l2 6.4" />
+  </svg>
+)
+
 export const IconRefresh = (p: P) => (
   <svg {...base(p)}>
     <path d="M20 12a8 8 0 1 1-2.6-5.9" />

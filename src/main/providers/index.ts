@@ -31,7 +31,8 @@ import * as lyrics from '../lyrics'
 import { log } from '../log'
 import { ErrorCodes, ProviderError, isProviderError, isYandexAuthError } from '../errors'
 import { userMessage } from './types'
-import type { BrowsePage, FlowReport, ResolvedStream, Section, Track } from '../../shared/types'
+import type { BrowsePage, FlowReport, MusicMap, ResolvedStream, Section, Track } from '../../shared/types'
+import { buildMusicMap } from '../musicMap'
 
 export interface ProviderState {
   youtube: {
@@ -401,6 +402,27 @@ export function flowTracks(): Track[] {
 
 export function flowDiscoveries(): { name: string; coverUrl?: string; at: number }[] {
   return flow.discoveries()
+}
+
+/** Идея 10: ручная настройка вкуса. */
+export function flowTasteList(): flow.TasteArtist[] {
+  return flow.tasteList()
+}
+
+export function flowTasteSet(name: string, value: number | 'block' | 'reset'): flow.TasteArtist[] {
+  return flow.tasteSet(name, value)
+}
+
+/** Идея 4: история потока для «Реки сессии». */
+export function flowTimeline(limit = 60): flow.FlowTimelineItem[] {
+  return flow.timeline(limit)
+}
+
+/* ------------------------------ карта музыки ------------------------------ */
+
+/** Идея 9: граф артистов из локальной библиотеки. */
+export function musicMap(): MusicMap {
+  return buildMusicMap()
 }
 
 export function addHistory(track: Track): void {

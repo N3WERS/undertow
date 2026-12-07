@@ -1,17 +1,41 @@
-import { IconDownload, IconHome, IconLibrary, IconList, IconSearch, IconSettings, IconSpark, IconWave } from './Icons'
+import {
+  IconDownload,
+  IconExpand,
+  IconHome,
+  IconLibrary,
+  IconList,
+  IconSearch,
+  IconSettings,
+  IconShrink,
+  IconSpark,
+  IconWave
+} from './Icons'
 import type { ProviderState } from '../../../shared/types'
 
-export type View = 'home' | 'releases' | 'flow' | 'search' | 'library' | 'saved' | 'playlists' | 'settings'
+export type View =
+  | 'home'
+  | 'releases'
+  | 'flow'
+  | 'river'
+  | 'map'
+  | 'search'
+  | 'library'
+  | 'saved'
+  | 'playlists'
+  | 'settings'
 
 interface Props {
   view: View
   onChange: (v: View) => void
   state: ProviderState | null
+  /** Панель свёрнута в узкий рейл. */
+  collapsed?: boolean
+  onToggle?: () => void
 }
 
 type Item = { id: View; label: string; icon: typeof IconHome }
 
-export default function Sidebar({ view, onChange, state }: Props) {
+export default function Sidebar({ view, onChange, state, collapsed, onToggle }: Props) {
   const yn = state?.yandex
   const listen: Item[] = [
     { id: 'home', label: 'Главная', icon: IconHome },
@@ -33,6 +57,8 @@ export default function Sidebar({ view, onChange, state }: Props) {
       key={id}
       className={`nav-item${view === id ? ' active' : ''}`}
       onClick={() => onChange(id)}
+      title={label}
+      aria-label={label}
       aria-current={view === id ? 'page' : undefined}
     >
       <span className="nav-icon">
@@ -53,6 +79,16 @@ export default function Sidebar({ view, onChange, state }: Props) {
       </nav>
 
       <div className="sidebar-bottom">
+        <button
+          className="sidebar-toggle"
+          onClick={onToggle}
+          title={collapsed ? 'Развернуть панель' : 'Свернуть панель'}
+          aria-label={collapsed ? 'Развернуть панель' : 'Свернуть панель'}
+          aria-expanded={!collapsed}
+        >
+          <span className="nav-icon">{collapsed ? <IconExpand /> : <IconShrink />}</span>
+          <span>{collapsed ? 'Развернуть' : 'Свернуть'}</span>
+        </button>
         {row(settings)}
         <div className="sidebar-foot surface-hero surface-deep">
           <div className="foot-title">Источники</div>

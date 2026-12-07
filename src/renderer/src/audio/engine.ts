@@ -10,6 +10,16 @@
  *     с CORS (main/audioProxy.ts), иначе MediaElementSource даёт тишину.
  */
 import type { ResolvedStream, Track } from '../../../shared/types'
+import { cachedBeatGrid, ensureBeatGrid } from '../lib/beat'
+import {
+  DJ_PRESETS,
+  beatBoundary,
+  djCrossfadeSec,
+  normalizeDjIntensity,
+  rateRamp,
+  syncRate,
+  type DjIntensity
+} from '../lib/dj'
 import { EQ_BANDS, clampEq, DEFAULT_EQ, type EqSettings } from './eq'
 import {
   autoPreampDb,
@@ -29,7 +39,7 @@ import {
 } from './dsp'
 import {
   asSlot,
-  canCommitSwitch,
+  commitAction,
   otherSlot,
   retryShouldApply,
   shouldPauseLoser,
@@ -85,12 +95,29 @@ export interface EngineHandlers {
   ): void
   /** откуда реально играет трек — для значка в плеере */
   onSource(source: 'yandex' | 'youtube' | 'local' | 'soundcloud' | null, fallback: boolean): void
+  /**
+   * DJ-режим (идея 12): состояние последнего стыка. null — режим выключен.
+   * Поле необязательное: UI, который ещё не читает DJ-статус, не ломается.
+   */
+  onDj?(
+    info: {
+      /** synced — темп и фаза подогнаны; fallback — стык прошёл обычным кроссфейдом */
+      state: 'synced' | 'fallback'
+      currentBpm?: number
+      incomingBpm?: number
+      /** фактический playbackRate входящего (1 ± maxRateDelta) */
+      rate?: number
+    } | null
+  ): void
 }
 
 export interface EngineOptions {
   crossfadeSec: number
   normalization: boolean
   volume: number
+  /** DJ-режим: подгонка темпа и фазы на стыках (идея 12) */
+  dj: boolean
+  djIntensity: DjIntensity
 }
 
 /**
@@ -112,6 +139,23 @@ const withTimeout = <T>(p: Promise<T>, ms: number, message: string): Promise<T> 
     )
   })
 
+/* ------------------------------ DJ-режим --------------------------------- */
+
+/** Web Audio не любит экстремальные playbackRate, да и слух тоже. */
+const DJ_MIN_RATE = 0.5
+const DJ_MAX_RATE = 2
+/** Насколько близко к доле должен быть старт входящего, чтобы подождать её. */
+const DJ_BEAT_SNAP_SEC = 0.6
+/** За первые 35 % стыка бас текущего уходит вниз. */
+const DJ_BASS_OUT_PORTION = 0.35
+/** Последние 45 % стыка бас входящего возвращается. */
+const DJ_BASS_IN_PORTION = 0.45
+/** Шаг возврата playbackRate к 1.0, мс. */
+const DJ_RATE_STEP_MS = 250
+/** Срез баса: 180 Гц low-shelf, по умолчанию 0 дБ (обычный режим). */
+const DJ_BASS_FREQ = 180
+const DJ_BASS_Q = 0.8
+
 const playInterrupted = (e: unknown): boolean => {
   const err = e as { name?: string; message?: string } | null
   return (
@@ -127,6 +171,8 @@ export class AudioEngine {
   private ctx: AudioContext | null = null
   private els: HTMLAudioElement[] = []
   private gains: GainNode[] = []
+  /** low-shelf на каждый слот: бас-своп DJ-стыка, в обычном режиме gain = 0 */
+  private slotBass: BiquadFilterNode[] = []
   private hls: (HlsType | null)[] = [null, null]
   /** отменяет устаревшую асинхронную загрузку hls.js */
   private hlsTicket = [0, 0]
@@ -140,6 +186,8 @@ export class AudioEngine {
   private normGain: GainNode | null = null
   /** измерительный вход нормализации: до master, EQ и лимитера */
   private normAnalyser: AnalyserNode | null = null
+  /** Идея 1: спектр для визуализатора — снимаем уже после EQ и лимитера */
+  private spectrumAnalyser: AnalyserNode | null = null
   /** общий вход эквалайзера: preamp → 10 фильтров → лимитер */
   private eqPreamp: GainNode | null = null
   private eqNodes: BiquadFilterNode[] = []
@@ -169,6 +217,14 @@ export class AudioEngine {
    * следующий трек, в динамиках — предыдущий.
    */
   private switchToken = 0
+  /**
+   * Следующий resolve в startActive обязан быть свежим: так помечается
+   * переход, который не состоялся из-за оборванного входящего потока.
+   * Иначе можно снова получить ту же протухшую ссылку из кэша main.
+   */
+  private forceFresh = false
+  /** троттлинг страховки «движок считает, что играет, а элемент стоит» */
+  private lastPlayCheck = 0
   private destroyed = false
   private loadedId: (string | null)[] = [null, null]
   /** что именно загружено в каждый слот: mime/битрейт/признак подмены */
@@ -200,7 +256,13 @@ export class AudioEngine {
   private shuffled = false
   private repeat: RepeatMode = 'off'
 
-  private opts: EngineOptions = { crossfadeSec: 0, normalization: true, volume: 0.85 }
+  private opts: EngineOptions = {
+    crossfadeSec: 0,
+    normalization: true,
+    volume: 0.85,
+    dj: false,
+    djIntensity: 'medium'
+  }
   private eq: EqSettings = clampEq(DEFAULT_EQ)
   private normDb = 0
   private rms = 0
@@ -228,6 +290,11 @@ export class AudioEngine {
     if (this.ctx) return this.ctx
     const ctx = new AudioContext({ latencyHint: 'playback' })
     this.ctx = ctx
+    // H2: контекст мог уснуть (смена аудиоустройства, Bluetooth, выход из сна).
+    // Элемент при этом «играет», но звука нет — дотягиваем контекст сами.
+    ctx.addEventListener('statechange', () => {
+      if (this.playing && !this.destroyed && ctx.state !== 'running') void ctx.resume()
+    })
 
     // Сумма слотов → normGain (нормализация) → master (громкость ползунка).
     // Разделение принципиально: анализатор нормализации меряет сигнал до
@@ -303,6 +370,13 @@ export class AudioEngine {
     this.limiter = comp
     this.limiterTrim = trim
     this.limiterMakeup = makeup
+    // Идея 1: анализатор спектра для визуализатора. Висит на финальном узле
+    // (после EQ и лимитера), но никуда не выводит звук — только чтение.
+    const spectrumAnalyser = ctx.createAnalyser()
+    spectrumAnalyser.fftSize = 512
+    spectrumAnalyser.smoothingTimeConstant = 0.72
+    softClip.connect(spectrumAnalyser)
+    this.spectrumAnalyser = spectrumAnalyser
     this.buf = new Float32Array(normAnalyser.fftSize)
     this.applyEq()
     this.applyRouting()
@@ -316,8 +390,18 @@ export class AudioEngine {
       const src = ctx.createMediaElementSource(el)
       const g = ctx.createGain()
       g.gain.value = i === 0 ? 1 : 0
-      src.connect(g)
+      // DJ-режим (идея 12): low-shelf в разрыве элемент → гейн слота.
+      // При gain 0 дБ фильтр прозрачен, поэтому обычные переходы не меняются;
+      // бас-своп DJ-стыка двигает именно этот фильтр.
+      const lowShelf = ctx.createBiquadFilter()
+      lowShelf.type = 'lowshelf'
+      lowShelf.frequency.value = DJ_BASS_FREQ
+      lowShelf.gain.value = 0
+      lowShelf.Q.value = DJ_BASS_Q
+      src.connect(lowShelf)
+      lowShelf.connect(g)
       g.connect(normGain)
+      this.slotBass.push(lowShelf)
 
       el.addEventListener('ended', () => this.onElementEnded(i))
       el.addEventListener('canplay', () => {
@@ -345,7 +429,15 @@ export class AudioEngine {
         // оставить loadedId, при переключении движок решит, что трек уже
         // готов, и будет играть мёртвый элемент вместо нового resolve.
         if (i !== this.active) {
-          window.undertow.log('preload failed', { id: this.loadedId[i], code: el.error?.code ?? null })
+          // Ошибка входящего слота прямо во время кроссфейда/gapless — именно
+          // она раньше приводила к «трек сменился, но не играет»: commitSwitch
+          // включал уже очищенный слот. Теперь коммит проверяет слот и
+          // пересобирает переход; лог различает эти два случая.
+          const duringSwitch = this.switching && i === otherSlot(asSlot(this.active))
+          window.undertow.log(duringSwitch ? 'incoming failed during switch' : 'preload failed', {
+            id: this.loadedId[i],
+            code: el.error?.code ?? null
+          })
           this.clearSlot(i)
           return
         }
@@ -395,14 +487,65 @@ export class AudioEngine {
     return this.playing ? this.rms : 0
   }
 
+  /**
+   * Идея 1: заполняет буфер частотами для визуализатора.
+   *
+   * `false` — рисовать нечего: пауза, движок уничтожен или размер буфера не
+   * совпадает с `frequencyBinCount`. Рендерер в этом случае плавно гасит полосу.
+   */
+  getSpectrum(out: Uint8Array): boolean {
+    const analyser = this.spectrumAnalyser
+    if (!analyser || !this.playing || this.destroyed) return false
+    if (out.length !== analyser.frequencyBinCount) return false
+    analyser.getByteFrequencyData(out as Uint8Array<ArrayBuffer>)
+    return true
+  }
+
   /* ----------------------------- управление ------------------------------- */
 
   setOptions(patch: Partial<EngineOptions>): void {
+    const wasDj = this.opts.dj
     this.opts = { ...this.opts, ...patch }
+    this.opts.djIntensity = normalizeDjIntensity(this.opts.djIntensity)
     if (this.master && this.ctx) {
       this.master.gain.setTargetAtTime(this.gainFor(this.opts.volume), this.ctx.currentTime, 0.05)
     }
     this.applyRouting()
+    if (!wasDj && this.opts.dj) {
+      // включили DJ: сетки текущего и следующего считаем в фоне, чтобы первый
+      // же стык прошёл синхронно, а не обычным кроссфейдом
+      this.warmDj()
+    } else if (wasDj && !this.opts.dj) {
+      // выключили DJ: темп/высота/бас не должны остаться «подкрученными»
+      this.resetDjState()
+      this.handlers.onDj?.(null)
+    }
+  }
+
+  /**
+   * Фоновый прогрев бит-сеток для DJ-режима. Ничего не ждём и не бросаем:
+   * не получилось — стык тихо пройдёт обычным кроссфейдом.
+   */
+  private warmDj(): void {
+    if (!this.opts.dj) return
+    // граф ещё не собран (DJ включили до первого play): сетки посчитаются
+    // в preloadNext/startActive, как только появятся слоты
+    if (this.els.length < 2) return
+    const current = this.queue[this.index]
+    if (current && this.loadedId[this.active] === current.id) {
+      const url = this.loadedInfo[this.active]?.url
+      if (url) void ensureBeatGrid(current.id, url).catch(() => undefined)
+    }
+    // nextIndex может быть null (конец очереди без repeat) — preloadNext сам решит
+    const target = this.nextIndex()
+    const next = target === null ? null : this.queue[target]
+    if (next) {
+      const other = otherSlot(asSlot(this.active))
+      const info = this.loadedId[other] === next.id ? this.loadedInfo[other] : null
+      if (info?.url) void ensureBeatGrid(next.id, info.url).catch(() => undefined)
+    }
+    // если следующий ещё не прогрет, preloadNext загрузит его и посчитает сетку
+    void this.preloadNext()
   }
 
   /**
@@ -582,6 +725,7 @@ export class AudioEngine {
     this.playing = true
     // новая очередь — новый отсчёт неудач источника
     this.consecutiveFailures = 0
+    this.forceFresh = false
     this.shuffleTail = null
     // если перемешивание включено, новая очередь тоже стартует вперемешку
     if (this.shuffled) {
@@ -593,20 +737,46 @@ export class AudioEngine {
   }
 
   /**
-   * Восстановление сохранённой очереди после перезапуска: ставим состав и
-   * позицию, но звук не включаем. Поток подгрузится по кнопке play и начнётся
-   * с того же места.
+   * Восстановление сохранённой очереди: ставим состав и позицию.
+   *
+   * `autoplay = false` — «вернуть очередь с прошлого запуска»: звук не включаем,
+   * его запустит кнопка play (и она загрузит текущий трек).
+   *
+   * `autoplay = true` — «продолжить Течение прямо сейчас». Раньше в этом режиме
+   * в слотах оставался предыдущий трек (например, включённый из библиотеки):
+   * панель уже показывала трек потока, а звук продолжал играть старый — и
+   * следующее нажатие play перезапускало именно его. Поэтому слоты чистим.
    */
-  restore(tracks: Track[], index: number, shuffled: boolean): void {
+  async restore(
+    tracks: Track[],
+    index: number,
+    shuffled: boolean,
+    autoplay = false
+  ): Promise<void> {
     if (!tracks.length) return
     this.queue = tracks
     this.index = Math.max(0, Math.min(index, tracks.length - 1))
     // порядок уже сохранён таким, каким играл; заново не перемешиваем
     this.shuffled = Boolean(shuffled)
     this.shuffleTail = null
-    this.playing = false
-    this.stopLoop()
+    this.forceFresh = false
     this.emitQueue()
+    if (!autoplay) {
+      this.playing = false
+      this.stopLoop()
+      return
+    }
+    // «продолжить» — это новый старт: отменяем возможный кроссфейд/ретрай
+    this.switchToken++
+    this.switching = false
+    this.retrying = false
+    this.ensureGraph()
+    await this.ctx?.resume()
+    if (this.destroyed) return
+    for (let i = 0; i < 2; i++) this.clearSlot(i)
+    this.playing = true
+    this.consecutiveFailures = 0
+    await this.startActive(true)
   }
 
   /** Полная очистка: останавливаем звук, освобождаем оба слота. */
@@ -616,6 +786,7 @@ export class AudioEngine {
     this.shuffled = false
     this.shuffleTail = null
     this.playing = false
+    this.forceFresh = false
     this.stopLoop()
     this.repeat = 'off'
     for (let i = 0; i < 2; i++) this.clearSlot(i)
@@ -681,6 +852,9 @@ export class AudioEngine {
     // таймеры ретраев/каналов hls продолжают жить в фоне — их не трогаем:
     // после play они должны доделать работу, а loadTimer переarm'ится.
     this.resetCrossfadeGains()
+    // пауза посреди DJ-стыка: темп/высота/бас возвращаются к норме, иначе
+    // следующий запуск пошёл бы «подкрученным»
+    this.resetDjState()
     for (const el of this.els) el.pause()
     if (wasSwitching) {
       // входящий трек уже стоял посреди кроссфейда: при следующем включении
@@ -718,6 +892,83 @@ export class AudioEngine {
     if (!this.fadePauseTimer) return
     clearTimeout(this.fadePauseTimer)
     this.fadePauseTimer = null
+  }
+
+  /* ------------------------ DJ-режим: состояние --------------------------- */
+
+  /** Убирает «следы» DJ-стыка со всех слотов: темп, высота, срез баса. */
+  private resetDjState(): void {
+    for (const el of this.els) this.resetDjElement(el)
+    this.resetSlotBass(false)
+  }
+
+  /** Возвращает элементу нормальный темп и высоту голоса (без throw). */
+  private resetDjElement(el: HTMLAudioElement | null | undefined): void {
+    if (!el) return
+    try {
+      el.playbackRate = 1
+    } catch {
+      /* элемент уже освобождён */
+    }
+    try {
+      // preservesPitch — «свежее» свойство, в старых движках его может не быть
+      el.preservesPitch = true
+    } catch {
+      /* свойство не поддерживается — не критично */
+    }
+  }
+
+  /**
+   * Возвращает low-shelf фильтры баса к 0. `immediate` — для завершения
+   * бас-свопа (после стыка), иначе плавно, чтобы не щёлкнуть.
+   */
+  private resetSlotBass(immediate: boolean): void {
+    const ctx = this.ctx
+    if (!ctx) return
+    const now = ctx.currentTime
+    for (const filter of this.slotBass) {
+      filter.gain.cancelScheduledValues(now)
+      if (immediate) {
+        filter.gain.setValueAtTime(0, now)
+      } else {
+        filter.gain.setValueAtTime(filter.gain.value, now)
+        filter.gain.setTargetAtTime(0, now, 0.02)
+      }
+    }
+  }
+
+  /** Применяет темп входящему элементу: preservePitch выключаем — как на виниле. */
+  private applyDjTempo(el: HTMLAudioElement, rate: number): void {
+    try {
+      el.playbackRate = Math.max(DJ_MIN_RATE, Math.min(DJ_MAX_RATE, rate))
+    } catch {
+      /* элемент ещё не готов — останется штатный темп */
+    }
+    try {
+      el.preservesPitch = false
+    } catch {
+      /* старый движок: темп изменится вместе с высотой и так */
+    }
+  }
+
+  /**
+   * Бас-своп: у проигрывающего бас уходит вниз за первые 35 % стыка, у
+   * входящего возвращается за последние 45 %. Оба фильтра — на одном графике
+   * AudioParam, время берём от `now` контекста, а не от таймеров.
+   */
+  private swapBass(now: number, dur: number, bassDb: number): void {
+    if (this.slotBass.length < 2) return
+    // bassDb отрицательный; страхуемся от случайного положительного значения
+    const cut = Math.min(0, bassDb)
+    const active = this.slotBass[this.active]
+    const incoming = this.slotBass[otherSlot(asSlot(this.active))]
+    active.gain.cancelScheduledValues(now)
+    active.gain.setValueAtTime(0, now)
+    active.gain.linearRampToValueAtTime(cut, now + dur * DJ_BASS_OUT_PORTION)
+    incoming.gain.cancelScheduledValues(now)
+    incoming.gain.setValueAtTime(cut, now)
+    incoming.gain.setValueAtTime(cut, now + dur * (1 - DJ_BASS_IN_PORTION))
+    incoming.gain.linearRampToValueAtTime(0, now + dur)
   }
 
   private setBuffering(on: boolean): void {
@@ -969,6 +1220,8 @@ export class AudioEngine {
     const el = this.els[this.active]
     this.switchToken++
     this.switching = false
+    // перезапуск с чистого листа: DJ-темп/высота/бас прошлого стыка не нужны
+    this.resetDjState()
     this.loadedId[this.active] = null
     this.loadedInfo[this.active] = null
     this.activeAttempts = 0
@@ -1013,6 +1266,7 @@ export class AudioEngine {
     }
     void this.ctx?.close()
     this.ctx = null
+    this.spectrumAnalyser = null
   }
 
   /* ------------------------------ треки ----------------------------------- */
@@ -1038,6 +1292,8 @@ export class AudioEngine {
     this.ensureGraph()
     const el = this.els[this.active]
     const ctx = this.ctx!
+    // новый трек стартует с нормального темпа/высоты и без среза баса
+    this.resetDjState()
 
     // Пауза могла случиться до этого startActive (toggle при первом запуске
     // очереди): тогда звук не включаем, но трек и слот готовим.
@@ -1054,8 +1310,12 @@ export class AudioEngine {
       // следующий. Молчание лучше рассинхрона.
       this.clearSlot(this.active)
       try {
+        // после неудавшегося перехода (recoverSwitch) нельзя брать ту же
+        // протухшую ссылку из кэша main — просим свежий resolve
+        const fresh = this.forceFresh
+        this.forceFresh = false
         const stream = await withTimeout(
-          window.undertow.resolve(track.id, false, track),
+          window.undertow.resolve(track.id, fresh, track),
           35_000,
           'источник не ответил'
         )
@@ -1313,6 +1573,7 @@ export class AudioEngine {
     this.switchToken++
     this.switching = false
     this.playing = true
+    this.resetDjState()
     this.resetNormGain()
     el.currentTime = 0
     void this.ctx?.resume()
@@ -1348,7 +1609,12 @@ export class AudioEngine {
     const token = ++this.preloadToken
     const slot = 1 - this.active
     const el = this.els[slot]
-    if (this.loadedId[slot] === next.id) return
+    if (this.loadedId[slot] === next.id) {
+      // трек уже прогрет с прошлого раза — сетку для DJ всё равно досчитаем
+      const url = this.loadedInfo[slot]?.url
+      if (this.opts.dj && url) void ensureBeatGrid(next.id, url).catch(() => undefined)
+      return
+    }
     try {
       const stream = await window.undertow.resolve(next.id, false, next)
       if (this.destroyed || token !== this.preloadToken) return
@@ -1356,6 +1622,9 @@ export class AudioEngine {
       this.loadInto(el, slot, stream)
       this.loadedId[slot] = next.id
       this.loadedInfo[slot] = stream
+      // DJ-режим: сетка следующего нужна к моменту стыка. Считаем в фоне и
+      // никогда не ждём — предзагрузка звука важнее анализа.
+      if (this.opts.dj) void ensureBeatGrid(next.id, stream.url).catch(() => undefined)
     } catch {
       // не критично: если прогрев не удался, resolve повторится при переключении
     }
@@ -1417,6 +1686,16 @@ export class AudioEngine {
     el.load()
     this.loadedId[i] = null
     this.loadedInfo[i] = null
+    // освобождённый слот не должен хранить DJ-настройки: при следующей
+    // предзагрузке трек стартовал бы с чужим темпом или срезанным басом
+    this.resetDjElement(el)
+    const bass = this.slotBass[i]
+    const ctx = this.ctx
+    if (bass && ctx) {
+      const now = ctx.currentTime
+      bass.gain.cancelScheduledValues(now)
+      bass.gain.setValueAtTime(0, now)
+    }
   }
 
   private emitQuality(mime: string, bitrateKbps?: number): void {
@@ -1459,6 +1738,8 @@ export class AudioEngine {
     // отложенное переключение предыдущего трека больше не должно срабатывать
     const token = ++this.switchToken
     this.switching = true
+    // ручной переход отменяет DJ-подгонку: следующий трек стартует с нормы
+    this.resetDjState()
     const old = asSlot(this.active)
     const ctx = this.ctx
     if (ctx) {
@@ -1535,10 +1816,12 @@ export class AudioEngine {
     this.commitSwitch(120, token, target)
   }
 
-  /** Кроссфейд по равномощной кривой. */
+  /** Кроссфейд по равномощной кривой (обычный режим, без DJ-подгонки). */
   private async beginCrossfade(remain: number, seconds: number): Promise<void> {
     if (this.switching) return
     this.switching = true
+    // обычный стык не должен нести на себе бас-своп/темп прошлого DJ-перехода
+    this.resetDjState()
     const token = ++this.switchToken
     const ctx = this.ctx!
     const other = 1 - this.active
@@ -1584,34 +1867,241 @@ export class AudioEngine {
     this.commitSwitch(dur * 1000 + 40, token, target)
   }
 
-  private commitSwitch(delayMs: number, token: number, target: number): void {
+  /**
+   * DJ-стык (идея 12).
+   *
+   * Если для текущего и входящего посчитаны бит-сетки: подгоняем темп входящего
+   * под текущий (`syncRate`), ставим его на свою первую сильную долю, ждём
+   * ближайшую долю текущего трека и сводим равномощными кривыми с бас-свопом.
+   * Сеток нет — честно откатываемся на обычный кроссфейд и сообщаем 'fallback'.
+   */
+  private async beginDjCrossfade(remain: number): Promise<void> {
+    if (this.switching) return
+    const ctx = this.ctx
+    if (!ctx) return
+    const target = this.nextIndex()
+    if (target === null || target === this.index) return
+    const cur = this.queue[this.index]
+    const inc = this.queue[target]
+    const other = otherSlot(asSlot(this.active))
+    const el = this.els[other]
+    const curGrid = cur ? cachedBeatGrid(cur.id) : null
+    const incGrid = inc ? cachedBeatGrid(inc.id) : null
+    const preloaded = Boolean(
+      el && el.src && !el.error && inc && this.loadedId[other] === inc.id
+    )
+    if (!curGrid || !incGrid || !cur || !inc || !preloaded) {
+      // сетки ещё считаются или вход не прогрет: обычный стык, один разговор с UI
+      this.handlers.onDj?.({ state: 'fallback' })
+      const preset = DJ_PRESETS[normalizeDjIntensity(this.opts.djIntensity)]
+      const seconds = Math.max(this.opts.crossfadeSec, preset.crossfadeSec)
+      await this.beginCrossfade(remain, seconds)
+      return
+    }
+
+    const intensity = normalizeDjIntensity(this.opts.djIntensity)
+    const preset = DJ_PRESETS[intensity]
+    const dur = djCrossfadeSec(intensity, remain)
+    // окно из ontimeupdate может открыться раньше длины стыка (если обычный
+    // crossfadeSec длиннее пресета): стартуем так, чтобы стык кончился ровно
+    // к концу трека, а не оставил хвост тишины. Никакого состояния не трогаем:
+    // следующий тик цикла придёт с меньшим remain.
+    if (remain > dur + 0.5) return
+    this.switching = true
+    const token = ++this.switchToken
+    const currentEl = this.els[this.active]
+    const rate = Math.max(
+      DJ_MIN_RATE,
+      Math.min(DJ_MAX_RATE, syncRate(curGrid.bpm, incGrid.bpm, intensity))
+    )
+
+    // прошлый хвост бас-свопа мог не успеть вернуться в 0 — начинаем с чистой полки
+    this.resetSlotBass(false)
+    this.applyDjTempo(el, rate)
+    // входящий стартует со своей первой сильной доли: если его сетка начинается
+    // не с 0, без этого удары двух треков не совпадут
+    try {
+      el.currentTime = el.readyState >= 1 ? incGrid.offset : 0
+    } catch {
+      /* метаданные ещё не готовы — останется 0 */
+    }
+
+    // ждём ближайшую долю текущего трека, только если она совсем рядом:
+    // ждать дольше — значит заметно отложить начало стыка
+    const boundary = currentEl ? beatBoundary(curGrid, currentEl.currentTime) : null
+    const waitSec = boundary && boundary.nextBeatIn > 0 && boundary.nextBeatIn < DJ_BEAT_SNAP_SEC
+      ? boundary.nextBeatIn
+      : 0
+    if (waitSec > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, waitSec * 1000))
+      // пауза/ручной переход за время ожидания: входящий не запускаем
+      if (this.destroyed || token !== this.switchToken || !this.playing) {
+        if (token === this.switchToken) this.switching = false
+        this.resetDjElement(el)
+        this.resetSlotBass(false)
+        return
+      }
+    }
+
+    try {
+      await el.play()
+    } catch {
+      this.switching = false
+      this.resetDjElement(el)
+      this.resetSlotBass(false)
+      await this.hardSwitch(target)
+      return
+    }
+    // та же проверка, что в beginCrossfade: после await могли поставить паузу
+    if (this.destroyed || token !== this.switchToken || !this.playing) {
+      el.pause()
+      if (token === this.switchToken) this.switching = false
+      this.resetDjElement(el)
+      this.resetSlotBass(false)
+      return
+    }
+
+    const { fadeOut, fadeIn } = crossfadeCurves()
+    const now = ctx.currentTime
+
+    this.gains[this.active].gain.cancelScheduledValues(now)
+    this.gains[this.active].gain.setValueAtTime(1, now)
+    this.gains[this.active].gain.setValueCurveAtTime(fadeOut, now, dur)
+
+    this.gains[other].gain.cancelScheduledValues(now)
+    this.gains[other].gain.setValueAtTime(0, now)
+    this.gains[other].gain.setValueCurveAtTime(fadeIn, now, dur)
+
+    this.swapBass(now, dur, preset.bassDb)
+
+    this.handlers.onDj?.({
+      state: 'synced',
+      currentBpm: Math.round(curGrid.bpm),
+      incomingBpm: Math.round(incGrid.bpm),
+      rate
+    })
+
+    // Панель переключаем в середине бленда: новый трек уже слышен, а хвост
+    // кроссфейда доигрывает. Раньше UI ждал конца фейда и «отставал» на 5–7 с.
+    const commitMs = Math.max(300, dur * 1000 * 0.55)
+    this.commitSwitch(commitMs, token, target, { keepFadeSec: Math.max(0, dur - commitMs / 1000) })
+    // после коммита возвращаем темп входящего к 1.0 и обнуляем фильтры баса
+    this.scheduleDjSettle(dur, token, other, inc.id, rate, preset.rateRestoreSec)
+  }
+
+  /**
+   * Завершение DJ-стыка после коммита: бас-фильтры — в 0, темп входящего
+   * плавно возвращается к 1.0 за `restoreSec`, затем возвращается высота голоса.
+   */
+  private scheduleDjSettle(
+    dur: number,
+    token: number,
+    incomingSlot: Slot,
+    incomingId: string,
+    rate: number,
+    restoreSec: number
+  ): void {
+    setTimeout(() => {
+      if (this.destroyed || token !== this.switchToken) return
+      this.resetSlotBass(true)
+      const el = this.els[incomingSlot]
+      if (!el || this.loadedId[incomingSlot] !== incomingId) return
+      this.restoreDjRate(el, incomingSlot, incomingId, rate, restoreSec)
+    }, Math.max(0, dur * 1000 + 40))
+  }
+
+  /** Плавный возврат playbackRate к 1.0 шагами по rateRamp. */
+  private restoreDjRate(
+    el: HTMLAudioElement,
+    slot: Slot,
+    id: string,
+    from: number,
+    seconds: number
+  ): void {
+    if (!Number.isFinite(from) || !Number.isFinite(seconds) || Math.abs(from - 1) < 0.0005) {
+      this.resetDjElement(el)
+      return
+    }
+    const steps = Math.max(2, Math.round((seconds * 1000) / DJ_RATE_STEP_MS))
+    const ramp = rateRamp(from, steps)
+    let index = 1
+    const tick = (): void => {
+      if (this.destroyed) return
+      // слот переиспользовали под другой трек — чужие настройки не трогаем
+      if (this.loadedId[slot] !== id) return
+      // пауза/остановка: темп уже сброшен, дальше «подкручивать» нечего
+      if (!this.playing || el.paused) {
+        this.resetDjElement(el)
+        return
+      }
+      if (index >= ramp.length) {
+        this.resetDjElement(el)
+        return
+      }
+      try {
+        el.playbackRate = Math.max(DJ_MIN_RATE, Math.min(DJ_MAX_RATE, ramp[index]))
+      } catch {
+        return
+      }
+      index += 1
+      setTimeout(tick, DJ_RATE_STEP_MS)
+    }
+    setTimeout(tick, DJ_RATE_STEP_MS)
+  }
+
+  private commitSwitch(
+    delayMs: number,
+    token: number,
+    target: number,
+    options: { keepFadeSec?: number } = {}
+  ): void {
     const expected = this.queue[target]?.id ?? null
     setTimeout(() => {
       // решение «коммитить или нет» — в switch.ts: это ровно тот набор
-      // условий, который забывали проверять при паузе посреди кроссфейда
+      // условий, который забывали проверять при паузе посреди кроссфейда.
       const actualId = this.queue[target]?.id ?? null
-      if (
-        !canCommitSwitch({
-          token,
-          currentToken: this.switchToken,
-          playing: this.playing,
-          destroyed: this.destroyed,
-          expectedId: expected,
-          actualId
-        })
-      ) {
+      const old = asSlot(this.active)
+      const incoming = otherSlot(old)
+      const inEl = this.els[incoming]
+      const action = commitAction({
+        token,
+        currentToken: this.switchToken,
+        playing: this.playing,
+        destroyed: this.destroyed,
+        expectedId: expected,
+        actualId,
+        incoming: {
+          loadedId: this.loadedId[incoming],
+          error: Boolean(inEl?.error),
+          readyState: inEl?.readyState ?? 0,
+          paused: inEl ? inEl.paused : true
+        }
+      })
+      if (action === 'skip') {
+        // пауза/новый переход уже сами сбросили switching; это страховка от
+        // залипания, из-за которого `ended` больше не обрабатывался вовсе
+        if (token === this.switchToken) this.switching = false
         return
       }
-      const old = asSlot(this.active)
-      this.active = otherSlot(old)
+      if (action === 'recover') {
+        // «включать» мёртвый входящий слот нельзя: пересобираем переход
+        this.recoverSwitch(target, expected)
+        return
+      }
+      this.active = incoming
       this.index = target
+      // Переход состоялся: дальше цикл снова свободен искать следующий стык, а
+      // `ended` снова обрабатывается. Без сброса флага после первого кроссфейда
+      // движок навсегда считал, что переход идёт, и следующий трек не включался.
       this.switching = false
       // A-12: новый трек — новый счётчик авто-попыток и свежие данные о
       // кодеке/источнике; без этого чип показывал предыдущий трек, а
       // оставшиеся попытки старого трека сокращали ретраи нового.
       this.activeAttempts = 0
       const ctx = this.ctx
-      if (ctx) {
+      const keepFade = Math.max(0, options.keepFadeSec ?? 0)
+      if (ctx && keepFade === 0) {
+        // обычный стык: кривые уже отработали — фиксируем конечные громкости
         this.gains[this.active].gain.cancelScheduledValues(ctx.currentTime)
         this.gains[this.active].gain.setValueAtTime(1, ctx.currentTime)
         this.gains[old].gain.cancelScheduledValues(ctx.currentTime)
@@ -1630,24 +2120,64 @@ export class AudioEngine {
       // прогресс/позиция для SMTC и Discord не должны ждать следующего тика
       this.emitSnapshot(performance.now(), this.playing)
       this.emitQueue()
-      void this.preloadNext()
-      if (this.nextIndex() === null) {
-        // следующий слот больше не нужен — освобождаем его полностью,
-        // а не только метаданные: иначе проигравший элемент доигрывал
-        // трек в фоне (слышно на громких кодеках и мешает preloadNext).
-        this.clearSlot(old)
-      } else if (shouldPauseLoser({
-        token,
-        currentToken: this.switchToken,
-        destroyed: this.destroyed,
-        active: this.active,
-        loser: old
-      })) {
-        // дальше идёт обычный трек — проигравший слот должен замолчать,
-        // но его src остаётся для проверки loadedId в preloadNext
-        this.els[old]?.pause()
+      // DJ-стык коммитим в середине бленда: панель показывает новый трек уже
+      // тогда, когда он слышен, а хвост кроссфейда доигрывает своими кривыми.
+      // Поэтому старый слот не трогаем и следующий не прогреваем до конца
+      // фейда — иначе смена src обрывала бы затухание.
+      const finishOld = (): void => {
+        if (this.destroyed || token !== this.switchToken) return
+        if (this.active !== incoming) return
+        void this.preloadNext()
+        if (this.nextIndex() === null) {
+          // следующий слот больше не нужен — освобождаем его полностью,
+          // а не только метаданные: иначе проигравший элемент доигрывал
+          // трек в фоне (слышно на громких кодеках и мешает preloadNext).
+          this.clearSlot(old)
+        } else if (
+          shouldPauseLoser({
+            token,
+            currentToken: this.switchToken,
+            destroyed: this.destroyed,
+            active: this.active,
+            loser: old
+          })
+        ) {
+          // дальше идёт обычный трек — проигравший слот должен замолчать,
+          // но его src остаётся для проверки loadedId в preloadNext
+          this.els[old]?.pause()
+        }
       }
+      if (keepFade > 0) setTimeout(finishOld, keepFade * 1000 + 60)
+      else finishOld()
     }, delayMs)
+  }
+
+  /**
+   * Пересобрать несостоявшийся автопереход: не «включаем» мёртвый слот, а идём
+   * обычным путём (hardSwitch → startActive со свежим resolve и play()).
+   *
+   * Вызывается только пока воспроизведение активно и токен актуален, поэтому
+   * не мешает паузе и ручным переключениям. Заодно снимает `switching`, чтобы
+   * `ended` снова обрабатывался (раньше пропущенный коммит залипал навсегда).
+   */
+  private recoverSwitch(target: number, expectedId: string | null): void {
+    this.switching = false
+    this.cancelFadePause()
+    const at = expectedId === null ? -1 : this.queue.findIndex((t) => t.id === expectedId)
+    const nextAt = at >= 0 ? at : this.nextIndex()
+    if (nextAt === null || nextAt === this.index) {
+      // переходить некуда: очередь кончилась или сдвинулась под ногами
+      if (this.els[this.active]?.paused) {
+        this.playing = false
+        this.stopLoop()
+        this.emitSnapshot(performance.now(), false)
+      }
+      return
+    }
+    window.undertow.log('commit recover', { target: nextAt, expected: expectedId })
+    // поток мог протухнуть (googlevideo/rr, TTL Яндекса) — берём свежую ссылку
+    this.forceFresh = true
+    void this.hardSwitch(Math.min(nextAt, this.queue.length - 1))
   }
 
   private onElementEnded(i: number): void {
@@ -1698,16 +2228,24 @@ export class AudioEngine {
       el.src &&
       this.playing
     ) {
-      const xf = this.opts.crossfadeSec
-      if (xf > 0) {
-        if (remain > 0 && remain <= xf) void this.beginCrossfade(remain, xf)
-      } else if (remain > 0 && remain <= 0.16) {
-        void this.gaplessSwitch()
+      if (this.opts.dj) {
+        // DJ-стык стартует раньше обычного кроссфейда: сетки 6/10/14 с — это
+        // окно, в котором ещё можно выровнять темп и фазу, а не просто затушить.
+        const xf = Math.max(this.opts.crossfadeSec, this.djCrossfadeTarget())
+        if (remain > 0 && remain <= xf) void this.beginDjCrossfade(remain)
+      } else {
+        const xf = this.opts.crossfadeSec
+        if (xf > 0) {
+          if (remain > 0 && remain <= xf) void this.beginCrossfade(remain, xf)
+        } else if (remain > 0 && remain <= 0.16) {
+          void this.gaplessSwitch()
+        }
       }
     }
 
     // в фоне интерфейс не виден, поэтому незачем будить React 10 раз в секунду
     if (now - this.lastEmit > (document.hidden ? 800 : 100)) this.emitSnapshot(now)
+    this.checkActivePlayback(now)
     if (this.playing) this.scheduleNext()
   }
 
@@ -1732,9 +2270,15 @@ export class AudioEngine {
     if (this.destroyed || !this.playing || this.raf || this.timer) return
     // Обычный трек не требует 60 кадров в секунду: прогресс и нормализация
     // обновляются 10 раз в секунду. rAF включаем только у стыка/кроссфейда,
-    // где важна точность до кадра.
-    if (this.needsFastLoop()) this.raf = requestAnimationFrame(this.loop)
+    // где важна точность до кадра. В скрытом окне rAF не тикает — там
+    // остаёмся на таймере, иначе DJ-стык в фоне не успевал начаться вовсе.
+    if (this.needsFastLoop() && !document.hidden) this.raf = requestAnimationFrame(this.loop)
     else this.timer = setTimeout(this.loop, document.hidden ? 120 : 100)
+  }
+
+  /** Целевая длина DJ-стыка для текущей силы подгонки (секунды). */
+  private djCrossfadeTarget(): number {
+    return DJ_PRESETS[normalizeDjIntensity(this.opts.djIntensity)].crossfadeSec
   }
 
   private needsFastLoop(): boolean {
@@ -1745,7 +2289,11 @@ export class AudioEngine {
     if (!(duration > 0)) return false
     const remain = duration - el.currentTime
     if (remain <= 2) return true
-    return this.opts.crossfadeSec > 0 && remain <= this.opts.crossfadeSec + 0.5
+    // DJ-стык длиннее обычного кроссфейда: точность до кадра нужна раньше
+    const xf = this.opts.dj
+      ? Math.max(this.opts.crossfadeSec, this.djCrossfadeTarget())
+      : this.opts.crossfadeSec
+    return xf > 0 && remain <= xf + 0.5
   }
 
   private syncLoop(): void {
@@ -1754,6 +2302,30 @@ export class AudioEngine {
       return
     }
     this.scheduleNext()
+  }
+
+  /**
+   * Страховка от «движок играет, а элемент стоит». Такое состояние возможно
+   * после гонки: входящий слот оборвался в окне кроссфейда, play() отменился
+   * подменой src или аудиоконтекст уснул. Без неё UI показывал playing=true,
+   * а звука не было — пользователь жал play несколько раз.
+   */
+  private checkActivePlayback(now: number): void {
+    if (now - this.lastPlayCheck < 1500) return
+    this.lastPlayCheck = now
+    if (!this.playing || this.switching || this.destroyed || this.buffering) return
+    const ctx = this.ctx
+    if (ctx && ctx.state !== 'running') {
+      void ctx.resume()
+      return
+    }
+    const el = this.els[this.active]
+    // ended обрабатывает onElementEnded; пустой src означает, что идёт resolve
+    if (!el?.src || el.ended || !el.paused) return
+    window.undertow.log('playback stalled, replay', { id: this.queue[this.index]?.id ?? null })
+    void el.play().catch(() => {
+      if (this.playing && !this.destroyed) void this.startActive(true)
+    })
   }
 
   private stopLoop(): void {

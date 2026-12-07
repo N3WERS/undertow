@@ -13,6 +13,7 @@ import * as downloads from './downloads'
 import * as savedAlbums from './savedAlbums'
 import * as links from './links'
 import * as genres from './genres'
+import * as imageProxy from './imageProxy'
 import type { FlowFeedback, FlowOptions } from './flow'
 import * as dpi from './dpi'
 import * as updater from './updater'
@@ -420,6 +421,31 @@ export function registerIpc(): void {
   ipcMain.handle('flow:seeds', async () => providers.flowSeeds())
   ipcMain.handle('flow:tracks', async () => providers.flowTracks())
   ipcMain.handle('flow:discoveries', async () => providers.flowDiscoveries())
+  // Идея 4: история сыгранного для «Реки сессии».
+  // Идея 4: история сыгранного для «Реки сессии».
+  ipcMain.handle('flow:timeline', async (_e, limit: unknown) =>
+    providers.flowTimeline(asInt(limit, 1, 200) ?? 60)
+  )
+  // Идея 10: «Вкусы» — список артистов и ручная правка оценки.
+  ipcMain.handle('flow:taste-list', async () => providers.flowTasteList())
+  ipcMain.handle('flow:taste-set', async (_e, name: unknown, value: unknown) => {
+    const clean = asString(name, 200)?.trim()
+    if (!clean) invalid('flow:taste-set: некорректное имя')
+    if (value === 'block' || value === 'reset') return providers.flowTasteSet(clean, value)
+    const score = asNumber(value, -2, 2)
+    if (score === null) invalid('flow:taste-set: некорректная оценка')
+    return providers.flowTasteSet(clean, Math.round(score))
+  })
+  // Идея 9: данные карты музыки (узлы-артисты и связи).
+  ipcMain.handle('map:data', async () => providers.musicMap())
+  // Идея 2: байты обложки для палитры (обход CORS в canvas).
+  ipcMain.handle('image:proxy', async (_e, url: unknown) => {
+    const clean = asString(url, 2048)?.trim()
+    if (!clean) invalid('image:proxy: некорректный адрес')
+    // renderer ждёт именно байты: mime ему не нужен, декодер определит формат сам
+    const image = await imageProxy.fetchImage(clean)
+    return image.data
+  })
 
   ipcMain.handle('state', async () => providers.getState())
   ipcMain.handle('library:enrich', async () => providers.enrichLibrary())

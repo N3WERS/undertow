@@ -4,6 +4,7 @@ import { fmtTime } from '../format'
 import { useProgress } from '../audio/progress'
 import { useFocusTrap } from '../useFocusTrap'
 import Slider from './Slider'
+import WaterLine from './WaterLine'
 import ArtistLine from './ArtistLine'
 import TheaterPanel, { type TheaterTab } from './TheaterPanel'
 import { removeOffline, saveTrack, useOffline } from '../offline'
@@ -31,6 +32,8 @@ interface Props {
   playing: boolean
   resolving: boolean
   duration: number
+  /** Идея 1: данные спектра из аудио-движка для визуализатора. */
+  getSpectrum: (out: Uint8Array) => boolean
   volume: number
   quality: string | null
   source: 'yandex' | 'youtube' | 'local' | 'soundcloud' | null
@@ -164,7 +167,7 @@ export default function NowPlaying(p: Props) {
   return (
     <section
       ref={rootRef}
-      className={`theater${panel ? ' has-panel' : ''}`}
+      className={`theater${panel ? ' has-panel' : ''}${p.playing ? '' : ' paused'}`}
       role="dialog"
       aria-modal="true"
       aria-label="Плеер"
@@ -172,6 +175,8 @@ export default function NowPlaying(p: Props) {
     >
       {cover ? <div className="theater-bg" style={{ backgroundImage: `url(${cover})` }} /> : null}
       <div className="theater-wash" aria-hidden="true" />
+      {/* вода вместо полосок: большой «горизонт» внизу театра */}
+      <WaterLine getSpectrum={p.getSpectrum} height={260} className="theater-water" />
 
       <div className="theater-inner">
         <header className="theater-top">

@@ -9,7 +9,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, delimiter } from 'node:path'
 import { app } from 'electron'
 import { ErrorCodes, ProviderError } from './errors'
 
@@ -274,43 +274,104 @@ async function runOnce(
 }
 
 /**
- * F08: только встроенный бинарник. Раньше здесь был поиск системного yt-dlp и
- * Python-модуля, из-за чего приложение могло незаметно запустить чужую/старую
- * копию с непредсказуемым поведением. Теперь — один путь и понятная ошибка.
+ * F08: в собранном приложении используется только встроенный бинарник —
+ * никакого поиска в PATH, чтобы не запустить чужую/старую копию.
+ *
+ * В dev-режиме одного бинарника мало: PyInstaller-сборка yt-dlp на некоторых
+ * машинах не может распаковаться (Smart App Control/антивирус режут запись во
+ * временную папку), и приложение остаётся без YouTube-фолбэка. Тогда пробуем
+ * по порядку: путь из `UNDERTOW_YTDLP`, venv рядом с userData (его ставит
+ * `npm run ytdlp:dev`), системный yt-dlp из PATH и Python-модуль `yt_dlp`.
  */
+interface RunnerCandidate {
+  cmd: string
+  prefix: string[]
+  kind: RunnerKind
+  path: string
+}
+
+function existsAsFile(path: string): boolean {
+  try {
+    return existsSync(path)
+  } catch {
+    return false
+  }
+}
+
+/** Исполняемые файлы из PATH (первый найденный на каждое имя). */
+function fromPath(names: string[]): string[] {
+  const pathVar = process.env['PATH'] ?? process.env['Path'] ?? ''
+  const dirs = pathVar.split(delimiter).filter(Boolean)
+  const found: string[] = []
+  for (const name of names) {
+    for (const dir of dirs) {
+      const candidate = join(dir, name)
+      if (existsAsFile(candidate)) {
+        found.push(candidate)
+        break
+      }
+    }
+  }
+  return found
+}
+
+function devCandidates(exeName: string): RunnerCandidate[] {
+  const candidates: RunnerCandidate[] = []
+  const explicit = process.env['UNDERTOW_YTDLP']?.trim()
+  if (explicit) {
+    candidates.push({ cmd: explicit, prefix: [], kind: 'system', path: explicit })
+  }
+  // venv из `npm run ytdlp:dev` живёт в userData (у dev — это .devdata)
+  const venvPython =
+    process.platform === 'win32'
+      ? join(app.getPath('userData'), 'ytdlp-venv', 'Scripts', 'python.exe')
+      : join(app.getPath('userData'), 'ytdlp-venv', 'bin', 'python')
+  if (existsAsFile(venvPython)) {
+    candidates.push({ cmd: venvPython, prefix: ['-m', 'yt_dlp'], kind: 'python', path: venvPython })
+  }
+  for (const exe of fromPath([exeName])) {
+    candidates.push({ cmd: exe, prefix: [], kind: 'system', path: exe })
+  }
+  for (const py of fromPath(process.platform === 'win32' ? ['python.exe'] : ['python3', 'python'])) {
+    candidates.push({ cmd: py, prefix: ['-m', 'yt_dlp'], kind: 'python', path: py })
+  }
+  return candidates
+}
+
 async function resolveRunner(): Promise<Runner> {
   if (resolvedRunner) return resolvedRunner
 
   const exeName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp'
-  const candidates = app.isPackaged
-    ? [join(process.resourcesPath, 'bin', exeName)]
-    : [join(app.getAppPath(), 'resources', 'bin', exeName)]
+  const bundled = app.isPackaged
+    ? join(process.resourcesPath, 'bin', exeName)
+    : join(app.getAppPath(), 'resources', 'bin', exeName)
+
+  const candidates: RunnerCandidate[] = [{ cmd: bundled, prefix: [], kind: 'bundled', path: bundled }]
+  if (!app.isPackaged) candidates.push(...devCandidates(exeName))
 
   for (const candidate of candidates) {
-    if (!existsSync(candidate)) continue
+    if (!existsAsFile(candidate.cmd)) continue
     try {
-      const { code, out } = await runOnce(candidate, ['--version'], {
+      const { code, out } = await runOnce(candidate.cmd, [...candidate.prefix, '--version'], {
         timeoutMs: 20_000,
         priority: PRIORITY_PREWARM
       })
-      if (code === 0) {
-        resolvedRunner = {
-          cmd: candidate,
-          prefix: [],
-          kind: 'bundled',
-          version: out.trim(),
-          path: candidate
-        }
+      const version = out.trim().split('\n')[0]?.trim() ?? ''
+      if (code === 0 && version) {
+        resolvedRunner = { ...candidate, version }
         return resolvedRunner
       }
     } catch {
-      /* встроенный файл не запустился — покажем понятную ошибку ниже */
+      /* этот вариант не запустился — пробуем следующий */
     }
   }
 
+  const hint = app.isPackaged
+    ? ''
+    : '. Для dev-режима: `npm run ytdlp:dev` или переменная UNDERTOW_YTDLP=/путь/к/yt-dlp.'
   throw new ProviderError(
     ErrorCodes.YTDLP,
-    `Встроенный yt-dlp не найден или не запускается (${candidates[0] ?? exeName}). Переустановите приложение.`
+    `Встроенный yt-dlp не найден или не запускается (${bundled}). Переустановите приложение.${hint}`
   )
 }
 
