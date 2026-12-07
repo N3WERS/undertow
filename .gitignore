@@ -15,3 +15,6 @@ resources/undertowdpi/*.old
 # локальный dev-профиль для npm run dev:safe
 .devdata/
 .probe/
+
+# рабочие заметки, планы и описания идей — живут только локально
+reports/
