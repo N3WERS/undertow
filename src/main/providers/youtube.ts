@@ -1316,7 +1316,7 @@ interface ArtistSection {
  * Страница артиста: топ-треки (через «ещё», а не 5 видимых), альбомы и
  * «Похожие исполнители». Без Яндекса это и есть аналог `/artists/{id}`.
  */
-export async function musicArtist(ref: { id?: string; name?: string }): Promise<YmArtistProfile> {
+export async function musicArtist(ref: { id?: string; name?: string }, overview = false): Promise<YmArtistProfile> {
   const yt = await client()
   const plainId = (ref.id ?? '').replace(/^(yt|ym)-artist:/, '')
   const looksLikeArtist = /^UC[\w-]{22}$/.test(plainId)
@@ -1328,7 +1328,7 @@ export async function musicArtist(ref: { id?: string; name?: string }): Promise<
     id = found.id
   }
 
-  const cached = artistCache.get(id)
+  const cached = artistCache.get(id) ?? (overview ? artistCache.get('brief:' + id) : undefined)
   if (cached) return cached
 
   let page: { sections?: unknown[]; header?: unknown }
@@ -1348,7 +1348,7 @@ export async function musicArtist(ref: { id?: string; name?: string }): Promise<
   const shelf = sections.find((s) => s.type === 'MusicShelf')
 
   let rows = (shelf?.contents ?? []) as ParserItem[]
-  if (shelf?.endpoint) {
+  if (!overview && shelf?.endpoint) {
     try {
       const full = (await shelf.endpoint.call(yt.actions, { client: 'YTMUSIC', parse: true })) as {
         contents_memo?: { get: (k: string) => { contents?: ParserItem[] }[] | undefined }
@@ -1392,7 +1392,7 @@ export async function musicArtist(ref: { id?: string; name?: string }): Promise<
     related: dedupe(related)
   }
   // Пустую страницу не кэшируем: иначе один сбой схемы залипнет на 30 минут.
-  if (tracks.length || value.albums.length) artistCache.set(id, value)
+  if (tracks.length || value.albums.length) artistCache.set(overview ? 'brief:' + id : id, value)
   return value
 }
 

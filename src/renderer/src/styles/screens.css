@@ -217,12 +217,18 @@
   opacity: 0.8;
 }
 
-.rel-updated {
-  margin: -8px 0 18px;
-  font-size: 11px;
-  color: var(--text-mute);
-  letter-spacing: 0.02em;
-}
+.home-scroll .cards {align-items:start;padding-top:5px}
+.home-scroll .release-shelf .cards {grid-template-columns:repeat(6,minmax(0,1fr))}
+.release-tools,.release-filters {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.release-tools {justify-content:space-between;margin:0 0 26px;gap:12px}
+.release-filters button {background:var(--hover);color:var(--ut-soft);border-radius:24px;
+  min-height:36px;padding:7px 16px;font:inherit;font-weight:550;font-size:14px;cursor:pointer;border:1px solid transparent}
+.release-filters button:hover {color:var(--ut-ink);border-color:var(--line)}
+.release-filters button[aria-pressed=true] {background:var(--accent);color:#082433}
+.release-filters .unheard-only {display:flex;align-items:center;gap:9px}
+.release-filters .unheard-only::before {content:"";width:7px;height:7px;background:var(--accent);border-radius:50%}
+.release-filters .unheard-only[aria-pressed=true]::before {background:currentColor}
+.release-status {font-size:13px;color:var(--ut-soft)}
 
 .rel-group {
   margin-bottom: 26px;
@@ -320,18 +326,8 @@
 }
 
 .rel-new {
-  position: absolute;
-  right: 8px;
-  top: 8px;
-  z-index: 1;
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: #06201c;
-  background: linear-gradient(135deg, #5eead4, #2dd4bf);
-  border-radius: 6px;
-  padding: 3px 6px;
+  position:absolute;right:12px;top:12px;z-index:1;border-radius:50%;
+  width:10px;height:10px;background:var(--accent);box-shadow:0 0 0 3px #001c27a6
 }
 
 .rel-play {
@@ -420,25 +416,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.rel-plays {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  color: var(--text-dim);
-}
-.rel-plays svg {
-  opacity: 0.55;
-}
-.rel-plays i {
-  font-style: normal;
-  font-size: 9px;
-  letter-spacing: 0.04em;
-  color: var(--text-mute);
-  opacity: 0.8;
-  text-transform: uppercase;
-}
-
 .rel-empty {
   margin-top: 30px;
   display: flex;

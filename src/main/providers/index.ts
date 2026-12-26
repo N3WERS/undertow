@@ -25,6 +25,7 @@ import * as youtube from './youtube'
 import * as yandex from './yandex'
 import * as soundcloud from './soundcloud'
 import * as recommend from '../recommend'
+import { artistNames, configureDiscovery, nameKey } from '../discovery'
 import * as recPrefs from '../recPrefs'
 import * as radio from '../radio'
 import * as browse from '../browse'
@@ -320,6 +321,15 @@ export async function likeTrack(track: Track, liked: boolean): Promise<LikeResul
 
 /* -------------------------------- течение -------------------------------- */
 
+configureDiscovery(() => {
+  let plays: ReturnType<memory.MemoryStore['flowEvidence']> = []
+  try {
+    plays = getMemory().flowEvidence()
+  } catch {
+    /* local library still works */
+  }
+  return { plays, taste: flow.tasteList(500), blocked: flow.blocked() }
+})
 configureFlowAccess(() => yandexReady() ? yandexToken() : null)
 export const cancelFlowStart = flow.cancelStart
 
@@ -614,50 +624,53 @@ export function topChart(
 
 /* --------------------------------- лента --------------------------------- */
 
+export function homePreview(): Section[] {
+  return recommend.applyPrefs(recommend.preview(yandexReady()))
+}
+
 export async function home(force = false): Promise<Section[]> {
   await ensureYandexChecked()
-  const sections: Section[] = []
-
-  if (yandexReady()) {
+  const ym = yandexReady()
+  const personal = recommend.localHome(force, ym).catch(() => [] as Section[])
+  let deadline: ReturnType<typeof setTimeout>
+  const explore = Promise.race([
+    youtube.explore(force),
+    new Promise<Section[]>((resolve) => {
+      deadline = setTimeout(() => resolve([]), 7000)
+    })
+  ])
+    .catch((error: unknown) => {
+      log('[home] YouTube', userMessage(error))
+      return [] as Section[]
+    })
+    .finally(() => clearTimeout(deadline))
+  const extra: Section[] = []
+  if (ym) {
     const token = yandexToken() as string
-
-    // сначала личные подборки из библиотеки, ленте остаёмся фолбэком
     try {
       if (force) recommend.invalidate()
-      sections.push(...(await recommend.build({ token, force })))
+      const sections = await recommend.build({ token, force })
+      extra.push(...sections)
+      if (!extra.length) extra.push(...(await yandex.home(token)).slice(0, 2))
     } catch (e) {
-      // S24: в состоянии — понятная фраза, техническая деталь — только в лог.
+      noteYandexAuthFailure(e)
       yandexError = userMessage(e)
-      log('[recommend]', e instanceof Error ? e.message : String(e))
-    }
-
-    if (sections.length < 2) {
-      try {
-        sections.push(...(await yandex.home(token)))
-      } catch (e) {
-        noteYandexAuthFailure(e)
-        yandexError = userMessage(e)
-        log('[yandex] лента:', e instanceof Error ? e.message : String(e))
-      }
     }
   }
-
-  // без Яндекса персональные секции строятся из библиотеки и поиска YouTube
-  if (!sections.length) {
-    const local = await recommend.localHome().catch(() => [] as Section[])
-    sections.push(...local)
+  const sections = await personal
+  const yt = await explore
+  if (!sections.length && !extra.length && !yt.length) throw new Error('Не удалось загрузить подборки')
+  const seen = new Set(sections.flatMap((s) => s.items.map((t) => t.id)))
+  const blocked = new Set(flow.blocked())
+  for (const s of [...extra, ...(sections.length ? yt.slice(0, 2) : yt)]) {
+    const items = s.items.filter(
+      (t) => !seen.has(t.id) && !artistNames(t).some((a) => blocked.has(nameKey(a.name)))
+    )
+    if (items.length) {
+      items.forEach((t) => seen.add(t.id))
+      sections.push({ ...s, items })
+    }
   }
-
-  try {
-    const yt = await youtube.explore(force)
-    // при персональных подборках хватает одной секции YouTube для свежести
-    sections.push(...(sections.length ? yt.slice(0, 2) : yt))
-  } catch (e) {
-    if (!sections.length) throw e
-  }
-
-  // скрытые пользователем секции убираем в самом конце, чтобы это работало
-  // и для персональных подборок, и для секций YouTube
   return recommend.applyPrefs(sections)
 }
 

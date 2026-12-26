@@ -139,7 +139,7 @@ lib.history = [tracks[1], tracks[3]]
 lib.stats = { likes: 2, history: 2, updatedAt: Date.now() }
 
 const sections = [
-  { id: 'rec-resume', title: 'Продолжить слушать', subtitle: 'С того места, где остановились', layout: 'list', items: tracks.slice(0, 4) },
+  { id: 'rec-resume', title: 'Недавно слушали', layout: 'list', items: tracks },
   {
     id: 'rec-mix',
     title: 'Вечерняя подборка',
@@ -225,6 +225,7 @@ const base = {
   closeRequestForQa: () => closeRequestListener(),
   lyricsHas: async () => true,
   state: async () => state,
+  homePreview: async () => sections.slice(0,1),
   home: async () => sections,
   refreshHome: async () => sections,
   topChart: async () => chart,
@@ -380,6 +381,18 @@ if (__FLOW_ONLY__) {
     flowRoute:async()=>({library:true}),
     memoryStart:async play=>{memoryEvents.push(play)}
   })
+}
+if (__HOME_ONLY__) {
+  const dates = [0,0,1,1,1,3,6,9,23,45,75,0,1]
+  const items = dates.map((age,i)=>{
+    const t=tracks[i%tracks.length]
+    const date=new Date()
+    date.setDate(date.getDate()-age)
+    return {id:'yt-album:MPREb'+i,albumId:'MPREb'+i,type:['single','album','ep'][i%3],
+      date:[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-'),
+      artist:t.artist,title:t.title,coverUrl:t.coverUrl,unheard:i%2===0,suggested:i>10}
+  })
+  base.releases=async()=>({items,artists:12,updatedAt:Date.now()})
 }
 const proxy = new Proxy(base, {
   get(target, prop) {
@@ -808,7 +821,42 @@ async function flowCheck() {
   console.log('QA_DONE')
 }
 
+async function homeCheck() {
+  await until(()=>document.querySelector('.home-shelf-card') && !document.querySelector('.splash'),'home ready')
+  const rows=[...document.querySelectorAll('.home-scroll .section')]
+  const row=rows.find(el=>el.querySelector('h2')?.textContent==='Свежие релизы')
+  assert(row?.querySelectorAll('.card').length===6,'home shows six recent releases')
+  assert(Boolean(row.compareDocumentPosition(document.querySelector('#home-chart')) & Node.DOCUMENT_POSITION_FOLLOWING),'releases before chart')
+  await shot('home',1440,900)
+  await sizeTo(1000,660)
+  Array.from(document.querySelectorAll('.section-chip')).find(b=>b.textContent==='Свежие релизы').click()
+  await wait(800)
+  await shot('shelf',1000,660)
+  assert(row.querySelector('h2').getBoundingClientRect().top>=document.querySelector('.chips-wrap').getBoundingClientRect().bottom,'release heading clears sticky menu')
+  const tops = Array.from(row.querySelectorAll('.card-img')).map(el=>el.getBoundingClientRect().top)
+  assert(Math.max(...tops)-Math.min(...tops)<1,'release covers align for long titles')
+  assertFits('home')
+  Array.from(row.querySelectorAll('button')).find(b=>b.textContent.includes('Все новинки')).click()
+  await until(()=>document.querySelector('.rel-card'),'open releases from home')
+  await shot('releases',1440,900)
+  await shot('compact',1000,660)
+  assertFits('compact')
+  assert(document.querySelectorAll('.rel-group').length===5,'date groups and related artists')
+  const filters=document.querySelectorAll('.release-filters button')
+  filters[2].click()
+  await until(()=>document.querySelectorAll('.rel-card').length===4,'only EP')
+  filters[4].click()
+  await until(()=>document.querySelectorAll('.rel-card').length===2,'unheard EP')
+  assert(document.querySelectorAll('.rel-new').length===2,'unheard markers')
+  await shot('filtered',1000,660)
+  document.querySelector('.releases-page .ghost-btn').click()
+  await wait(300)
+  assert(document.querySelectorAll('.rel-card').length===2,'refresh preserves filters')
+  console.log('QA_DONE')
+}
+
 async function main() {
+  if (__HOME_ONLY__) return homeCheck()
   if (__FLOW_ONLY__) return flowCheck()
   await until(() => document.querySelector('.home-hero'), 'home rendered')
   await document.fonts.ready

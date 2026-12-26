@@ -40,6 +40,7 @@ import type {
   BrowsePage,
   LibrarySnapshot,
   ProviderState,
+  ReleaseFeed,
   ReleaseItem,
   SavedAlbum,
   ChartScope,
@@ -131,6 +132,8 @@ export default function App() {
     const saved = localStorage.getItem('undertow.chartScope')
     return saved === 'world' || saved === 'us' ? saved : 'ru'
   })
+  const currentScope = useRef(chartScope)
+  currentScope.current = chartScope
   const [chartLoading, setChartLoading] = useState(true)
   const [loading, setLoading] = useState(true)
   const [homeError, setHomeError] = useState<string | null>(null)
@@ -358,15 +361,27 @@ export default function App() {
 
   /* ---------------------------- лента и состояние -------------------------- */
 
-  const loadHome = useCallback(async () => {
-    setLoading(true)
-    setHomeError(null)
+  const homeRequest = useRef(0)
+  const loadHome = useCallback(async (background = false) => {
+    const request = ++homeRequest.current
+    if (!background) setLoading(true)
+    if (!background)
+      void window.undertow
+        .homePreview?.()
+        .then((rows) => {
+          if (request === homeRequest.current && rows.length)
+            setSections((prev) => (prev.length ? prev : rows))
+        })
+        .catch(() => undefined)
     try {
-      setSections(await window.undertow.home())
+      const result = await window.undertow.home()
+      if (request !== homeRequest.current) return
+      setHomeError(null)
+      setSections(result)
     } catch (e) {
-      setHomeError(e instanceof Error ? e.message : String(e))
+      if (request === homeRequest.current) setHomeError(e instanceof Error ? e.message : String(e))
     } finally {
-      setLoading(false)
+      if (request === homeRequest.current) setLoading(false)
     }
   }, [])
 
@@ -537,13 +552,21 @@ export default function App() {
 
   const [refreshing, setRefreshing] = useState(false)
   const refreshHome = useCallback(async () => {
+    const request = ++homeRequest.current
     setRefreshing(true)
+    setLoading(false)
     const chartRefresh = window.undertow
       .topChart(chartScope, true)
-      .then(setChart)
+      .then((value) => {
+        if (currentScope.current === chartScope) setChart(value)
+      })
       .catch(() => undefined)
     try {
-      setSections(await window.undertow.refreshHome())
+      const rows = await window.undertow.refreshHome()
+      if (request !== homeRequest.current) return
+      setHomeError(null)
+      setLoading(false)
+      setSections(rows)
       toast('Подборка пересобрана')
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
@@ -572,7 +595,6 @@ export default function App() {
   }, [loadHome, reloadLibrary])
 
   useEffect(() => {
-    void loadHome()
     void reloadLibrary()
     void window.undertow.albumsList().then(setSavedAlbums).catch(() => setSavedAlbums([]))
     void window.undertow.hiddenSections().then(setHidden).catch(() => setHidden([]))
@@ -1154,12 +1176,7 @@ export default function App() {
   const [routeEntry, setFlowRoute] = useState<{id:string;route:FlowRoute | null} | null>(null)
   const flowRoute = routeEntry?.id === track?.id ? routeEntry?.route ?? null : null
   const [flowSaving, setFlowSaving] = useState(false)
-  const [releases, setReleases] = useState<{
-    loading: boolean
-    items: ReleaseItem[]
-    updatedAt: number
-    artists: number
-  } | null>(null)
+  const [releases, setReleases] = useState<(ReleaseFeed & {loading:boolean}) | null>(null)
   const [flowLoading, setFlowLoading] = useState(false)
 
   // Спринт 2: пока Течение играет, заранее резолвим следующие 2–3 трека.
@@ -1314,27 +1331,55 @@ export default function App() {
     [playTrack, toast]
   )
 
+  const releaseRequest = useRef(0)
   const loadReleases = useCallback(
-    async (force = false) => {
-      setReleases((prev) => ({
-        loading: true,
-        items: prev?.items ?? [],
-        updatedAt: prev?.updatedAt ?? 0,
-        artists: prev?.artists ?? 0
-      }))
+    async (force = false, status = false) => {
+      const request = ++releaseRequest.current
+      if (!status) setReleases((prev) => ({ items: [], updatedAt: 0, artists: 0, ...prev, loading: true }))
       try {
-        const res = await window.undertow.releases(force)
-        setReleases({ loading: false, ...res })
+        const feed = await window.undertow.releases(force, status)
+        if (request === releaseRequest.current) setReleases({ ...feed, loading: false })
       } catch (e) {
-        setReleases((prev) => (prev ? { ...prev, loading: false } : null))
-        toast(`Не получил новинки: ${(e as Error).message}`, 'error')
+        if (request !== releaseRequest.current) return
+        setReleases((prev) => (prev ? { ...prev, loading: false, checking: false, partial: true } : null))
+        if (force) toast(`Не получил новинки: ${(e as Error).message}`, 'error')
       }
     },
     [toast]
   )
 
   useEffect(() => {
-    if (view === 'releases' && !releases) void loadReleases()
+    if (view === 'home') void loadHome()
+    if (view !== 'home' && view !== 'releases') return
+    void loadReleases()
+    const timer = window.setInterval(() => {
+      if (document.hidden) return
+      if (view === 'home') void loadHome(true)
+      void loadReleases()
+    }, 5 * 60_000)
+    return () => window.clearInterval(timer)
+  }, [view, loadHome, loadReleases])
+
+  const libraryRevision = useRef({ likes: lib.likes, history: lib.history, savedAlbums })
+  useEffect(() => {
+    const prev = libraryRevision.current
+    libraryRevision.current = { likes: lib.likes, history: lib.history, savedAlbums }
+    if (prev.likes === lib.likes && prev.history === lib.history && prev.savedAlbums === savedAlbums) return
+    if (view !== 'home' && view !== 'releases') return
+    const timer = window.setTimeout(() => {
+      if (view === 'home' && !refreshing) void loadHome(true)
+      void loadReleases()
+    }, 1200)
+    return () => window.clearTimeout(timer)
+  }, [view, lib.likes, lib.history, savedAlbums, refreshing, loadHome, loadReleases])
+
+  useEffect(() => {
+    if (!releases?.checking || releases.loading || (view !== 'releases' && view !== 'home')) return
+    const delay = view === 'home' && releases.items.length > 5 ? 30000 : 4000
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadReleases(false, true)
+    }, delay)
+    return () => window.clearInterval(timer)
   }, [view, releases, loadReleases])
 
   const openReleaseAlbum = useCallback(
@@ -2188,6 +2233,43 @@ export default function App() {
       const engine = engineRef.current
       if (engine?.addToQueue(t,'next')) playQueueItem(engine.getIndex()+1)
     }}/>
+  const homeSections = useMemo(() => {
+    const rows = sections.filter((s) => !hidden.includes(s.id))
+    if (hidden.includes('rec-releases')) return rows
+    const items: Track[] = (releases?.items ?? [])
+      .filter((r) => !r.suggested && r.date?.length === 10)
+      .slice(0, 6)
+      .map((r) => ({
+        id: 'yt:' + r.albumId,
+        albumId: r.id,
+        title: r.title,
+        artist: r.artist,
+        coverUrl: r.coverUrl,
+        kind: 'album',
+        provider: 'youtube',
+        playable: false,
+        durationSec: null,
+        subtitle: r.type === 'single' ? 'сингл' : r.type === 'ep' ? 'EP' : 'альбом'
+      }))
+    if (items.length) {
+      const ids = new Set(items.map((t) => t.id))
+      const index = rows.findIndex((s) => !['rec-resume', 'rec-daily'].includes(s.id))
+      rows.splice(index < 0 ? rows.length : index, 0, {
+        id: 'rec-releases',
+        title: 'Свежие релизы',
+        layout: 'grid',
+        items
+      })
+      return rows
+        .map((s) =>
+          s.id === 'rec-releases' || s.layout !== 'grid'
+            ? s
+            : { ...s, items: s.items.filter((t) => !ids.has(t.id)) }
+        )
+        .filter((s) => s.items.length)
+    }
+    return rows
+  }, [sections, hidden, releases?.items])
   const baseView=view==='search'?previousView.current:view
   const scene = queueOpen || browse ? 'catalog' : view === 'library' ? libView : view
   return (
@@ -2274,7 +2356,8 @@ export default function App() {
           <Activity mode={view==='search'?'hidden':'visible'}>
           {baseView === 'home' && (
             <Home
-              sections={sections}
+              sections={homeSections}
+              onReleases={()=>setView('releases')}
               chart={chart}
               chartScope={chartScope}
               chartLoading={chartLoading}

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ChartScope, Section, TopChart, Track } from '../../../shared/types'
 import TrackList from './TrackList'
-import { fmtDayLong, fmtTime } from '../format'
+import { fmtDayLong } from '../format'
 import { IconWave, IconClose, IconPlay, IconSpark } from './Icons'
 
 import CoverImage from './CoverImage'
@@ -41,6 +41,7 @@ interface Props {
   onAddToPlaylist?: (track: Track) => void
   onSimilar?: (track: Track) => void
   onSearch: () => void
+  onReleases: () => void
   onOpenFlow: () => void
 }
 
@@ -112,77 +113,11 @@ function tracksWord(n: number): string {
 
 /** Короткое имя секции для липкой панели. */
 function chipLabel(s: Section): string {
-  if (s.id === 'rec-resume') return 'Продолжить'
   if (s.id === 'rec-forgotten') return 'Давно не слушали'
   if (s.id.startsWith('rec-artist')) return s.title.replace(/^Ещё от /, '')
   if (s.id.startsWith('rec-album')) return s.title.replace(/^Альбом /, '')
   if (s.id.startsWith('rec-new')) return s.title.replace(/^Новое от /, '') + ' · новое'
   return s.title.length > 22 ? `${s.title.slice(0, 21)}…` : s.title
-}
-
-function Hero({
-  track,
-  onPlay,
-  list,
-  kicker,
-  onOpenArtist,
-  onOpenAlbum
-}: {
-  track: Track
-  list: Track[]
-  onPlay: (t: Track, l: Track[]) => void
-  kicker: string
-  onOpenArtist?: (target: { id?: string; name: string }) => void
-  onOpenAlbum?: (target: { id?: string; title: string; artist?: string; trackTitle?: string }) => void
-}) {
-  return (
-    <section className="hero ui-surface ui-surface--panel surface-hero surface-deep fade-up">
-      {track.coverUrl && <div className="hero-bg" style={{ backgroundImage: `url(${track.coverUrl})` }} />}
-      <div className="hero-meta">
-        <span className="hero-kicker">{kicker}</span>
-        <h2 className="hero-title">{track.title}</h2>
-        <div className="hero-artist">
-          {track.artist}
-          {track.durationSec ? ` · ${fmtTime(track.durationSec)}` : ''}
-        </div>
-        <div className="hero-tags">
-          <span className="hero-tag">{track.provider === 'yandex' ? 'Яндекс Музыка' : 'YouTube Music'}</span>
-          <span className="hero-tag">{tracksWord(list.length)} в подборке</span>
-        </div>
-        <div className="hero-actions ui-action-row">
-          <button className="play-btn ui-action ui-action--primary" onClick={() => onPlay(track, list)}>
-            <IconPlay width={15} height={15} />
-            Слушать
-          </button>
-          {track.artist && onOpenArtist ? (
-            <button
-              className="ghost-btn ui-action ui-action--secondary"
-              onClick={() => onOpenArtist({ id: track.artistId, name: track.artist as string })}
-            >
-              Об артисте
-            </button>
-          ) : null}
-          {track.album && onOpenAlbum ? (
-            <button
-              className="ghost-btn ui-action ui-action--secondary"
-              title={`Открыть альбом: ${track.album}`}
-              onClick={() =>
-                onOpenAlbum({
-                  id: track.albumId,
-                  title: track.album as string,
-                  artist: track.artist,
-                  trackTitle: track.title
-                })
-              }
-            >
-              Альбом
-            </button>
-          ) : null}
-        </div>
-      </div>
-      <CoverImage className="hero-cover ui-cover" src={track.coverUrl} seed={track.id || track.title} />
-    </section>
-  )
 }
 
 /** Большой блок чарта: крупный заголовок и три первых трека. */
@@ -334,7 +269,7 @@ export default function Home({
   onAddToPlaylist,
   onSimilar,
   onSearch,
-  onOpenFlow
+  onReleases, onOpenFlow
 }: Props) {
   // раскрытые секции: по умолчанию видно 8 строк, кнопка показывает все
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
@@ -342,16 +277,14 @@ export default function Home({
   const [chartOpen, setChartOpen] = useState(false)
 
   const personal = sections.some((s) => s.id.startsWith('rec-'))
-  const trending = sections.find((s) => s.layout === 'list' && s.items.some((i) => i.playable))
-  const heroTrack = trending?.items.find((i) => i.playable && i.coverUrl) ?? trending?.items[0]
   // Полка предназначена для треков. Альбомы и артисты сохраняют свои действия.
   const lists = sections.filter((s) => s.layout === 'list' && s.items.some((item) => item.playable))
-  const featuredSection = lists.find((s) => s.items.length >= 6) ?? lists[0]
+  const featuredSection = lists.find(s=>s.id==='rec-resume') ?? lists.find((s) => s.items.length >= 6) ?? lists[0]
   const restSections = sections.filter((s) => s !== featuredSection)
   const navigation = [
     ...(featuredSection ? [featuredSection] : []),
-    ...(chart ? [{ id: 'home-chart', title: 'Чарт' }] : []),
-    ...restSections
+    ...restSections,
+    ...(chart ? [{ id: 'home-chart', title: 'Чарт' }] : [])
   ]
   const scrollBehavior = (): ScrollBehavior => motionIsReduced() ? 'instant' : 'smooth'
 
@@ -485,7 +418,7 @@ export default function Home({
     const canExpand = !featured && s.layout === 'list' && s.items.length > 8
     return (
       <section
-        className={`section fade-up${featured ? ' home-shelf' : ''}${isArtist ? ' section-artist' : ''}`}
+        className={`section fade-up${featured ? ' home-shelf' : ''}${isArtist ? ' section-artist' : ''}${s.id==='rec-releases' ? ' release-shelf' : ''}`}
         key={s.id}
         ref={(el) => {
           sectionRefs.current[s.id] = el
@@ -503,6 +436,7 @@ export default function Home({
             </div>
           </div>
           <div className="section-tools">
+            {s.id==='rec-releases' && <button className="ui-action ui-action--secondary ui-action--compact" onClick={onReleases}>Все новинки →</button>}
             {featured && !open && overflow && [-1,1].map(dir=>
               <button key={dir} className="shelf-step" aria-label={dir<0?'Назад':'Вперёд'} onClick={()=>shelf.current?.scrollBy({left:dir*shelf.current.clientWidth,behavior:motionIsReduced()?'instant':'smooth'})}>{dir<0?'‹':'›'}</button>)}
             {featured && (
@@ -645,15 +579,16 @@ export default function Home({
                   } else if (onOpenPage && item.kind === 'album') {
                     // у YouTube Music есть настоящий id альбома — открываем его
                     const ytm = item.id.match(/^yt:(MPREb[\w-]+)$/)
-                    onOpenPage('album', ytm ? { id: `yt-album:${ytm[1]}`, title: item.title } : { title: item.title })
-                  } else onLocked(item)
+                    onOpenPage('album', ytm ? { id: `yt-album:${ytm[1]}`, title: item.title, artist: item.artist } : { title: item.title })
+                  } else if (item.playable) onPlay(item,s.items.filter(t=>t.playable),'collection')
+                  else onLocked(item)
                 }}
               >
                 <div className="card-img ui-cover">
                   <CoverImage src={item.coverUrl} seed={item.id || item.title} />
                   <span className="card-fade">
                     {item.kind === 'album'
-                      ? 'альбом'
+                      ? s.id==='rec-releases' ? item.subtitle : 'альбом'
                       : item.kind === 'artist'
                         ? 'артист'
                         : item.kind === 'playlist'
@@ -694,15 +629,7 @@ export default function Home({
       <div className="home-compact-head">
         <div>
           <p>
-            {personal
-              ? (() => {
-                  const tracks = sections.reduce((n, s) => n + s.items.length, 0)
-                  const artists = new Set(
-                    sections.flatMap((s) => s.items.map((t) => (t.artist ?? '').split(',')[0].trim()))
-                  ).size
-                  return `Собрано по вашим лайкам и истории · ${tracks} треков · ${artists} артистов`
-                })()
-              : 'Новинки и тренды · обновлено только что'}
+            {personal ? 'По вашим лайкам и истории' : 'Обзор YouTube Music'}
           </p>
         </div>
         {(personal || onRefresh || hiddenCount) ? (
@@ -776,6 +703,8 @@ export default function Home({
 
 
 
+      {restSections.map(renderSection)}
+
       {chart ? (
         <ChartHero
           chart={chart}
@@ -790,17 +719,6 @@ export default function Home({
       ) : chartLoading ? (
         <div className="skeleton chart-skeleton" />
       ) : null}
-
-      {!chart && heroTrack && (
-        <Hero
-          track={heroTrack}
-          list={trending!.items}
-          onPlay={onPlay}
-          kicker={trending!.title}
-          onOpenArtist={onOpenArtist}
-          onOpenAlbum={onOpenAlbum}
-        />
-      )}
 
       {chart && chart.items.length ? (
         <section className={`section chart-list-section fade-up${chartLoading ? ' loading' : ''}`}>
@@ -851,7 +769,6 @@ export default function Home({
         </section>
       ) : null}
 
-      {restSections.map(renderSection)}
 
       {!loading && !sections.length && !error && (
         <div className="empty ui-empty">

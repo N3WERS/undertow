@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import electron from 'electron'
 import { build } from 'vite'
 
+const homeOnly = process.argv.includes('--home')
 const flowOnly = process.argv.includes('--flow')
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
 // Отдельный каталог для «Бездны».
@@ -22,7 +23,7 @@ try {
     configFile: false,
     publicDir: false,
     base: './',
-    define: { __FLOW_ONLY__: String(flowOnly), __DEV__: 'false', __APP_VERSION__: JSON.stringify(pkg.version) },
+    define: { __HOME_ONLY__: String(homeOnly), __FLOW_ONLY__: String(flowOnly), __DEV__: 'false', __APP_VERSION__: JSON.stringify(pkg.version) },
     logLevel: 'error',
     build: {
       outDir: dir,
@@ -118,7 +119,7 @@ app.whenReady().then(async () => {
   })
   if (process.exitCode) console.error(err.slice(-1200))
   if (!process.exitCode && !flowOnly) {
-    const required = [
+    const required = homeOnly ? ['home.png','shelf.png','compact.png','releases.png','filtered.png'] : [
       ...['depth','aurora','vinyl','minimal','cinema'].map(id=>'mode-'+id+'.png'),
       ...['library-sort','library-import','theater-lyrics','theater-versions','settings-eq','queue','lyrics','versions','picker','more','album','library','settings','search','releases','playlists','playlist','river','map','saved','history'].map(id=>id+'-1000x660.png'),
       'artist-1000x660.png','artist-1440x900.png','home-1320x860.png','home-1920x1080.png','warm-1320x860.png',
@@ -146,7 +147,7 @@ app.whenReady().then(async () => {
       }
     }
     let report = ''
-    try {
+    if (!homeOnly) try {
       report = await readFile(reportPath, 'utf8')
       if (report.length < 2000) throw Error('report too small: ' + report.length + ' bytes')
       if (!report.includes('## Выполненные проверки')) throw Error('report has no checks section')

@@ -151,6 +151,7 @@ export function registerIpc(): void {
     return file
   })
 
+  ipcMain.handle('home:preview', () => providers.homePreview())
   ipcMain.handle('home', async () => providers.home())
   ipcMain.handle('chart:top', async (_e, scope?: unknown, force?: unknown) =>
     providers.topChart(asScope(scope) ?? 'ru', asBoolean(force))
@@ -724,7 +725,7 @@ export function registerIpc(): void {
     if (!clean) invalid('fallback:unpin: некорректный трек')
     return providers.restoreOriginal(clean)
   })
-  ipcMain.handle('releases:list', async (_e, force?: unknown) => releases.list(asBoolean(force)))
+  ipcMain.handle('releases:list', async (_e, force?: unknown, status?: unknown) => releases.list(asBoolean(force), asBoolean(status)))
   ipcMain.handle('versions:list', async (_e, track: unknown) => {
     const clean = asTrack(track)
     return clean ? versions.listVersions(clean) : []

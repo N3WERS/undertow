@@ -47,6 +47,10 @@ test('Flow 3 / standalone YouTube Music',async t=>{
   const first = await flow.start()
   const queue = first.tracks.slice()
   assert.equal(new Set(flow.info().anchors.map(a=>a.track.artist)).size,12)
+  const roots=new Set(flow.info().anchors.map(a=>a.track.id))
+  const attributed=queue.map(t=>flow.route(t.id)?.anchorId).filter(id=>id && roots.has(id))
+  t.diagnostic('First 9 songs: '+attributed.length+' from '+new Set(attributed).size+' direct anchors')
+  assert.ok(attributed.length>0)
   for(let i=0;i<30;i++){
     const current = queue[i]
     flow.setQueue(queue,i)

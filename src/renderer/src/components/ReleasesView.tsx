@@ -1,17 +1,11 @@
 import CoverImage from './CoverImage'
-import type { ReleaseItem } from '../../../shared/types'
+import { useState } from 'react'
+import type { ReleaseFeed, ReleaseItem } from '../../../shared/types'
 import { fmtDateTime } from '../format'
 import { IconPlay, IconRefresh, IconSpark } from './Icons'
 
-interface Data {
-  loading: boolean
-  items: ReleaseItem[]
-  updatedAt: number
-  artists: number
-}
-
 interface Props {
-  data: Data | null
+  data: (ReleaseFeed & { loading: boolean }) | null
   onRefresh: () => void
   onOpenAlbum: (rel: ReleaseItem) => void
   onArtist: (rel: ReleaseItem) => void
@@ -67,47 +61,55 @@ function dateLabel(date?: string): string {
   return y
 }
 
-/**
- * Группируем по году, а не по месяцу: у части релизов известен только год,
- * и тогда «2026» и «октябрь 2026» рисовались бы двумя блоками подряд.
- */
-function yearGroup(date?: string): { key: string; label: string } {
-  const { y } = parts(date)
-  if (!y) return { key: 'unknown', label: 'Без даты' }
-  return { key: y, label: y }
-}
+const filters = [
+  ['all', 'Все'],
+  ['single', 'Синглы'],
+  ['ep', 'EP'],
+  ['album', 'Альбомы']
+] as const
+const labels = [
+  'Сегодня и вчера',
+  'За неделю',
+  'За месяц',
+  'За 90 дней',
+  'Без точной даты',
+  'Могут понравиться'
+]
 
-function playsLabel(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace('.', ',')} млн`
-  if (n >= 10_000) return `${Math.round(n / 1000)} тыс`
-  if (n >= 1_000) return `${(n / 1000).toFixed(1).replace('.', ',')} тыс`
-  return String(n)
-}
-
-function ageDays(date?: string): number | null {
-  if (!date) return null
-  const t = Date.parse(date)
-  if (!Number.isFinite(t)) return null
-  return (Date.now() - t) / 86_400_000
-}
-
-function updatedLabel(ts: number): string {
-  if (!ts) return ''
-  return fmtDateTime(ts)
+function groupFor(item: ReleaseItem, today: number) {
+  if (item.suggested) return 5
+  if (item.date?.length !== 10) return 4
+  const days = (today - Date.parse(item.date + 'T00:00:00Z')) / 86400000
+  return days <= 1 ? 0 : days < 7 ? 1 : days < 30 ? 2 : 3
 }
 
 export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, onPlay }: Props) {
+  const [filter, setFilter] = useState<'all' | ReleaseItem['type']>('all')
+  const [unheard, setUnheard] = useState(false)
+  const [limit, setLimit] = useState(60)
   const items = data?.items ?? []
   const loading = data?.loading ?? true
-
-  // сохраняем порядок (он уже по дате) и режем на месяцы
-  const groups: { key: string; label: string; items: ReleaseItem[] }[] = []
-  for (const rel of items) {
-    const g = yearGroup(rel.date ?? rel.year)
-    const last = groups[groups.length - 1]
-    if (last && last.key === g.key) last.items.push(rel)
-    else groups.push({ key: g.key, label: g.label, items: [rel] })
+  const checking = loading || data?.checking
+  const now = new Date()
+  const day = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())
+  const visible = items.filter((r) => (filter === 'all' || filter === r.type) && (!unheard || r.unheard))
+  const groups = labels.map((label, key) => ({ label, key, items: [] as ReleaseItem[] }))
+  let count = 0
+  for (const item of visible) {
+    const group = groups[groupFor(item, day)]
+    if (group.key === 5 && group.items.length >= 8) continue
+    group.items.push(item)
+    count++
   }
+  let remaining = limit
+  const shown = groups
+    .filter((g) => g.items.length)
+    .map((g) => {
+      const rows = g.items.slice(0, remaining)
+      remaining -= rows.length
+      return { ...g, items: rows }
+    })
+    .filter((g) => g.items.length)
 
   return (
     <div className="scroll releases-page">
@@ -115,20 +117,62 @@ export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, o
         <div>
           <h1>Новинки</h1>
           <p>
-            {loading && !items.length
-              ? 'Смотрю, что нового у артистов из библиотеки…'
-              : items.length
-                ? `Последние релизы ${data?.artists ?? 0} артистов из вашей библиотеки`
-                : 'Здесь появятся свежие релизы артистов, которых вы слушаете'}
+            {data?.artists
+              ? 'Релизы артистов из вашей библиотеки и похожих исполнителей'
+              : checking
+                ? 'Проверяем релизы…'
+                : 'Здесь появятся релизы артистов, которых вы слушаете'}
           </p>
         </div>
-        <button className="ghost-btn ui-action ui-action--secondary" onClick={onRefresh} disabled={loading} title="Проверить новинки заново">
+        <button
+          className="ghost-btn ui-action ui-action--secondary"
+          onClick={onRefresh}
+          disabled={loading}
+          title="Проверить новинки заново"
+        >
           <IconRefresh width={14} height={14} />
           {loading ? 'обновляю…' : 'обновить'}
         </button>
       </div>
 
-      {loading && !items.length ? (
+      <div className="release-tools">
+        <div className="release-filters" role="group" aria-label="Формат релиза">
+          {filters.map(([id, text]) => (
+            <button
+              key={id}
+              aria-pressed={filter === id}
+              onClick={() => {
+                setFilter(id)
+                setLimit(60)
+              }}
+            >
+              {text}
+            </button>
+          ))}
+          <button
+            className="unheard-only"
+            aria-pressed={unheard}
+            onClick={() => {
+              setUnheard(!unheard)
+              setLimit(60)
+            }}
+          >
+            Непрослушанные
+          </button>
+        </div>
+        <span className="release-status" role="status">
+          {checking
+            ? data?.artists
+              ? `Проверяем артистов · ${data.checked ?? 0} из ${data.artists}`
+              : 'Проверяем…'
+            : data?.partial
+              ? 'Часть данных недоступна'
+              : data?.updatedAt
+                ? 'Обновлено ' + fmtDateTime(data.updatedAt)
+                : ''}
+        </span>
+      </div>
+      {checking && !items.length ? (
         <div className="rel-grid rel-skeleton-grid">
           {Array.from({ length: 8 }).map((_, i) => (
             <div key={i} className="rel-skeleton" style={{ animationDelay: `${i * 60}ms` }}>
@@ -138,21 +182,39 @@ export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, o
             </div>
           ))}
         </div>
-      ) : !items.length ? (
+      ) : !count ? (
         <div className="empty ui-empty rel-empty">
           <IconSpark width={26} height={26} />
-          <b>Пока тихо</b>
-          <span>
-            Новинки собираются по артистам из вашей библиотеки: слушайте и лайкайте треки, и через пару треков здесь
-            появится свежий релиз.
-          </span>
+          <b>
+            {items.length
+              ? 'По этим фильтрам ничего нет'
+              : data?.partial
+                ? 'Не удалось проверить релизы'
+                : 'Пока тихо'}
+          </b>
+          {items.length ? (
+            <button
+              className="ui-action ui-action--secondary"
+              onClick={() => {
+                setFilter('all')
+                setUnheard(false)
+              }}
+            >
+              Сбросить фильтры
+            </button>
+          ) : (
+            <span>
+              {data?.partial
+                ? 'Проверьте соединение и обновите страницу.'
+                : data?.artists
+                  ? 'У ваших артистов пока нет свежих релизов.'
+                  : 'Добавьте любимые песни или сохраните альбом.'}
+            </span>
+          )}
         </div>
       ) : (
         <>
-          {data?.updatedAt ? (
-            <div className="rel-updated">обновлено {updatedLabel(data.updatedAt)}</div>
-          ) : null}
-          {groups.map((g) => (
+          {shown.map((g) => (
             <section key={g.key} className="rel-group">
               <div className="rel-group-head">
                 <h2>{g.label}</h2>
@@ -160,19 +222,27 @@ export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, o
               </div>
               <div className="rel-grid">
                 {g.items.map((rel) => {
-                  const fresh = (ageDays(rel.date) ?? 999) <= 30
+                  const fresh = rel.unheard
                   return (
                     <article key={rel.id} className={`rel-card${fresh ? ' fresh' : ''}`}>
                       <div className="rel-cover ui-cover ui-cover--tile" onClick={() => onOpenAlbum(rel)}>
                         <CoverImage src={rel.coverUrl} seed={rel.id || rel.title} />
                         <span className={`rel-type ${rel.type}`}>{TYPE_LABEL[rel.type]}</span>
-                        {fresh ? <span className="rel-new">new</span> : null}
+                        {fresh ? (
+                          <span
+                            className="rel-new"
+                            title="Ещё не слушали"
+                            aria-label="Ещё не слушали"
+                            role="img"
+                          />
+                        ) : null}
                         <button
                           className="rel-play"
                           onClick={(e) => {
                             e.stopPropagation()
                             onPlay(rel)
                           }}
+                          aria-label={`Слушать ${rel.artist} — ${rel.title}`}
                           title="Слушать релиз"
                         >
                           <IconPlay width={16} height={16} />
@@ -186,16 +256,12 @@ export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, o
                           {rel.artist}
                         </button>
                         <div className="rel-foot">
-                          <span className="rel-date" title={rel.dateSource ? `дата: ${rel.dateSource}` : undefined}>
+                          <span
+                            className="rel-date"
+                            title={rel.dateSource ? `дата: ${rel.dateSource}` : undefined}
+                          >
                             {dateLabel(rel.date)}
                           </span>
-                          {rel.plays ? (
-                            <span className="rel-plays" title={`просмотры: ${rel.playsSource ?? 'YouTube'}`}>
-                              <IconPlay width={9} height={9} />
-                              {playsLabel(rel.plays)}
-                              <i>{rel.playsSource ?? 'YouTube'}</i>
-                            </span>
-                          ) : null}
                         </div>
                       </div>
                     </article>
@@ -204,6 +270,11 @@ export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, o
               </div>
             </section>
           ))}
+          {count > limit && (
+            <button className="ui-action ui-action--secondary" onClick={() => setLimit(limit + 60)}>
+              Показать ещё
+            </button>
+          )}
         </>
       )}
     </div>

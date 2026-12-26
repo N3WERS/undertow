@@ -317,7 +317,18 @@ export interface Playlist extends PlaylistSummary {
   createdAt: number
 }
 
+export interface ReleaseFeed {
+  items: ReleaseItem[]
+  updatedAt: number
+  artists: number
+  checking?: boolean
+  partial?: boolean
+  checked?: number
+}
+
 export interface ReleaseItem {
+  suggested?: boolean
+  unheard?: boolean
   id: string
   title: string
   artist: string
@@ -757,6 +768,7 @@ export interface SongCardData {
 }
 export interface UndertowApi {
   home(): Promise<Section[]>
+  homePreview(): Promise<Section[]>
   topChart(scope?: ChartScope, force?: boolean): Promise<TopChart>
   refreshHome(): Promise<Section[]>
   enrichLibrary(): Promise<LibrarySnapshot>
@@ -880,7 +892,7 @@ export interface UndertowApi {
   cancelImportYoutube(): Promise<void>
   onImportProgress(cb: (progress: YoutubeImportProgress) => void): () => void
   versions(track: Track): Promise<TrackVersion[]>
-  releases(force?: boolean): Promise<{ items: ReleaseItem[]; updatedAt: number; artists: number }>
+  releases(force?: boolean, statusOnly?: boolean): Promise<ReleaseFeed>
   fallbackList(track: Track): Promise<{ pinned: boolean; items: FallbackCandidate[] }>
   fallbackUnpin(track: Track): Promise<void>
   fallbackPick(track: Track, candidate: FallbackCandidate): Promise<void>
