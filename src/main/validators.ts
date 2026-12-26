@@ -96,7 +96,7 @@ export function asTrack(value: unknown): Track | null {
   const title = asString(raw.title, MAX_TRACK_TEXT)?.trim() ?? ''
   if (!id || !title) return null
   const provider =
-    raw.provider === 'yandex' ? 'yandex' : raw.provider === 'soundcloud' ? 'soundcloud' : 'youtube'
+    id.startsWith('sc:') || raw.provider === 'soundcloud' ? 'soundcloud' : raw.provider === 'yandex' ? 'yandex' : 'youtube'
   const kind =
     raw.kind === 'video' || raw.kind === 'album' || raw.kind === 'playlist' || raw.kind === 'artist'
       ? raw.kind
@@ -127,6 +127,8 @@ export function asTrack(value: unknown): Track | null {
   if (typeof raw.coverUrl === 'string' && raw.coverUrl) track.coverUrl = raw.coverUrl.slice(0, MAX_TEXT)
   const subtitle = asString(raw.subtitle, MAX_TRACK_TEXT)
   if (subtitle) track.subtitle = subtitle
+  const plays = asNumber(raw.plays,0,Number.MAX_SAFE_INTEGER)
+  if (plays !== null) track.plays = plays
   if (raw.official === true) track.official = true
   if (raw.catalog === true) track.catalog = true
   if (typeof raw.catalogRank === 'number' && Number.isFinite(raw.catalogRank)) {
@@ -155,12 +157,14 @@ export function asBrowsePage(value: unknown): BrowsePage | null {
   const id = asId(raw.id)
   const title = asString(raw.title, 500)?.trim() ?? ''
   if (!kind || !id || !title) return null
+  const tracks = asTracks(raw.tracks, 3000)
+  if (Array.isArray(raw.tracks) && tracks.length !== raw.tracks.length) return null
   const page: BrowsePage = {
     kind,
     id,
     title,
     subtitle: asString(raw.subtitle, 500) ?? '',
-    tracks: asTracks(raw.tracks, MAX_TRACKS)
+    tracks
   }
   if (typeof raw.coverUrl === 'string' && raw.coverUrl) page.coverUrl = raw.coverUrl.slice(0, MAX_TEXT)
   if (Array.isArray(raw.albums)) {

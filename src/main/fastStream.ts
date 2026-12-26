@@ -48,6 +48,9 @@ export interface FastAudio {
   url: string
   mime: string
   bitrateKbps?: number
+  codec?: string
+  sampleRate?: number
+  channels?: number
   itag: number
 }
 
@@ -98,10 +101,15 @@ export async function fastAudio(videoId: string, timeoutMs = 1200): Promise<Fast
       log('fast miss', videoId, 'no best format')
       return null
     }
+    const rawMime = String(best.mime_type || 'audio/mp4')
+    const codecMatch = /codecs?\s*=\s*"?([^";]+)/i.exec(rawMime)
     const out: FastAudio = {
       url: best.url as string,
-      mime: (best.mime_type || 'audio/mp4').split(';')[0],
+      mime: rawMime.split(';')[0],
       bitrateKbps: best.bitrate ? Math.round(best.bitrate / 1000) : undefined,
+      codec: codecMatch ? codecMatch[1] : undefined,
+      sampleRate: best.audio_sample_rate,
+      channels: best.audio_channels,
       itag: best.itag
     }
     log('fast ok', videoId, out.itag, out.bitrateKbps ?? '', Date.now() - started + 'ms')

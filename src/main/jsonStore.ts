@@ -61,6 +61,9 @@ function parseRaw<T>(raw: string | null): T | null {
   }
 }
 
+// После восстановления первая запись не должна заменить исправную копию битой.
+const recovered = new Set<string>()
+
 /**
  * Читает состояние, откатываясь на `.bak`. Никогда не бросает.
  *
@@ -86,6 +89,7 @@ export function readJson<T>(file: string, options: ReadOptions<T>): ReadResult<T
     const backupRaw = readRaw(`${file}.bak`)
     const backup = parseRaw<T>(backupRaw)
     if (backup !== null && (options.validate?.(backup) ?? true)) {
+      recovered.add(file)
       log('jsonStore: восстановлен из .bak', path.basename(file))
       return { value: backup, missing: false, fromBackup: true, corrupt: false, corruptRaw: text }
     }
@@ -126,7 +130,7 @@ export function quarantineCorrupt(file: string, raw: string | null | undefined):
  * проглоченный `EPERM` на Windows раньше означал «пользователь видит сохранено,
  * а на диске старая ревизия».
  */
-export function enqueue(file: string, task: () => void): Promise<void> {
+export function enqueue(file: string, task: () => void | Promise<void>): Promise<void> {
   const previous = queues.get(file) ?? Promise.resolve()
   // предыдущая запись могла упасть — следующая всё равно должна выполниться
   const result = previous.then(task, task)
@@ -141,16 +145,6 @@ export function enqueue(file: string, task: () => void): Promise<void> {
   }
   void result.then(cleanup, cleanup)
   return result
-}
-
-/** Короткая синхронная пауза (backoff для повторной записи). */
-function sleepSync(ms: number): void {
-  try {
-    // Atomics.wait блокирует только текущий поток — как и сама запись файла.
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-  } catch {
-    // SharedArrayBuffer недоступен — повторяем без паузы
-  }
 }
 
 /** Windows: rename поверх открытого антивирусом/индексатором файла даёт EPERM/EBUSY. */
@@ -172,7 +166,7 @@ function writeAtomicOnce(file: string, data: string): void {
     } finally {
       fs.closeSync(fd)
     }
-    if (fs.existsSync(file)) {
+    if (!recovered.has(file) && fs.existsSync(file)) {
       try {
         fs.copyFileSync(file, `${file}.bak`)
       } catch {
@@ -180,6 +174,7 @@ function writeAtomicOnce(file: string, data: string): void {
       }
     }
     fs.renameSync(tmp, file)
+    recovered.delete(file)
   } catch (e) {
     try {
       fs.rmSync(tmp, { force: true })
@@ -192,16 +187,53 @@ function writeAtomicOnce(file: string, data: string): void {
 
 const WRITE_ATTEMPTS = 5
 
-/** Запись с ретраями на транзиентные ошибки Windows (каждый раз — свой tmp). */
-function writeAtomic(file: string, data: string): void {
-  for (let attempt = 0; ; attempt += 1) {
+async function writeAtomic(file: string, data: string): Promise<void> {
+  const io = fs.promises
+  const dir = path.dirname(file)
+  await io.mkdir(dir, { recursive: true })
+  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`)
+  try {
+    const handle = await io.open(tmp, 'wx')
     try {
-      writeAtomicOnce(file, data)
-      return
-    } catch (e) {
-      if (!isTransientWriteError(e) || attempt >= WRITE_ATTEMPTS - 1) throw e
-      sleepSync(25 * 2 ** attempt)
+      await handle.writeFile(data, 'utf8')
+      await handle.sync()
+    } finally {
+      await handle.close()
     }
+    // Копируем предыдущую ревизию только один раз, даже при повторных rename.
+    if (!recovered.has(file)) {
+      await io.copyFile(file, file + '.bak').catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== 'ENOENT') log('jsonStore: ошибка резервной копии', path.basename(file), err.message)
+      })
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await io.rename(tmp, file)
+        recovered.delete(file)
+        return
+      } catch (e) {
+        if (!isTransientWriteError(e) || attempt >= WRITE_ATTEMPTS - 1) throw e
+        await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt))
+      }
+    }
+  } catch (e) {
+    await io.rm(tmp, { force: true }).catch(() => undefined)
+    throw e
+  }
+}
+
+/** Изменения коллекции выполняются последовательно, кэш обновляется после записи. */
+export function jsonTransactions<T>(file: () => string, read: () => T, commit: (next: T) => void) {
+  return async function change<R>(mutate: (next: T) => R): Promise<R> {
+    let result!: R
+    const target = file()
+    await enqueue(target, async () => {
+      const next = structuredClone(read())
+      result = mutate(next)
+      await writeAtomic(target, JSON.stringify(next))
+      commit(next)
+    })
+    return result
   }
 }
 
@@ -211,9 +243,7 @@ function writeAtomic(file: string, data: string): void {
  * и **отклоняется** при ошибке — вызывающий обязан решить, что показать UI.
  */
 export function writeJson(file: string, value: unknown, pretty = false): Promise<void> {
-  return enqueue(file, () => {
-    writeAtomic(file, pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value))
-  })
+  return enqueue(file, () => writeAtomic(file, pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value)))
 }
 
 /**
@@ -228,7 +258,7 @@ export function writeJsonSync(file: string, value: unknown, pretty = false): voi
     void enqueue(file, () => writeAtomic(file, data)).catch(() => undefined)
     return
   }
-  writeAtomic(file, data)
+  writeAtomicOnce(file, data)
 }
 
 /**

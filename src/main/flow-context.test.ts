@@ -45,11 +45,10 @@ test('longSessionWeights: короткая сессия не меняет вес
   assert.deepEqual(longSessionWeights(weights, 119), weights)
 })
 
-test('longSessionWeights: длинная сессия уходит в глубину и держит сумму', () => {
+test('longSessionWeights: после 120 треков глубина не растёт', () => {
   const weights = { hit: 0.4, recent: 0.4, deep: 0.2 }
   const long = longSessionWeights(weights, 220)
-  assert.ok(long.deep > weights.deep)
-  assert.ok(long.hit < weights.hit)
+  assert.deepEqual(long, weights)
   assert.ok(Math.abs(long.hit + long.recent + long.deep - 1) < 1e-9)
 })
 

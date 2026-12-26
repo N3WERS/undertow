@@ -9,8 +9,8 @@
  */
 
 .river-page {
-  --river-teal: var(--accent, #37d6cf);
-  --river-violet: #8d7cf6;
+  --river-teal: var(--accent, #86e1d7);
+  --river-violet: #b3a1ed;
   /* центр точки по вертикали: padding узла (18) + половина дорожки (12) */
   --river-line-y: 30px;
   --river-progress-ratio: 1;
@@ -70,7 +70,7 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  color: #91a4b9;
+  color: #a5b7c8;
   font-size: 10px;
   white-space: nowrap;
 }
@@ -90,16 +90,16 @@
   background: linear-gradient(180deg, #8ff6ef, #2ec9c2);
   box-shadow:
     0 0 0 3px #070c12,
-    0 0 12px rgba(55, 214, 207, 0.55);
+    0 0 12px rgba(134, 225, 215, 0.55);
 }
 
 .river-dot-recent {
   width: 11px;
   height: 11px;
-  background: linear-gradient(180deg, #c1b6ff, #8d7cf6);
+  background: linear-gradient(180deg, #c1b6ff, #b3a1ed);
   box-shadow:
     0 0 0 3px #070c12,
-    0 0 9px rgba(141, 124, 246, 0.45);
+    0 0 9px rgba(179, 161, 237, 0.45);
 }
 
 .river-dot-deep {
@@ -122,7 +122,7 @@
   align-items: baseline;
   gap: 4px 14px;
   margin: 12px 2px 0;
-  color: #91a4b9;
+  color: #a5b7c8;
   font-size: 10.5px;
 }
 
@@ -144,14 +144,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  margin: 12px 0 0;
   padding: 10px 14px;
-  border: 1px solid rgba(255, 138, 138, 0.32);
-  border-radius: 12px;
-  background: rgba(255, 138, 138, 0.07);
-  color: #ffc9c9;
-  font-size: 11.5px;
-  line-height: 1.4;
 }
 
 .river-error button {
@@ -214,10 +207,10 @@
   border-radius: 2px;
   background: linear-gradient(
     90deg,
-    rgba(55, 214, 207, 0.2),
-    rgba(55, 214, 207, 0.5) 18%,
-    rgba(141, 124, 246, 0.45) 72%,
-    rgba(141, 124, 246, 0.22)
+    rgba(134, 225, 215, 0.2),
+    rgba(134, 225, 215, 0.5) 18%,
+    rgba(179, 161, 237, 0.45) 72%,
+    rgba(179, 161, 237, 0.22)
   );
   pointer-events: none;
 }
@@ -231,8 +224,8 @@
   width: calc((100% - 56px) * var(--river-progress-ratio, 1));
   height: 2px;
   border-radius: 2px;
-  background: linear-gradient(90deg, rgba(55, 214, 207, 0.95), rgba(141, 124, 246, 0.75));
-  box-shadow: 0 0 10px rgba(55, 214, 207, 0.35);
+  background: linear-gradient(90deg, rgba(134, 225, 215, 0.95), rgba(179, 161, 237, 0.75));
+  box-shadow: 0 0 10px rgba(134, 225, 215, 0.35);
   pointer-events: none;
 }
 
@@ -252,7 +245,7 @@
   border: 0;
   border-radius: 12px;
   background: transparent;
-  color: #91a4b9;
+  color: #a5b7c8;
   font: inherit;
   cursor: pointer;
   transition:
@@ -266,7 +259,7 @@
 }
 
 .river-node:focus-visible {
-  outline: 2px solid rgba(55, 214, 207, 0.65);
+  outline: 2px solid rgba(134, 225, 215, 0.65);
   outline-offset: 2px;
 }
 
@@ -317,7 +310,7 @@
   left: 50%;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(55, 214, 207, 0.14);
+  background: rgba(134, 225, 215, 0.14);
   color: #9debe5;
   font-size: 8.5px;
   letter-spacing: 0.06em;
@@ -335,17 +328,17 @@
   0% {
     box-shadow:
       0 0 0 3px #070c12,
-      0 0 0 0 rgba(55, 214, 207, 0.5);
+      0 0 0 0 rgba(134, 225, 215, 0.5);
   }
   70% {
     box-shadow:
       0 0 0 3px #070c12,
-      0 0 0 12px rgba(55, 214, 207, 0);
+      0 0 0 12px rgba(134, 225, 215, 0);
   }
   100% {
     box-shadow:
       0 0 0 3px #070c12,
-      0 0 0 0 rgba(55, 214, 207, 0);
+      0 0 0 0 rgba(134, 225, 215, 0);
   }
 }
 
@@ -357,7 +350,6 @@
   gap: 16px;
   margin-top: 14px;
   padding: 16px;
-  border-radius: 18px;
 }
 
 .river-card-cover {
@@ -368,12 +360,10 @@
   height: 96px;
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 12px;
-  background: var(--surface-2, #141e2a);
+  background: var(--surface-2, #192b38);
   color: #9debe5;
   font-size: 26px;
   font-weight: 600;
-  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.4);
 }
 
 .river-card-cover img {
@@ -422,7 +412,7 @@
   align-items: center;
   gap: 6px 10px;
   margin-top: 9px;
-  color: #91a4b9;
+  color: #a5b7c8;
   font-size: 10.5px;
 }
 
@@ -442,9 +432,9 @@
   gap: 5px;
   max-width: 100%;
   padding: 2px 9px;
-  border: 1px solid rgba(141, 124, 246, 0.26);
+  border: 1px solid rgba(179, 161, 237, 0.26);
   border-radius: 999px;
-  background: rgba(141, 124, 246, 0.08);
+  background: rgba(179, 161, 237, 0.08);
   line-height: 1.4;
 }
 
@@ -491,15 +481,15 @@
 }
 
 .river-queue:hover {
-  border-color: rgba(55, 214, 207, 0.38);
-  background: rgba(55, 214, 207, 0.06);
+  border-color: rgba(134, 225, 215, 0.38);
+  background: rgba(134, 225, 215, 0.06);
   color: var(--text);
 }
 
 .river-play:focus-visible,
 .river-queue:focus-visible,
 .river-empty-btn:focus-visible {
-  outline: 2px solid rgba(55, 214, 207, 0.6);
+  outline: 2px solid rgba(134, 225, 215, 0.6);
   outline-offset: 2px;
 }
 
@@ -511,7 +501,6 @@
   gap: 16px;
   margin-top: 12px;
   padding: 18px;
-  border-radius: 18px;
 }
 
 .river-empty-art {
@@ -520,9 +509,9 @@
   place-items: center;
   width: 48px;
   height: 48px;
-  border: 1px solid rgba(55, 214, 207, 0.24);
+  border: 1px solid rgba(134, 225, 215, 0.24);
   border-radius: 14px;
-  background: rgba(55, 214, 207, 0.08);
+  background: rgba(134, 225, 215, 0.08);
   color: var(--river-teal);
 }
 
@@ -699,8 +688,8 @@
     height: auto;
     background: linear-gradient(
       180deg,
-      rgba(55, 214, 207, 0.5),
-      rgba(141, 124, 246, 0.4)
+      rgba(134, 225, 215, 0.5),
+      rgba(179, 161, 237, 0.4)
     );
   }
 
@@ -858,8 +847,8 @@
   border: 1px solid var(--line, rgba(255, 255, 255, 0.07));
   border-radius: 18px;
   background:
-    radial-gradient(120% 150% at 6% 0%, rgba(55, 214, 207, 0.065), transparent 58%),
-    radial-gradient(90% 130% at 100% 100%, rgba(141, 124, 246, 0.055), transparent 62%),
+    radial-gradient(120% 150% at 6% 0%, rgba(134, 225, 215, 0.065), transparent 58%),
+    radial-gradient(90% 130% at 100% 100%, rgba(179, 161, 237, 0.055), transparent 62%),
     rgba(255, 255, 255, 0.014);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.045),
@@ -897,7 +886,7 @@
 .river-strip {
   cursor: grab;
   scrollbar-width: thin;
-  scrollbar-color: rgba(55, 214, 207, 0.42) rgba(255, 255, 255, 0.04);
+  scrollbar-color: rgba(134, 225, 215, 0.42) rgba(255, 255, 255, 0.04);
 }
 
 .river-strip.dragging {
@@ -922,12 +911,12 @@
 .river-strip::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
   border-radius: 99px;
-  background: linear-gradient(90deg, rgba(55, 214, 207, 0.5), rgba(141, 124, 246, 0.55));
+  background: linear-gradient(90deg, rgba(134, 225, 215, 0.5), rgba(179, 161, 237, 0.55));
   background-clip: padding-box;
 }
 
 .river-strip::-webkit-scrollbar-thumb:hover {
-  background: linear-gradient(90deg, rgba(55, 214, 207, 0.78), rgba(141, 124, 246, 0.82));
+  background: linear-gradient(90deg, rgba(134, 225, 215, 0.78), rgba(179, 161, 237, 0.82));
   background-clip: padding-box;
 }
 
@@ -937,13 +926,11 @@
   padding: 18px;
   gap: 18px;
   align-items: center;
-  border-radius: 18px;
 }
 
 .river-page .river-card-cover {
   width: 104px;
   height: 104px;
-  border-radius: 14px;
 }
 
 .river-page .river-card-title {

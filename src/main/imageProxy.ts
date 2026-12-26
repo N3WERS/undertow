@@ -19,8 +19,40 @@ const MAX_ENTRIES = 80
 const cache = new Map<string, { data: Uint8Array; mime: string; at: number }>()
 
 /** Локальные/приватные адреса в обложках не нужны — и опасны. */
-const PRIVATE_HOST =
-  /^(localhost|127\.|0\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|\[::1\]|::1)/i
+function isPrivateHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+  if (!h) return true
+  if (h === 'localhost' || h.endsWith('.localhost')) return true
+  if (h.includes(':')) {
+    // IPv6: loopback, unspecified, ULA, link-local и IPv4-mapped.
+    if (h === '::1' || h === '::') return true
+    if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return true
+    if (/^fe[89a-f][0-9a-f]?:/.test(h)) return true
+    if (h.startsWith('::ffff:')) {
+      const tail = h.slice(7)
+      if (tail.includes('.')) return isPrivateHost(tail)
+      const mapped = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail)
+      if (!mapped) return true
+      const hi = parseInt(mapped[1], 16)
+      const lo = parseInt(mapped[2], 16)
+      return isPrivateHost([hi >> 8, hi & 255, lo >> 8, lo & 255].join('.'))
+    }
+    return false
+  }
+  const parts = h.split('.').map((part) => Number(part))
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+    return false
+  }
+  const [a, b] = parts
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a >= 224) return true
+  return false
+}
 
 function cached(url: string): { data: Uint8Array; mime: string } | null {
   const entry = cache.get(url)
@@ -48,7 +80,7 @@ function parse(url: string): URL | null {
   try {
     const parsed = new URL(url)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
-    if (PRIVATE_HOST.test(parsed.hostname)) return null
+    if (isPrivateHost(parsed.hostname)) return null
     return parsed
   } catch {
     return null
@@ -61,21 +93,41 @@ export async function fetchImage(url: string): Promise<{ data: Uint8Array; mime:
   const hit = cached(url)
   if (hit) return hit
 
-  const response = await net.fetch(parsed.toString(), {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(TIMEOUT_MS)
-  })
-  if (!response.ok) throw new Error(`Обложка не скачалась: ${response.status}`)
-  const mime = (response.headers.get('content-type') ?? '').split(';')[0].trim()
-  if (!mime.startsWith('image/')) throw new Error('Ответ не является изображением')
-  const length = Number(response.headers.get('content-length') ?? 0)
-  if (length > MAX_BYTES) throw new Error('Обложка слишком большая')
+  let current = parsed
+  for (let hop = 0; hop <= 5; hop++) {
+    const response = await net.fetch(current.toString(), {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(TIMEOUT_MS)
+    })
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location')
+      if (!location) throw new Error('Обложка: редирект без адреса')
+      let next: URL
+      try {
+        next = new URL(location, current)
+      } catch {
+        throw new Error('Обложка: некорректный редирект')
+      }
+      // Каждый шаг редиректа проверяем заново, иначе публичный URL
+      // мог бы увести запрос на localhost/метаданные облака.
+      const checked = parse(next.toString())
+      if (!checked) throw new Error('Обложка: редирект на недопустимый адрес')
+      current = checked
+      continue
+    }
+    if (!response.ok) throw new Error(`Обложка не скачалась: ${response.status}`)
+    const mime = (response.headers.get('content-type') ?? '').split(';')[0].trim()
+    if (!mime.startsWith('image/')) throw new Error('Ответ не является изображением')
+    const length = Number(response.headers.get('content-length') ?? 0)
+    if (length > MAX_BYTES) throw new Error('Обложка слишком большая')
 
-  const buffer = new Uint8Array(await response.arrayBuffer())
-  if (buffer.byteLength > MAX_BYTES) throw new Error('Обложка слишком большая')
-  remember(url, buffer, mime)
-  log('image proxy', { host: parsed.hostname, bytes: buffer.byteLength })
-  return { data: buffer, mime }
+    const buffer = new Uint8Array(await response.arrayBuffer())
+    if (buffer.byteLength > MAX_BYTES) throw new Error('Обложка слишком большая')
+    remember(url, buffer, mime)
+    log('image proxy', { host: current.hostname, bytes: buffer.byteLength })
+    return { data: buffer, mime }
+  }
+  throw new Error('Обложка: слишком много редиректов')
 }
 
 export function clearImageCache(): void {

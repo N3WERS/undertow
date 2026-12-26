@@ -20,9 +20,14 @@ import {
   syncRate,
   type DjIntensity
 } from '../lib/dj'
-import { EQ_BANDS, clampEq, DEFAULT_EQ, type EqSettings } from './eq'
 import {
-  autoPreampDb,
+  clampSoundProfile,
+  describeMime,
+  spatialGains,
+  soundPreampDb,
+  type SoundProfile
+} from './sound'
+import {
   crossfadeCurves,
   dbToGain,
   gainToDb,
@@ -48,6 +53,8 @@ import {
   watchdogShouldFire,
   type Slot
 } from './switch'
+import { FlowSoundMeter } from '../../../shared/flowSound'
+import { ListeningClock } from '../../../shared/listening'
 import type HlsType from 'hls.js'
 
 /** off — не повторять; all — очередь по кругу; one — текущий трек */
@@ -76,11 +83,15 @@ export interface Snapshot {
 export interface EngineHandlers {
   onSnapshot(s: Snapshot): void
   onTrackChange(track: Track | null): void
+  onSongUnavailable?(track: Track): void
+  onStarted?(track: Track, manual: boolean): void
+  onFinished?(seconds: number): void
   /** очередь изменилась: состав, порядок или текущая позиция */
   onQueue(queue: Track[], index: number, shuffled: boolean): void
   onRepeat(mode: RepeatMode): void
   onError(message: string, retry?: () => void): void
   onQuality(label: string | null): void
+  onAudioInfo?(info: import('../../../shared/types').AudioInfo): void
   /**
    * Играет копия с YouTube. kind='fallback' — Яндекс был недоступен,
    * kind='variant' — вариант выбран вручную. null — играет оригинал.
@@ -187,21 +198,34 @@ export class AudioEngine {
   /** измерительный вход нормализации: до master, EQ и лимитера */
   private normAnalyser: AnalyserNode | null = null
   /** Идея 1: спектр для визуализатора — снимаем уже после EQ и лимитера */
+  private meter = new FlowSoundMeter()
+  private soundAnalyser: AnalyserNode | null = null
+  private soundBins = new Uint8Array(1024)
+  private sampleTimer: number | null = null
+  private soundTrack = ''
+  private fixedSlots = new Set<string>()
+  private revision = 0
   private spectrumAnalyser: AnalyserNode | null = null
-  /** общий вход эквалайзера: preamp → 10 фильтров → лимитер */
-  private eqPreamp: GainNode | null = null
-  private eqNodes: BiquadFilterNode[] = []
   private limiter: DynamicsCompressorNode | null = null
   /** вход лимитера: −6 дБ, чтобы нормализация не загоняла пики за 0 dBFS */
   private limiterTrim: GainNode | null = null
   /** компенсация −6 дБ после лимитера: итоговая громкость не меняется */
   private limiterMakeup: GainNode | null = null
-  /** включён ли сейчас обход цепочки эквалайзера */
-  private eqActive = true
   /** подключена ли измерительная ветка нормализации к мастеру */
   private normAnalyserOn = false
-  /** master → eqPreamp собрана (сам обход EQ переключает applyEq) */
+  /** master → профиль звука (soundPreamp) собрана */
   private graphBuilt = false
+  private sound: SoundProfile = clampSoundProfile(null, 'headphones')
+  private soundPreamp: GainNode | null = null
+  private soundBands: BiquadFilterNode[] = []
+  private soundBass: BiquadFilterNode | null = null
+  private spatialNodes: GainNode[] = []
+  private outputDeviceId = ''
+  private appliedOutputDeviceId = ''
+  private outputDeviceError: string | null = null
+  private outputDeviceToken = 0
+  private outputChange = Promise.resolve()
+  private sinkSupported = false
   private buf: Float32Array = new Float32Array(2048)
 
   private queue: Track[] = []
@@ -235,6 +259,9 @@ export class AudioEngine {
   private retrying = false
   /** сторож загрузки: не даёт переходу зависнуть на «вечном» buffering */
   private loadTimer: ReturnType<typeof setTimeout> | null = null
+  /** сторож зависания уже играющего потока (waiting/stalled в середине трека) */
+  private stallTimer: ReturnType<typeof setTimeout> | null = null
+  private stallToken = 0
   /** отложенный pause() проигравшего слота в hardSwitch; снимается по токену */
   private fadePauseTimer: ReturnType<typeof setTimeout> | null = null
   /**
@@ -243,13 +270,17 @@ export class AudioEngine {
    * pause проигравшего слота; commitSwitch отсекается switchToken'ом).
    */
   private loadToken = 0
-  /** поколение setQueue: параллельный запуск новой очереди отменяет старый */
-  private setQueueGen = 0
   /** hls.js: текущий токен и нормализованное состояние fatal-ошибки по слотам */
   private hlsFailed: (string | null)[] = [null, null]
   /** элемент активного слота сейчас в состоянии подгрузки */
   private buffering = false
   private preloadToken = 0
+  private activeRequest = 0
+  private pendingSeek: { id: string; seconds: number } | null = null
+  private exactTrack: Track | undefined
+  private manualTarget: string | undefined
+  private started = false
+  private listening = new ListeningClock()
   /** хвост очереди в исходном порядке — чтобы выключить перемешивание */
   private shuffleTail: Track[] | null = null
   /** позиция, с которой нужно начать после восстановления очереди */
@@ -263,7 +294,6 @@ export class AudioEngine {
     dj: false,
     djIntensity: 'medium'
   }
-  private eq: EqSettings = clampEq(DEFAULT_EQ)
   private normDb = 0
   private rms = 0
   private raf = 0
@@ -293,6 +323,7 @@ export class AudioEngine {
     // H2: контекст мог уснуть (смена аудиоустройства, Bluetooth, выход из сна).
     // Элемент при этом «играет», но звука нет — дотягиваем контекст сами.
     ctx.addEventListener('statechange', () => {
+      if (!this.destroyed) this.emitAudioInfo()
       if (this.playing && !this.destroyed && ctx.state !== 'running') void ctx.resume()
     })
 
@@ -343,20 +374,51 @@ export class AudioEngine {
     normAnalyser.connect(silent)
     silent.connect(ctx.destination)
 
-    const eqPreamp = ctx.createGain()
-    eqPreamp.gain.value = 1
-    let tail: AudioNode = eqPreamp
-    const eqNodes = EQ_BANDS.map((hz) => {
+    // Профиль «Идеальный звук» (единственная частотная обработка): preamp →
+    // 5 параметрических полос → мягкий бас → пространственная матрица → лимитер.
+    // Нейтральные нули дают прозрачную цепочку, а при spatial=0 матрица
+    // сохраняет и моно, и стерео.
+    const soundPreamp = ctx.createGain()
+    soundPreamp.gain.value = 1
+    let soundTail: AudioNode = soundPreamp
+    const soundBands = Array.from({ length: 5 }, (_, i) => {
       const filter = ctx.createBiquadFilter()
       filter.type = 'peaking'
-      filter.frequency.value = hz
-      filter.Q.value = 1.2
+      filter.frequency.value = [60, 250, 1000, 4000, 12000][i] ?? 1000
+      filter.Q.value = 1.1
       filter.gain.value = 0
-      tail.connect(filter)
-      tail = filter
+      soundTail.connect(filter)
+      soundTail = filter
       return filter
     })
-    tail.connect(trim)
+    const soundBass = ctx.createBiquadFilter()
+    soundBass.type = 'lowshelf'
+    soundBass.frequency.value = 100
+    soundBass.gain.value = 0
+    soundTail.connect(soundBass)
+    const dualMono = ctx.createGain()
+    dualMono.channelCount = 2
+    dualMono.channelCountMode = 'explicit'
+    dualMono.channelInterpretation = 'speakers'
+    const splitter = ctx.createChannelSplitter(2)
+    const merger = ctx.createChannelMerger(2)
+    const spatialNodes = [0, 1, 2, 3].map(() => ctx.createGain())
+    const [sLL, sLR, sRL, sRR] = spatialNodes
+    sLL.gain.value = 1
+    sLR.gain.value = 0
+    sRL.gain.value = 0
+    sRR.gain.value = 1
+    soundBass.connect(dualMono)
+    dualMono.connect(splitter)
+    splitter.connect(sLL, 0)
+    splitter.connect(sLR, 1)
+    splitter.connect(sRL, 0)
+    splitter.connect(sRR, 1)
+    sLL.connect(merger, 0, 0)
+    sLR.connect(merger, 0, 0)
+    sRL.connect(merger, 0, 1)
+    sRR.connect(merger, 0, 1)
+    merger.connect(trim)
     trim.connect(comp)
     comp.connect(makeup)
     makeup.connect(softClip)
@@ -365,8 +427,10 @@ export class AudioEngine {
     this.master = master
     this.normGain = normGain
     this.normAnalyser = normAnalyser
-    this.eqPreamp = eqPreamp
-    this.eqNodes = eqNodes
+    this.soundPreamp = soundPreamp
+    this.soundBands = soundBands
+    this.soundBass = soundBass
+    this.spatialNodes = spatialNodes
     this.limiter = comp
     this.limiterTrim = trim
     this.limiterMakeup = makeup
@@ -377,9 +441,14 @@ export class AudioEngine {
     spectrumAnalyser.smoothingTimeConstant = 0.72
     softClip.connect(spectrumAnalyser)
     this.spectrumAnalyser = spectrumAnalyser
+    this.soundAnalyser = ctx.createAnalyser()
+    this.soundAnalyser.fftSize = 2048
+    this.soundAnalyser.smoothingTimeConstant = 0.1
+    normGain.connect(this.soundAnalyser)
     this.buf = new Float32Array(normAnalyser.fftSize)
-    this.applyEq()
+    this.applySound()
     this.applyRouting()
+    void this.applyOutputDevice()
 
     for (let i = 0; i < 2; i++) {
       const el = new Audio()
@@ -403,24 +472,29 @@ export class AudioEngine {
       g.connect(normGain)
       this.slotBass.push(lowShelf)
 
+      for (const event of ['seeking', 'pause', 'waiting', 'stalled']) {
+        el.addEventListener(event, () => {
+          if (i === this.active) this.listening.sample(el.currentTime, false)
+        })
+      }
       el.addEventListener('ended', () => this.onElementEnded(i))
       el.addEventListener('canplay', () => {
         if (i !== this.active) return
         this.clearLoadTimer()
+        this.clearStallTimer()
         this.setBuffering(false)
       })
       // stalled/waiting: буферизация должна быть видна в UI, иначе «зависший»
       // плеер выглядит как поломанный. События идут и у фонового слота при
       // прогреве — реагируем только на активный.
-      el.addEventListener('waiting', () => {
-        if (i === this.active && this.playing) this.setBuffering(true)
-      })
-      el.addEventListener('stalled', () => {
-        if (i === this.active && this.playing) this.setBuffering(true)
-      })
+      el.addEventListener('waiting', () => this.noteBuffering(i))
+      el.addEventListener('stalled', () => this.noteBuffering(i))
       el.addEventListener('playing', () => {
         if (i !== this.active) return
+        this.clearStallTimer()
         this.setBuffering(false)
+        this.noteStarted()
+        this.sampleSound()
         // трек реально заиграл — серия неудач прервана
         this.consecutiveFailures = 0
       })
@@ -442,13 +516,16 @@ export class AudioEngine {
           return
         }
         this.setBuffering(false)
+        this.clearStallTimer()
+        this.resetAudioInfo()
         if (this.retrying) return
         this.clearLoadTimer()
         // Конкретный rr-хост googlevideo может сбросить соединение или
-        // отдать мёртвый редирект. Пробуем до трёх свежих URL, прежде чем
-        // пропустить трек: разные запросы попадают на разные узлы CDN.
+        // отдать мёртвый редирект. Пробуем свежий resolve, прежде чем
+        // пропустить трек; для не-YouTube источников хватит одной попытки.
         const track = this.queue[this.index]
-        if (track?.provider === 'youtube' && this.activeAttempts < 3) {
+        const maxAttempts = track?.provider === 'youtube' ? 3 : 2
+        if (track && this.activeAttempts < maxAttempts) {
           this.activeAttempts += 1
           void this.retryActive(el, track)
           return
@@ -457,14 +534,9 @@ export class AudioEngine {
         window.undertow.log('audio error', { id: track?.id, code, attempts: this.activeAttempts })
         // A-16: не листаем бесконечно по кругу (repeat='all' с битым источником)
         if (!this.noteTrackFailure(track ?? null)) return
-        const retry = (): void => {
-          this.activeAttempts = 0
-          this.consecutiveFailures = 0
-          void this.retryActive(el, track)
-        }
         this.handlers.onError(
           `Не удалось запустить «${track?.title ?? 'трек'}»${code ? ` (код ${code})` : ''}`,
-          retry
+          () => this.replayTrack(track ?? null)
         )
         void this.next()
       })
@@ -477,7 +549,87 @@ export class AudioEngine {
     return ctx
   }
 
-  /** Громкость мастера: только перцептивная шкала ползунка (без нормализации). */
+  private noteStarted(): void {
+    const track = this.queue[this.index]
+    const el = this.els[this.active]
+    if (
+      this.started ||
+      !track ||
+      !this.playing ||
+      this.destroyed ||
+      !el ||
+      el.paused ||
+      this.loadedId[this.active] !== track.id
+    )
+      return
+    this.started = true
+    this.soundTrack = this.displayOf(track).id
+    this.listening.sample(el.currentTime, true)
+    const manual = this.manualTarget === track.id
+    this.manualTarget = undefined
+    this.handlers.onStarted?.(this.displayOf(track), manual)
+  }
+
+  listenedSeconds(): number {
+    const el = this.els[this.active]
+    if (this.started && el) {
+      this.listening.sample(el.currentTime, this.playing && !el.paused && !el.seeking && !this.buffering)
+    }
+    return this.listening.seconds
+  }
+
+  private stopSampling(): void {
+    if (this.sampleTimer !== null) window.clearInterval(this.sampleTimer)
+    this.sampleTimer = null
+  }
+
+  private sampleSound(): void {
+    if (
+      !this.soundTrack ||
+      !this.started ||
+      this.sampleTimer !== null ||
+      !this.soundAnalyser ||
+      !window.undertow.flowSound
+    )
+      return
+    this.sampleTimer = window.setInterval(() => {
+      const el = this.els[this.active]
+      if (!el || el.paused || el.seeking || this.buffering || this.switching || !this.soundAnalyser) return
+      this.soundAnalyser.getByteFrequencyData(this.soundBins)
+      this.meter.sample(this.soundBins, this.soundAnalyser.context.sampleRate, performance.now())
+      if (this.listenedSeconds() >= 22) this.sendSound()
+    }, 32)
+  }
+
+  private sendSound(): void {
+    this.stopSampling()
+    const result = this.meter.result()
+    if (result && result.energy > 0 && this.soundTrack) {
+      void window.undertow.flowSound(this.soundTrack, result).catch(() => undefined)
+    }
+    this.meter.reset()
+    this.soundTrack = ''
+  }
+
+  finishListening(): void {
+    this.sendSound()
+    if (this.started) this.handlers.onFinished?.(this.listenedSeconds())
+    this.started = false
+    this.listening.reset()
+  }
+
+  private invalidateLoads(): void {
+    this.manualTarget = undefined
+    this.activeRequest++
+    this.preloadToken++
+    this.pendingSeek = null
+    this.retrying = false
+    this.clearLoadTimer()
+    this.clearStallTimer()
+    this.cancelFadePause()
+    this.finishListening()
+  }
+
   private gainFor(volume: number): number {
     return perceptualVolume(volume)
   }
@@ -552,7 +704,7 @@ export class AudioEngine {
    * HLS приходит с SoundCloud: Chromium не умеет m3u8 в <audio>, поэтому
    * для таких потоков подключаем hls.js к тому же медиаэлементу.
    */
-  private async loadInto(el: HTMLAudioElement, slot: number, stream: ResolvedStream): Promise<void> {
+  private async loadInto(el: HTMLAudioElement, slot: number, stream: ResolvedStream): Promise<boolean> {
     this.destroyHls(slot)
     const ticket = ++this.hlsTicket[slot]
     this.hlsFailed[slot] = null
@@ -560,19 +712,21 @@ export class AudioEngine {
       try {
         // hls.js нужен только SoundCloud: не тянем 600 КБ в первый экран.
         const { default: Hls } = await import('hls.js')
-        if (this.destroyed || ticket !== this.hlsTicket[slot]) return
+        if (this.destroyed || ticket !== this.hlsTicket[slot]) return false
         if (Hls.isSupported()) {
           const hls = new Hls({
             enableWorker: true,
             backBufferLength: 90,
             maxBufferLength: 30
           })
+          let finishReady: (() => void) | null = null
           hls.on(Hls.Events.ERROR, (_event, data) => {
             if (!data.fatal) return
             // fatal раньше только писался в лог: поток умирал молча, без
             // тоста и без возможности пере-резолва — в отличие от
             // YouTube/Яндекс-403. Теперь он идёт в тот же канал ошибок движка.
             window.undertow.log('hls fatal', { type: data.type, details: data.details })
+            finishReady?.()
             if (this.destroyed || ticket !== this.hlsTicket[slot]) return
             // сломанный прогрев фонового слота — не повод пугать пользователя:
             // достаточно освободить слот, при переключении трек резолвится заново
@@ -583,16 +737,35 @@ export class AudioEngine {
             this.onHlsFatal(stream, data.type, data.details)
           })
           this.hls[slot] = hls
-          hls.loadSource(stream.url)
+          const ready = new Promise<void>((resolve) => {
+            let done = false
+            let timer: ReturnType<typeof setTimeout> | null = null
+            const finish = (): void => {
+              if (done) return
+              done = true
+              if (timer) clearTimeout(timer)
+              hls.off(Hls.Events.MANIFEST_PARSED, finish)
+              resolve()
+            }
+            finishReady = finish
+            hls.on(Hls.Events.MANIFEST_PARSED, finish)
+            timer = setTimeout(finish, 6_000)
+          })
           hls.attachMedia(el)
-          return
+          hls.loadSource(stream.url)
+          await ready
+          if (this.destroyed || ticket !== this.hlsTicket[slot]) return false
+          return true
         }
       } catch {
-        /* без hls.js остаётся прямой src — для не-HLS это обычный путь */
+        // Без hls.js остаётся прямой src — для не-HLS это обычный путь.
+        if (this.destroyed || ticket !== this.hlsTicket[slot]) return false
+        this.destroyHls(slot)
       }
     }
     el.src = stream.url
     el.load()
+    return true
   }
 
   /**
@@ -603,10 +776,14 @@ export class AudioEngine {
   private onHlsFatal(stream: ResolvedStream, type: string | undefined, details: string | undefined): void {
     // один тост на слот на попытку: hls.js может высыпать несколько fatal подряд
     if (this.hlsFailed[this.active]) return
+    this.resetAudioInfo()
     this.hlsFailed[this.active] = details ?? type ?? 'fatal'
     // мёртвый hls.js уничтожаем, чтобы он не продолжал сосать сеть в фоне
     this.destroyHls(this.active)
 
+    if (stream.actualTrack && this.handlers.onSongUnavailable) {
+      if (!this.noteTrackFailure(this.queue[this.index] ?? null, stream.actualTrack)) return
+    }
     if (type === 'networkError' || type === 'mediaError') {
       // сетевую ошибку HLS лечит не повтор того же URL, а свежий resolve:
       // ссылка на поток у SoundCloud тоже живёт ограниченное время
@@ -617,10 +794,7 @@ export class AudioEngine {
         this.activeAttempts = 0
         void this.retryActive(this.els[this.active], track)
       }
-      this.handlers.onError(
-        `Поток недоступен${details ? ` (${details})` : ''} — попробуйте ещё раз`,
-        retry
-      )
+      this.handlers.onError(`Поток недоступен${details ? ` (${details})` : ''} — попробуйте ещё раз`, retry)
       return
     }
     // Ошибка выбора уровня/парсинга: повтор с тем же URL не поможет, пробуем
@@ -646,12 +820,6 @@ export class AudioEngine {
     }
   }
 
-  /** Настройки эквалайзера можно менять до создания графа — они применятся при старте. */
-  setEq(eq: EqSettings): void {
-    this.eq = clampEq(eq)
-    this.applyEq()
-  }
-
   /**
    * Маршрутизация мастера. Симметрия важна: ветка измерения нормализации
    * подключается строго по `opts.normalization`. Раньше режим вычислялся как
@@ -661,10 +829,10 @@ export class AudioEngine {
    */
   private applyRouting(): void {
     const ctx = this.ctx
-    if (!ctx || !this.master || !this.eqPreamp || !this.normAnalyser || !this.normGain) return
-    // master → eqPreamp есть всегда: цепочку EQ и её обход переключает applyEq.
+    if (!ctx || !this.master || !this.normAnalyser || !this.normGain) return
+    // master → профиль «Идеальный звук» собирается один раз.
     if (!this.graphBuilt) {
-      this.master.connect(this.eqPreamp)
+      this.master.connect(this.soundPreamp ?? this.limiterTrim ?? ctx.destination)
       this.graphBuilt = true
     }
     // а вот измерительная ветка живёт строго по выключателю нормализации.
@@ -677,51 +845,155 @@ export class AudioEngine {
     this.normAnalyserOn = normOn
   }
 
-  private applyEq(): void {
+  private applySound(): void {
     const ctx = this.ctx
-    if (!ctx || !this.eqPreamp || !this.limiterTrim) return
+    if (!ctx || !this.soundPreamp) return
     const now = ctx.currentTime
-    const on = this.eq.enabled
-    const flat = this.eq.gains.every((gain) => gain === 0) && this.eq.preamp === 0
-    // Плоский эквалайзер не должен гонять 10 biquad-фильтров в реальном времени.
-    const active = on && !flat
-    // Авто-трим (A-14): если ручной preamp не задан, берём минус максимальный
-    // подъём полос пресета. «Бас» +6 дБ больше не гонит НЧ в клип.
-    const preampDb = active ? (this.eq.preamp === 0 ? autoPreampDb(this.eq.gains) : this.eq.preamp) : 0
-    this.eqPreamp.gain.setTargetAtTime(active ? dbToGain(preampDb) : 1, now, 0.03)
-    this.eqNodes.forEach((filter, i) => {
-      filter.gain.setTargetAtTime(active ? this.eq.gains[i] ?? 0 : 0, now, 0.03)
+    const profile = this.sound
+    const preamp = soundPreampDb(profile, ctx.sampleRate)
+    this.soundPreamp.gain.setTargetAtTime(dbToGain(profile.enabled ? preamp : 0), now, 0.03)
+    this.soundBands.forEach((filter, i) => {
+      const band = profile.bands[i]
+      filter.type = band?.type === 'lowshelf' || band?.type === 'highshelf' ? band.type : 'peaking'
+      filter.frequency.setTargetAtTime(Math.min(band?.frequency ?? 1000, ctx.sampleRate * 0.49), now, 0.03)
+      filter.Q.setTargetAtTime(band?.q ?? 1, now, 0.03)
+      filter.gain.setTargetAtTime(profile.enabled ? (band?.gain ?? 0) : 0, now, 0.03)
     })
-    // Авто-трим компенсируем makeup-гейном: уровень не падает, а пики
-    // дополнительно ловит мягкий клип после лимитера.
-    if (this.limiterMakeup) {
-      this.limiterMakeup.gain.setTargetAtTime(dbToGain(LIMITER_MAKEUP_DB - preampDb), now, 0.03)
+    if (this.soundBass) {
+      this.soundBass.gain.setTargetAtTime(profile.enabled ? profile.bassBoost : 0, now, 0.04)
     }
-    if (active === this.eqActive) return
-    this.eqPreamp.disconnect()
-    if (active) this.eqPreamp.connect(this.eqNodes[0])
-    else this.eqPreamp.connect(this.limiterTrim)
-    this.eqActive = active
-    this.applyRouting()
+    const g = spatialGains(profile.enabled ? profile.spatial : 0)
+    const values = [g.ll, g.lr, g.rl, g.rr]
+    this.spatialNodes.forEach((node, i) => {
+      node.gain.setTargetAtTime(values[i] ?? 1, now, 0.03)
+    })
   }
 
-  async setQueue(tracks: Track[], startIndex: number): Promise<void> {
-    // Два быстрых клика по «играть плейлист» рождали два параллельных setQueue:
-    // оба доходили до startActive, и в слот попадал трек не той очереди.
-    // Поколение отсекает проигравший запуск на каждом await.
-    const gen = ++this.setQueueGen
-    this.ensureGraph()
-    await this.ctx?.resume()
-    if (gen !== this.setQueueGen) return
+  setSound(profile: SoundProfile): void {
+    this.sound = clampSoundProfile(profile, 'headphones')
+    this.applySound()
+    this.emitAudioInfo()
+  }
+
+  setOutputDevice(deviceId: string): void {
+    const id = String(deviceId ?? '').slice(0, 500)
+    this.outputDeviceId = id === 'default' ? '' : id
+    void this.applyOutputDevice()
+  }
+
+  private applyOutputDevice(): void {
+    // setSinkId нельзя отменить. Применяем запросы последовательно, пропуская устаревшие.
+    const token = ++this.outputDeviceToken
+    this.outputChange = this.outputChange.then(async () => {
+      if (!this.destroyed && token === this.outputDeviceToken) await this.routeOutput(token)
+    })
+  }
+
+  private async routeOutput(token: number): Promise<void> {
+    const ctx = this.ctx as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null
+    this.sinkSupported = Boolean(ctx && typeof ctx.setSinkId === 'function')
+    if (!ctx) {
+      this.emitAudioInfo()
+      return
+    }
+    if (!this.sinkSupported) {
+      this.appliedOutputDeviceId = ''
+      this.outputDeviceError = 'unsupported'
+      this.emitAudioInfo()
+      return
+    }
+    const target = this.outputDeviceId
+    try {
+      await ctx.setSinkId!(target)
+      if (token !== this.outputDeviceToken) return
+      this.appliedOutputDeviceId = target
+      this.outputDeviceError = null
+    } catch {
+      if (token !== this.outputDeviceToken) return
+      this.outputDeviceError = target ? 'fallback' : 'error'
+      try {
+        await ctx.setSinkId!('')
+        this.appliedOutputDeviceId = ''
+        if (token !== this.outputDeviceToken) return
+      } catch {
+        if (token !== this.outputDeviceToken) return
+        this.outputDeviceError = 'error'
+      }
+    }
+    this.emitAudioInfo()
+  }
+
+  getOutputDeviceId(): string {
+    return this.outputDeviceId
+  }
+
+  getAppliedOutputDeviceId(): string {
+    return this.appliedOutputDeviceId
+  }
+  emitAudioInfo(): void {
+    if (!this.handlers.onAudioInfo) return
+    const shown = this.queue[this.index] ?? null
+    const loaded = this.lastQuality === null ? null : this.loadedInfo[this.active]
+    const info = loaded && shown && this.loadedId[this.active] === shown.id ? loaded : null
+    const mime = info?.mime ?? null
+    const meta = describeMime(mime, info?.codec)
+    const ctx = this.ctx
+    this.handlers.onAudioInfo({
+      source: info
+        ? {
+            trackId: info.actualTrack?.id ?? shown?.id ?? null,
+            provider: this.sourceOf(info, shown),
+            mime: mime ?? null,
+            container: meta.container,
+            codec: meta.codec,
+            bitrateKbps: Number.isFinite(info.bitrateKbps) && (info.bitrateKbps ?? 0) > 0 ? info.bitrateKbps! : null,
+            sampleRateHz: Number.isFinite(info.sampleRate) && (info.sampleRate ?? 0) > 0 ? info.sampleRate! : null,
+            channels: Number.isFinite(info.channels) && (info.channels ?? 0) > 0 ? info.channels! : null,
+            fallback: Boolean(info.fallback),
+            variant: Boolean(info.variant)
+          }
+        : null,
+      output: {
+        sampleRateHz: ctx?.sampleRate ?? null,
+        channels: ctx?.destination.channelCount ?? null,
+        state: ctx?.state ?? null,
+        deviceId: this.outputDeviceId,
+        appliedDeviceId: this.appliedOutputDeviceId,
+        deviceError: this.outputDeviceError,
+        sinkSupported: this.sinkSupported
+      }
+    })
+  }
+
+  refreshSongPreference(): void {
+    if (!this.ctx || this.destroyed || this.switching) return
+    this.preloadToken++
+    this.clearSlot(1 - this.active)
+    void this.preloadNext()
+  }
+
+  async setQueue(tracks: Track[], startIndex: number, manual = false, exact = false): Promise<void> {
+    if (this.destroyed) return
+    if (!tracks.length) return this.clearQueue()
+    this.invalidateLoads()
     this.switchToken++
     this.switching = false
+    this.ensureGraph()
+    // startActive возобновит контекст перед play. До первого await кнопки
+    // уже должны управлять новой очередью.
     // в слотах могли остаться треки прошлой очереди: их нельзя доигрывать
     const ids = new Set(tracks.map((t) => t.id))
     for (let i = 0; i < 2; i++) {
       if (this.loadedId[i] && !ids.has(this.loadedId[i] as string)) this.clearSlot(i)
     }
-    this.queue = tracks
+    this.els[1 - this.active]?.pause()
+    this.fixedSlots.clear()
+    this.queue = [...tracks]
     this.index = Math.max(0, Math.min(startIndex, tracks.length - 1))
+    this.exactTrack = exact ? this.queue[this.index] : undefined
+    // Новая очередь может начинаться с того же ID, но с другим выбором источника.
+    if (this.loadedId[this.active] === this.queue[this.index]?.id) this.clearSlot(this.active)
+    if (manual) this.manualTarget = this.queue[this.index]?.id
     this.playing = true
     // новая очередь — новый отсчёт неудач источника
     this.consecutiveFailures = 0
@@ -747,14 +1019,12 @@ export class AudioEngine {
    * панель уже показывала трек потока, а звук продолжал играть старый — и
    * следующее нажатие play перезапускало именно его. Поэтому слоты чистим.
    */
-  async restore(
-    tracks: Track[],
-    index: number,
-    shuffled: boolean,
-    autoplay = false
-  ): Promise<void> {
-    if (!tracks.length) return
-    this.queue = tracks
+  async restore(tracks: Track[], index: number, shuffled: boolean, autoplay = false): Promise<void> {
+    if (this.destroyed || !tracks.length) return
+    this.invalidateLoads()
+    this.exactTrack = undefined
+    this.fixedSlots.clear()
+    this.queue = [...tracks]
     this.index = Math.max(0, Math.min(index, tracks.length - 1))
     // порядок уже сохранён таким, каким играл; заново не перемешиваем
     this.shuffled = Boolean(shuffled)
@@ -762,8 +1032,17 @@ export class AudioEngine {
     this.forceFresh = false
     this.emitQueue()
     if (!autoplay) {
+      this.switchToken++
+      this.switching = false
+      this.retrying = false
       this.playing = false
+      this.clearLoadTimer()
+      this.clearStallTimer()
+      this.setBuffering(false)
       this.stopLoop()
+      // В слотах мог остаться звук прошлой очереди — его нельзя оставлять,
+      // иначе следующее нажатие play запустит старый трек вместо восстановленного.
+      for (let i = 0; i < 2; i++) this.clearSlot(i)
       return
     }
     // «продолжить» — это новый старт: отменяем возможный кроссфейд/ретрай
@@ -771,8 +1050,6 @@ export class AudioEngine {
     this.switching = false
     this.retrying = false
     this.ensureGraph()
-    await this.ctx?.resume()
-    if (this.destroyed) return
     for (let i = 0; i < 2; i++) this.clearSlot(i)
     this.playing = true
     this.consecutiveFailures = 0
@@ -781,6 +1058,10 @@ export class AudioEngine {
 
   /** Полная очистка: останавливаем звук, освобождаем оба слота. */
   clearQueue(): void {
+    this.fixedSlots.clear()
+    this.switchToken++
+    this.switching = false
+    this.invalidateLoads()
     this.queue = []
     this.index = -1
     this.shuffled = false
@@ -790,7 +1071,9 @@ export class AudioEngine {
     this.stopLoop()
     this.repeat = 'off'
     for (let i = 0; i < 2; i++) this.clearSlot(i)
+    this.resetAudioInfo()
     this.handlers.onTrackChange(null)
+    this.emitSnapshot()
     this.emitQueue()
     this.handlers.onRepeat('off')
   }
@@ -800,38 +1083,43 @@ export class AudioEngine {
     this.ensureGraph()
     this.retrying = false
     const el = this.els[this.active]
-    if (!el.src) {
-      // восстановленная очередь ещё не загружена — play и есть первый запуск
-      if (!this.queue[this.index]) return
+    const current = this.queue[this.index]
+    const activeLoaded = current ? this.loadedId[this.active] === current.id : false
+    if (this.playing) {
+      this.pause()
+      return
+    }
+    if (!el.src || !activeLoaded || el.error) {
+      // восстановленная очередь ещё не загружена (или в слоте чужой трек) —
+      // play и есть первый запуск
+      if (!current) return
       this.playing = true
       // явное действие пользователя обнуляет серию авто-неудач
       this.consecutiveFailures = 0
       await this.startActive(true)
       return
     }
-    if (this.playing) {
-      this.pause()
-    } else {
-      this.playing = true
-      this.consecutiveFailures = 0
-      await this.ctx?.resume()
-      if (this.destroyed || !this.playing) return
-      // После паузы посреди кроссфейда второй слот мог остаться на позиции
-      // посреди входящего трека. Мы его приостановили и обнулили, но если
-      // пауза случилась раньше этого кода — стартуем с чистого листа.
-      this.resetCrossfadeGains()
-      // play() резолвится только когда реально пошли данные; на медленном
-      // rr-хосте ожидание подвешивало весь переход. Запускаем без await.
-      void el.play().catch((e) => {
-        if (!playInterrupted(e)) this.handlers.onError(`Не играет: ${(e as Error).message}`)
-      })
-      const track = this.queue[this.index]
-      if (track && el.readyState < 2) {
-        this.setBuffering(true)
-        this.armLoadTimer(track)
-      }
-      this.syncLoop()
+    this.playing = true
+    this.consecutiveFailures = 0
+    const request = this.activeRequest
+    await this.ctx?.resume()
+    if (this.destroyed || !this.playing || request !== this.activeRequest) return
+    // После паузы посреди кроссфейда второй слот мог остаться на позиции
+    // посреди входящего трека. Мы его приостановили и обнулили, но если
+    // пауза случилась раньше этого кода — стартуем с чистого листа.
+    this.resetCrossfadeGains()
+    // play() резолвится только когда реально пошли данные; на медленном
+    // rr-хосте ожидание подвешивало весь переход. Запускаем без await.
+    void el.play().catch((e) => {
+      if (request === this.activeRequest && !this.destroyed && !playInterrupted(e))
+        this.handlers.onError(`Не играет: ${(e as Error).message}`)
+    })
+    const track = this.queue[this.index]
+    if (track && el.readyState < 2) {
+      this.setBuffering(true)
+      this.armLoadTimer(track)
     }
+    this.syncLoop()
   }
 
   /**
@@ -841,12 +1129,16 @@ export class AudioEngine {
    * «паузе». Теперь пауза отменяет переключение целиком и глушит ОБА слота.
    */
   private pause(): void {
+    this.stopSampling()
+    this.listenedSeconds()
+    this.retrying = false
     this.playing = false
     // отменяем текущий кроссфейд/gapless: token не даст commitSwitch сработать
     const wasSwitching = this.switching
     this.switchToken++
     this.switching = false
     this.clearLoadTimer()
+    this.clearStallTimer()
     this.cancelFadePause()
     this.setBuffering(false)
     // таймеры ретраев/каналов hls продолжают жить в фоне — их не трогаем:
@@ -1004,8 +1296,62 @@ export class AudioEngine {
     return next
   }
 
+  /** Only a quick skip may change prepared songs. User edits always win races. */
+  async reorderFlow(recovery = false): Promise<void> {
+    if (this.shuffled || this.destroyed || this.index < 0) return
+    const revision = ++this.revision
+    const slots: number[] = []
+    const byId = new Map<string, Track>()
+    for (
+      let i = this.index + (recovery ? 1 : 3);
+      i < this.queue.length && i <= this.index + (recovery ? 20 : 12);
+      i++
+    ) {
+      const t = this.queue[i]
+      if (this.fixedSlots.has(t.id) || byId.has(t.id)) continue
+      slots.push(i)
+      byId.set(t.id, t)
+    }
+    if (!recovery && slots.length < 2) return
+    const keys = [...byId.keys()]
+    const { ids, extra } = recovery
+      ? await window.undertow.flowRecover(keys)
+      : { ids: await window.undertow.flowOrder(keys), extra: undefined }
+    if (revision !== this.revision || this.destroyed || this.shuffled) return
+    if (extra) {
+      if (this.queue.some((t) => t.id === extra.id)) return
+      byId.set(extra.id, extra)
+      slots.push(this.queue.length)
+    }
+    if (ids.length !== slots.length || new Set(ids).size !== ids.length || ids.some((id) => !byId.has(id)))
+      return
+    if (!extra && slots.every((slot, i) => this.queue[slot].id === ids[i])) return
+    slots.forEach((slot, i) => {
+      this.queue[slot] = byId.get(ids[i])!
+    })
+    this.emitQueue()
+  }
+
+  /** Explicit “more like this” overrides the automatic order, not user additions. */
+  preferFlow(tracks: Track[]): void {
+    const added = new Set(tracks.filter((t) => !this.queue.some((q) => q.id === t.id)).map((t) => t.id))
+    if (!added.size) return
+    this.appendQueue(tracks)
+    const free = this.queue
+      .map((_, i) => i)
+      .filter((i) => i > this.index + 1 && !this.fixedSlots.has(this.queue[i].id))
+    const ordered = free
+      .map((i) => this.queue[i])
+      .sort((a, b) => Number(added.has(b.id)) - Number(added.has(a.id)))
+    free.forEach((slot, i) => {
+      this.queue[slot] = ordered[i]
+    })
+    this.emitQueue()
+  }
+
   private emitQueue(): void {
-    this.handlers.onQueue(this.queue, this.index, this.shuffled)
+    this.revision++
+    this.handlers.onQueue([...this.queue], this.index, this.shuffled)
   }
 
   /** Переместить трек в очереди (перетаскиванием). */
@@ -1015,12 +1361,15 @@ export class AudioEngine {
     const target = Math.max(0, Math.min(to, this.queue.length - 1))
     const current = this.queue[this.index]
     const [item] = this.queue.splice(from, 1)
+    this.fixedSlots.add(item.id)
     this.queue.splice(target, 0, item)
     // текущий трек остаётся текущим, куда бы его ни перетащили
     this.index = Math.max(0, this.queue.indexOf(current))
     // ручная правка отменяет возможность «вернуть как было» после перемешивания
     this.shuffleTail = null
     this.emitQueue()
+    // Следующий трек мог измениться после перестановки — прогрев заново.
+    void this.preloadNext()
   }
 
   /** Убрать трек из очереди. Если убрали играющий — сразу включаем следующий. */
@@ -1030,55 +1379,79 @@ export class AudioEngine {
     this.queue.splice(at, 1)
     this.shuffleTail = null
 
-    if (!this.queue.length) {
-      this.index = -1
-      this.playing = false
-      this.stopLoop()
-      this.switchToken++
-      for (let i = 0; i < 2; i++) this.clearSlot(i)
-      this.handlers.onTrackChange(null)
-      this.emitQueue()
-      return
-    }
+    if (!this.queue.length) return this.clearQueue()
 
     if (at < this.index) this.index -= 1
-    this.emitQueue()
     if (wasCurrent) {
       this.index = Math.min(this.index, this.queue.length - 1)
       void this.hardSwitch(this.index)
     } else {
       this.index = Math.max(0, Math.min(this.index, this.queue.length - 1))
+      this.emitQueue()
       void this.preloadNext()
     }
   }
 
   /** Убирает из будущих треков очередь всё, что принадлежит артисту. */
   removeUpcomingByArtist(artist: string): number {
-    const key = String(artist ?? '').split(',')[0].trim().toLowerCase()
+    const key = String(artist ?? '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase()
     if (!key || this.index < 0) return 0
     const tail = this.queue.slice(this.index + 1)
     const filtered = tail.filter(
-      (t) => String(t.artists?.[0]?.name ?? t.artist ?? '').split(',')[0].trim().toLowerCase() !== key
+      (t) =>
+        String(t.artists?.[0]?.name ?? t.artist ?? '')
+          .split(',')[0]
+          .trim()
+          .toLowerCase() !== key
     )
     const removed = tail.length - filtered.length
     if (!removed) return 0
+    if (this.shuffleTail) {
+      const keep = new Set(filtered.map((t) => t.id))
+      this.shuffleTail = this.shuffleTail.filter((t) => keep.has(t.id))
+    }
     this.queue = [...this.queue.slice(0, this.index + 1), ...filtered]
     this.emitQueue()
     void this.preloadNext()
     return removed
   }
 
+  /** Отмена пропуска переносит уже сыгранную запись к текущей позиции. */
+  restoreSkipped(track: Track): boolean {
+    const at = this.queue.findIndex((t) => t.id === track.id)
+    if (at === this.index && at >= 0) {
+      // Короткий переход на следующий трек мог ещё не завершиться.
+      void this.hardSwitch(at)
+      return true
+    }
+    if (at < 0) return this.addToQueue(track, 'next')
+    this.moveInQueue(at, at < this.index ? this.index : this.index + 1)
+    return true
+  }
+
+  private selectFirstIfEmpty(): void {
+    if (this.index >= 0 || !this.queue.length) return
+    this.index = 0
+    this.handlers.onTrackChange(this.queue[0])
+  }
+
   /** Добавить трек в очередь: сразу после текущего или в конец. */
-  addToQueue(track: Track, where: 'next' | 'end' = 'end'): void {
+  addToQueue(track: Track, where: 'next' | 'end' = 'end'): boolean {
     if (this.queue.some((t) => t.id === track.id)) {
       this.handlers.onError(`«${track.title}» уже в очереди`)
-      return
+      return false
     }
     const at = where === 'next' ? this.index + 1 : this.queue.length
+    this.fixedSlots.add(track.id)
     this.queue.splice(at, 0, track)
+    this.selectFirstIfEmpty()
     this.shuffleTail = null
     this.emitQueue()
     void this.preloadNext()
+    return true
   }
 
   /**
@@ -1102,6 +1475,7 @@ export class AudioEngine {
     const fresh = tracks.filter((t) => !have.has(t.id) && (have.add(t.id), true))
     if (!fresh.length) return 0
     this.queue.push(...fresh)
+    this.selectFirstIfEmpty()
     if (capped && this.queue.length > MAX_QUEUE) {
       // A-13: очередь — не архив, но и играющий трек терять нельзя. С начала
       // срезаем только сыгранное (не больше, чем стоит до текущего), лишний
@@ -1127,7 +1501,7 @@ export class AudioEngine {
     }
     this.playing = true
     this.consecutiveFailures = 0
-    await this.hardSwitch(at)
+    await this.hardSwitch(at, true)
   }
 
   /**
@@ -1164,7 +1538,21 @@ export class AudioEngine {
     void this.preloadNext()
   }
 
-  async next(): Promise<void> {
+  async next(flowSkip = false): Promise<void> {
+    if (
+      flowSkip &&
+      this.started &&
+      !this.switching &&
+      !this.shuffled &&
+      this.listenedSeconds() < 20 &&
+      this.nextIndex() !== null
+    ) {
+      const current = this.queue[this.index]
+      // IPC preserves send order: report this play once before requesting the next song.
+      this.finishListening()
+      await this.reorderFlow(true).catch(() => undefined)
+      if (this.destroyed || this.queue[this.index] !== current || this.switching) return
+    }
     const target = this.nextIndex()
     if (target === null || target === this.index) return
     // Если следующий трек уже прогрет, уходим в него коротким равномощным
@@ -1188,7 +1576,8 @@ export class AudioEngine {
   async prev(): Promise<void> {
     // как в большинстве плееров: если трек ушёл дальше 3 секунд — начинаем заново
     const el = this.els[this.active]
-    if (el.currentTime > 3 || this.index === 0) {
+    if (this.index < 0) return
+    if ((el?.currentTime ?? this.pendingSeek?.seconds ?? 0) > 3 || this.index === 0) {
       this.seek(0)
       if (!this.playing) await this.toggle()
       return
@@ -1198,7 +1587,15 @@ export class AudioEngine {
 
   seek(sec: number): void {
     const el = this.els[this.active]
-    if (!el.src) return
+    const track = this.queue[this.index]
+    if (!track || !Number.isFinite(sec)) return
+    if (!el?.src || this.loadedId[this.active] !== track.id) {
+      this.pendingSeek = { id: track.id, seconds: Math.max(0, sec) }
+      this.emitSnapshot()
+      return
+    }
+    this.listenedSeconds()
+    this.listening.sample(sec, false)
     el.currentTime = Math.max(0, sec)
     // после прыжка старый замер громкости неактуален
     this.resetNormGain()
@@ -1214,48 +1611,60 @@ export class AudioEngine {
   }
 
   /** Перезапускает текущий трек с чистого листа — после смены варианта подмены. */
-  async reload(): Promise<void> {
+  async reload(original = false): Promise<void> {
     const track = this.queue[this.index]
     if (!track) return
-    const el = this.els[this.active]
-    this.switchToken++
+    this.ensureGraph()
+    this.invalidateLoads()
+    const slot = this.active
+    const el = this.els[slot]
+    const token = ++this.switchToken
     this.switching = false
     // перезапуск с чистого листа: DJ-темп/высота/бас прошлого стыка не нужны
     this.resetDjState()
-    this.loadedId[this.active] = null
-    this.loadedInfo[this.active] = null
+    this.clearSlot(slot)
     this.activeAttempts = 0
     this.retrying = false
     const wasPlaying = this.playing
+    const stale = (): boolean =>
+      this.destroyed ||
+      token !== this.switchToken ||
+      this.active !== slot ||
+      this.queue[this.index]?.id !== track.id
     try {
       // fresh=false: закреплённый вариант не должен переискиваться заново
       const stream = await withTimeout(
-        window.undertow.resolve(track.id, false, track),
+        window.undertow.resolve(track.id, false, track, original),
         35_000,
         'источник не ответил'
       )
-      if (this.destroyed) return
+      if (stale()) return
       window.undertow.log('retry ok', { id: track.id, mime: stream.mime })
-      this.loadInto(el, this.active, stream)
-      this.loadedId[this.active] = track.id
-      this.loadedInfo[this.active] = stream
+      const loaded = await this.loadInto(el, slot, stream)
+      if (!loaded || stale()) return
+      this.loadedId[slot] = track.id
+      this.loadedInfo[slot] = stream
       this.armLoadTimer(track)
-      this.emitQuality(stream.mime, stream.bitrateKbps)
+      this.emitQuality(stream)
       this.handlers.onSource(this.sourceOf(stream, track), Boolean(stream.fallback))
       el.currentTime = 0
       this.handlers.onTrackChange(this.displayOf(track))
       this.emitCopy(track)
       this.emitSnapshot(performance.now(), this.playing)
-      if (wasPlaying) await el.play().catch(() => undefined)
+      if (wasPlaying && !stale()) await el.play().catch(() => undefined)
       void this.preloadNext()
     } catch (e) {
+      if (stale()) return
       this.handlers.onError(`Не удалось перезапустить: ${(e as Error).message}`)
     }
   }
 
   destroy(): void {
     this.destroyed = true
+    this.outputDeviceToken++
+    this.invalidateLoads()
     this.clearLoadTimer()
+    this.clearStallTimer()
     this.stopLoop()
     document.removeEventListener('visibilitychange', this.onVisibility)
     for (let i = 0; i < this.els.length; i++) this.destroyHls(i)
@@ -1267,6 +1676,7 @@ export class AudioEngine {
     void this.ctx?.close()
     this.ctx = null
     this.spectrumAnalyser = null
+    this.soundAnalyser = null
   }
 
   /* ------------------------------ треки ----------------------------------- */
@@ -1280,6 +1690,13 @@ export class AudioEngine {
     }
     // Предзагрузка могла умереть, пока слот был неактивен: считаем его
     // пустым до того, как решить, нужен ли новый resolve.
+    const request = ++this.activeRequest
+    const slot = this.active
+    const stale = (): boolean =>
+      this.destroyed ||
+      request !== this.activeRequest ||
+      slot !== this.active ||
+      this.queue[this.index]?.id !== track.id
     const activeEl = this.els[this.active]
     if (
       activeEl &&
@@ -1315,20 +1732,19 @@ export class AudioEngine {
         const fresh = this.forceFresh
         this.forceFresh = false
         const stream = await withTimeout(
-          window.undertow.resolve(track.id, fresh, track),
+          window.undertow.resolve(track.id, fresh, track, this.exactTrack === track),
           35_000,
           'источник не ответил'
         )
-        if (this.destroyed) return
-        // пока резолвили, трек могли переключить ещё раз
-        if (this.queue[this.index]?.id !== track.id) return
-        this.loadInto(el, this.active, stream)
+        if (stale()) return
+        const loaded = await this.loadInto(el, slot, stream)
+        if (!loaded || stale()) return
         this.loadedId[this.active] = track.id
         this.loadedInfo[this.active] = stream
       } catch (e) {
         // A-15: ошибка resolve раньше оставляла плеер в «играет/грузится» без
         // кнопки повтора. Теперь эмитим корректное состояние и даём retry.
-        if (this.destroyed || this.queue[this.index]?.id !== track.id) return
+        if (stale()) return
         window.undertow.log('resolve fail', {
           id: track.id,
           err: (e as Error).message.slice(0, 120)
@@ -1344,30 +1760,36 @@ export class AudioEngine {
           this.playing = true
           void this.startActive(true)
         }
+        if (String(e).includes('[song-unavailable]') && this.handlers.onSongUnavailable) {
+          this.handlers.onSongUnavailable(track)
+          return
+        }
         this.handlers.onError(`Не удалось получить звук: ${(e as Error).message}`, retry)
         return
       }
     }
 
-    el.currentTime = 0
+    el.currentTime = this.pendingSeek?.id === track.id ? this.pendingSeek.seconds : 0
+    this.pendingSeek = null
     this.resetNormGain()
     this.activeAttempts = 0
-    this.armLoadTimer(track)
+    if (wantPlay()) this.armLoadTimer(track)
     this.handlers.onTrackChange(this.displayOf(track))
 
     // подпись качества и сообщение о подмене берём из того, что уже загружено в слот:
     // трек мог быть прогрет заранее (preloadNext), тогда resolve выше не выполнялся
     const info = this.loadedInfo[this.active]
     if (info) {
-      this.emitQuality(info.mime, info.bitrateKbps)
+      this.emitQuality(info)
       this.emitCopy(track)
     }
     this.handlers.onSource(this.sourceOf(info, track), Boolean(info?.fallback))
 
-    if (autoplay && wantPlay()) {
+    if (wantPlay()) {
       await this.ctx?.resume()
+      if (stale() || !wantPlay()) return
       void el.play().catch((e) => {
-        if (!playInterrupted(e)) this.handlers.onError(`Не играет: ${(e as Error).message}`)
+        if (!stale() && !playInterrupted(e)) this.handlers.onError(`Не играет: ${(e as Error).message}`)
       })
     }
 
@@ -1392,6 +1814,7 @@ export class AudioEngine {
 
   private armLoadTimer(track: Track): void {
     this.clearLoadTimer()
+    this.clearStallTimer()
     const id = track.id
     // токен: пауза/смена трека снимают сторож, даже если setTimeout уже в очереди
     const token = ++this.loadToken
@@ -1417,14 +1840,76 @@ export class AudioEngine {
       } else {
         window.undertow.log('load timeout, skip', { id, attempts: this.activeAttempts })
         if (!this.noteTrackFailure(track)) return
-        this.handlers.onError(`«${track.title}» не загрузился, пропускаю`, () => {
-          this.activeAttempts = 0
-          this.consecutiveFailures = 0
-          void this.retryActive(el, track)
-        })
+        this.handlers.onError(`«${track.title}» не загрузился, пропускаю`, () => this.replayTrack(track))
         void this.next()
       }
     }, 8_000)
+  }
+
+  /**
+   * Сторож уже играющего потока: waiting/stalled в середине трека не должны
+   * оставлять плеер в «buffering» навсегда без retry или пропуска.
+   */
+  private noteBuffering(i: number): void {
+    if (i !== this.active || !this.playing) return
+    this.setBuffering(true)
+    if (this.loadTimer || this.stallTimer) return
+    const track = this.queue[this.index]
+    if (track) this.armStallTimer(track)
+  }
+
+  private armStallTimer(track: Track): void {
+    this.clearStallTimer()
+    const id = track.id
+    const token = ++this.stallToken
+    this.stallTimer = setTimeout(() => {
+      this.stallTimer = null
+      if (this.destroyed || this.retrying || this.switching || !this.playing) return
+      if (token !== this.stallToken || this.queue[this.index]?.id !== id) return
+      const el = this.els[this.active]
+      if (!el) return
+      if (el.readyState >= 3 || el.ended) {
+        if (el.readyState >= 3) this.setBuffering(false)
+        return
+      }
+      this.clearLoadTimer()
+      const maxAttempts = track.provider === 'youtube' ? 3 : 2
+      if (this.activeAttempts < maxAttempts) {
+        this.activeAttempts += 1
+        void this.retryActive(el, track)
+        return
+      }
+      window.undertow.log('stall timeout, skip', { id, attempts: this.activeAttempts })
+      if (!this.noteTrackFailure(track)) return
+      this.handlers.onError(`«${track.title}» завис — пропускаю`, () => this.replayTrack(track))
+      void this.next()
+    }, 8_000)
+  }
+
+  private clearStallTimer(): void {
+    this.stallToken += 1
+    if (this.stallTimer) {
+      clearTimeout(this.stallTimer)
+      this.stallTimer = null
+    }
+  }
+
+  /** Повторить упавший трек, даже если ошибка уже успела перелистнуть очередь. */
+  private replayTrack(track: Track | null): void {
+    if (this.destroyed || !track) return
+    const at = this.queue.findIndex((t) => t.id === track.id)
+    if (at < 0) return
+    this.playing = true
+    this.activeAttempts = 0
+    this.consecutiveFailures = 0
+    this.forceFresh = true
+    if (at === this.index) {
+      const el = this.els[this.active]
+      if (el?.src) void this.retryActive(el, track)
+      else void this.startActive(true)
+      return
+    }
+    void this.hardSwitch(at)
   }
 
   /**
@@ -1436,6 +1921,7 @@ export class AudioEngine {
     window.undertow.log('retry start', track.id)
     this.retrying = true
     this.clearLoadTimer()
+    this.clearStallTimer()
     // A-02: resolve может идти до 35 секунд — за это время пользователь мог
     // поставить паузу, сменить трек или очередь. Фиксируем токен и проверяем
     // его перед play(): иначе звук включался «на паузе», а флаг retrying
@@ -1452,19 +1938,21 @@ export class AudioEngine {
       })
     // Ошибка может случиться в середине/конце трека. Запоминаем позицию до
     // сброса src, иначе retry всегда начинал бы с 0:00.
+    const actual = this.loadedInfo[this.active]?.actualTrack
     const resumeAt = Number.isFinite(el.currentTime) && el.currentTime > 1 ? el.currentTime : 0
     try {
       const stream = await withTimeout(
-        window.undertow.resolve(track.id, true, track),
+        window.undertow.resolve(actual?.id ?? track.id, true, actual ?? track, Boolean(actual) || this.exactTrack === track),
         35_000,
         'источник не ответил'
       )
       if (!stillWanted()) return
       window.undertow.log('retry ok', { id: track.id, mime: stream.mime })
-      this.loadInto(el, this.active, stream)
+      const loaded = await this.loadInto(el, this.active, stream)
+      if (!loaded || !stillWanted()) return
       this.loadedId[this.active] = track.id
       this.loadedInfo[this.active] = stream
-      this.emitQuality(stream.mime, stream.bitrateKbps)
+      this.emitQuality(stream)
       this.emitCopy(track)
 
       // Слушатели снимаются и при срабатывании, и по таймауту гонки ниже:
@@ -1510,7 +1998,7 @@ export class AudioEngine {
       // перед play — полная проверка актуальности (пауза/токен/id трека)
       if (!stillWanted()) return
       void el.play().catch((e) => {
-        if (!playInterrupted(e)) this.handlers.onError(`Не играет: ${(e as Error).message}`)
+        if (stillWanted() && !playInterrupted(e)) this.handlers.onError(`Не играет: ${(e as Error).message}`)
       })
       // даём элементу проглотить события от старого src, прежде чем снова
       // слушать ошибки — иначе один сбой съедает все три попытки
@@ -1519,16 +2007,22 @@ export class AudioEngine {
       window.undertow.log('retry FAIL', { id: track.id, err: (e as Error).message })
       // устаревший ретрай не должен ни тостить, ни листать чужой трек
       if (!stillWanted()) return
+      if (String(e).includes('[song-unavailable]') && this.handlers.onSongUnavailable) {
+        this.playing = false
+        this.finishListening()
+        this.stopLoop()
+        this.clearSlot(this.active)
+        this.emitSnapshot(performance.now(), false)
+        this.handlers.onSongUnavailable(track)
+        return
+      }
       if (!this.noteTrackFailure(track)) return
-      this.handlers.onError(`«${track.title}»: ${(e as Error).message}`, () => {
-        this.activeAttempts = 0
-        void this.retryActive(el, track)
-      })
+      this.handlers.onError(`«${track.title}»: ${(e as Error).message}`, () => this.replayTrack(track))
       void this.next()
       return
     } finally {
-      // флаг снимаем всегда: и при успехе, и при раннем выходе/ошибке
-      this.retrying = false
+      // При переключении флаг уже принадлежит новой попытке.
+      if (token === this.switchToken) this.retrying = false
     }
     if (!stillWanted()) return
     this.armLoadTimer(track)
@@ -1544,7 +2038,17 @@ export class AudioEngine {
    * останавливается и показывает один общий тост вместо бесконечного
    * error → next → error по кругу при repeat='all'.
    */
-  private noteTrackFailure(track: Track | null): boolean {
+  private noteTrackFailure(track: Track | null, actual = this.loadedInfo[this.active]?.actualTrack): boolean {
+    if (track && actual && this.handlers.onSongUnavailable) {
+      this.playing = false
+      this.finishListening()
+      this.stopLoop()
+      this.clearSlot(this.active)
+      this.emitSnapshot(performance.now(), false)
+      void window.undertow.songUnavailable(actual.id).catch(() => undefined)
+      this.handlers.onSongUnavailable(track)
+      return false
+    }
     this.consecutiveFailures += 1
     if (this.consecutiveFailures <= 2) return true
     window.undertow.log('source unavailable', {
@@ -1554,6 +2058,7 @@ export class AudioEngine {
     this.playing = false
     this.stopLoop()
     this.clearLoadTimer()
+    this.clearStallTimer()
     this.setBuffering(false)
     this.emitSnapshot(performance.now(), false)
     const retry = (): void => {
@@ -1563,7 +2068,10 @@ export class AudioEngine {
       this.playing = true
       void this.startActive(true)
     }
-    this.handlers.onError('Источник недоступен: несколько треков подряд не заиграли. Попробуйте ещё раз.', retry)
+    this.handlers.onError(
+      'Источник недоступен: несколько треков подряд не заиграли. Попробуйте ещё раз.',
+      retry
+    )
     return false
   }
 
@@ -1571,6 +2079,7 @@ export class AudioEngine {
     const el = this.els[this.active]
     if (!el.src) return
     this.switchToken++
+    this.finishListening()
     this.switching = false
     this.playing = true
     this.resetDjState()
@@ -1591,23 +2100,42 @@ export class AudioEngine {
    */
   private async prewarmAhead(): Promise<void> {
     const token = this.preloadToken
-    const targets = [2, 3]
-      .map((step) => this.queue[this.index + step])
-      .filter((t): t is Track => Boolean(t) && !this.destroyed && token === this.preloadToken)
-    await Promise.all(
-      targets.map((target) =>
-        window.undertow.prewarm(target).catch(() => undefined)
-      )
-    )
+    const targets: Track[] = []
+    const seen = new Set<string>()
+    let at = this.index
+    for (let step = 0; step < 3; step++) {
+      if (at + 1 < this.queue.length) at += 1
+      else if (this.repeat === 'all' && this.queue.length > 0) at = 0
+      else break
+      // step 0 — это nextIndex(), его уже грузит preloadNext; греем 2–3 вперёд.
+      if (step < 1) {
+        const nextTrack = this.queue[at]
+        if (nextTrack) seen.add(nextTrack.id)
+        continue
+      }
+      const target = this.queue[at]
+      if (!target || target.id === this.queue[this.index]?.id || seen.has(target.id)) continue
+      seen.add(target.id)
+      targets.push(target)
+    }
+    const valid = targets.filter(() => !this.destroyed && token === this.preloadToken)
+    await Promise.all(valid.map((target) => window.undertow.prewarm(target).catch(() => undefined)))
   }
 
   private async preloadNext(): Promise<void> {
+    const token = ++this.preloadToken
+    if (!this.ctx || this.destroyed || this.switching) return
     const target = this.nextIndex()
     if (target === null || target === this.index) return
     const next = this.queue[target]
     if (!next) return
-    const token = ++this.preloadToken
     const slot = 1 - this.active
+    const stale = (): boolean =>
+      this.destroyed ||
+      slot === this.active ||
+      token !== this.preloadToken ||
+      this.nextIndex() !== target ||
+      this.queue[target]?.id !== next.id
     const el = this.els[slot]
     if (this.loadedId[slot] === next.id) {
       // трек уже прогрет с прошлого раза — сетку для DJ всё равно досчитаем
@@ -1616,10 +2144,12 @@ export class AudioEngine {
       return
     }
     try {
-      const stream = await window.undertow.resolve(next.id, false, next)
-      if (this.destroyed || token !== this.preloadToken) return
+      const stream = await window.undertow.resolve(next.id, false, next, next === this.exactTrack)
+      if (stale() || this.loadedId[slot] === next.id) return
+      this.clearSlot(slot)
+      const loaded = await this.loadInto(el, slot, stream)
+      if (!loaded || stale()) return
       if (this.loadedId[slot] === next.id) return
-      this.loadInto(el, slot, stream)
       this.loadedId[slot] = next.id
       this.loadedInfo[slot] = stream
       // DJ-режим: сетка следующего нужна к моменту стыка. Считаем в фоне и
@@ -1640,7 +2170,12 @@ export class AudioEngine {
     const info = this.loadedInfo[this.active]
     // вариант выбран вручную: он и есть главный трек, оригинал уходит подпись
     if (info?.variant) {
-      this.handlers.onCopy(`оригинал: ${track.title} — ${track.artist}`, 'variant', false, info.fallbackMatched?.title ?? null)
+      this.handlers.onCopy(
+        `оригинал: ${track.title} — ${track.artist}`,
+        'variant',
+        false,
+        info.fallbackMatched?.title ?? null
+      )
       return
     }
     if (info?.fallbackMatched) {
@@ -1662,6 +2197,7 @@ export class AudioEngine {
    */
   private displayOf(track: Track): Track {
     const info = this.loadedInfo[this.active]
+    if (info?.actualTrack) return info.actualTrack
     if (!info?.variant || !info.variantVideoId) return track
     return {
       ...track,
@@ -1680,12 +2216,18 @@ export class AudioEngine {
   private clearSlot(i: number): void {
     const el = this.els[i]
     if (!el) return
+    if (i === this.active) {
+      this.clearLoadTimer()
+      this.clearStallTimer()
+      this.setBuffering(false)
+    }
     el.pause()
     this.destroyHls(i)
     el.removeAttribute('src')
     el.load()
     this.loadedId[i] = null
     this.loadedInfo[i] = null
+    if (i === this.active) this.resetAudioInfo()
     // освобождённый слот не должен хранить DJ-настройки: при следующей
     // предзагрузке трек стартовал бы с чужим темпом или срезанным басом
     this.resetDjElement(el)
@@ -1698,22 +2240,22 @@ export class AudioEngine {
     }
   }
 
-  private emitQuality(mime: string, bitrateKbps?: number): void {
-    const codec = mime.includes('webm')
-      ? 'OPUS'
-      : mime.includes('mpegurl') || mime.includes('mp4')
-        ? 'AAC'
-        : mime.includes('flac')
-          ? 'FLAC'
-          : 'MP3'
-    // источник рядом отдельным значком YM/YT — дублировать его в чипе незачем
-    const label = bitrateKbps ? `${codec} ${bitrateKbps}` : codec
-    if (label !== this.lastQuality) {
-      this.lastQuality = label
-      this.handlers.onQuality(label)
-    }
+  private emitQuality({ mime, bitrateKbps, codec }: ResolvedStream): void {
+    const meta = describeMime(mime, codec)
+    const main = meta.codec ?? meta.container ?? 'аудио'
+    const label = bitrateKbps ? `${main} ${bitrateKbps}` : main
+    this.lastQuality = label
+    this.handlers.onQuality(label)
+    this.emitAudioInfo()
   }
 
+  private resetAudioInfo(): void {
+    if (this.lastQuality !== null) {
+      this.lastQuality = null
+      this.handlers.onQuality(null)
+    }
+    this.emitAudioInfo()
+  }
   /**
    * Источник звука для значка в плеере: сначала то, что реально пришло от
    * провайдера, иначе — провайдер трека из очереди. Один расчёт на все точки
@@ -1724,6 +2266,7 @@ export class AudioEngine {
     track: Track | null
   ): 'yandex' | 'youtube' | 'local' | 'soundcloud' {
     if (info?.source) return info.source
+    if (info?.actualTrack) return info.actualTrack.provider
     if (info?.fallback || info?.variant) return 'youtube'
     if (track?.provider === 'yandex') return 'yandex'
     if (track?.provider === 'soundcloud') return 'soundcloud'
@@ -1733,8 +2276,18 @@ export class AudioEngine {
   /* --------------------------- переключения -------------------------------- */
 
   /** Ручное переключение: короткое затухание, без ожидания конца трека. */
-  private async hardSwitch(targetIndex: number): Promise<void> {
+  private async hardSwitch(targetIndex: number, manual = false): Promise<void> {
     if (targetIndex < 0 || targetIndex >= this.queue.length) return
+    this.invalidateLoads()
+    if (manual) this.manualTarget = this.queue[targetIndex]?.id
+    if (!this.ctx && !this.playing) {
+      this.index = targetIndex
+      this.emitQueue()
+      this.handlers.onTrackChange(this.queue[this.index])
+      this.emitSnapshot()
+      return
+    }
+    this.ensureGraph()
     // отложенное переключение предыдущего трека больше не должно срабатывать
     const token = ++this.switchToken
     this.switching = true
@@ -1759,7 +2312,7 @@ export class AudioEngine {
       if (this.destroyed || token !== this.switchToken) return
       // слот снова активен (вернулись на него быстрым переключением) — не глушим
       if (this.active === old) return
-      oldEl.pause()
+      oldEl?.pause()
     }, 80)
     this.active = otherSlot(old)
     this.index = targetIndex
@@ -1792,16 +2345,20 @@ export class AudioEngine {
     }
 
     try {
+      if (el.currentTime !== 0) el.currentTime = 0
       await el.play()
     } catch {
+      if (this.destroyed || token !== this.switchToken || !this.playing) return
       this.switching = false
       await this.hardSwitch(target)
       return
     }
     // пауза/ручной переход за время await: кривые уже не нужны
     if (this.destroyed || token !== this.switchToken || !this.playing) {
-      el.pause()
-      this.switching = false
+      if (token === this.switchToken) {
+        el.pause()
+        this.switching = false
+      }
       return
     }
 
@@ -1838,8 +2395,10 @@ export class AudioEngine {
       return
     }
     try {
+      if (el.currentTime !== 0) el.currentTime = 0
       await el.play()
     } catch {
+      if (this.destroyed || token !== this.switchToken || !this.playing) return
       this.switching = false
       await this.hardSwitch(target)
       return
@@ -1847,8 +2406,10 @@ export class AudioEngine {
     // пока ждали play(), могли поставить паузу или переключить трек вручную:
     // тогда новые кривые и commitSwitch уже не нужны
     if (this.destroyed || token !== this.switchToken || !this.playing) {
-      el.pause()
-      this.switching = false
+      if (token === this.switchToken) {
+        el.pause()
+        this.switching = false
+      }
       return
     }
 
@@ -1887,9 +2448,7 @@ export class AudioEngine {
     const el = this.els[other]
     const curGrid = cur ? cachedBeatGrid(cur.id) : null
     const incGrid = inc ? cachedBeatGrid(inc.id) : null
-    const preloaded = Boolean(
-      el && el.src && !el.error && inc && this.loadedId[other] === inc.id
-    )
+    const preloaded = Boolean(el && el.src && !el.error && inc && this.loadedId[other] === inc.id)
     if (!curGrid || !incGrid || !cur || !inc || !preloaded) {
       // сетки ещё считаются или вход не прогрет: обычный стык, один разговор с UI
       this.handlers.onDj?.({ state: 'fallback' })
@@ -1910,10 +2469,7 @@ export class AudioEngine {
     this.switching = true
     const token = ++this.switchToken
     const currentEl = this.els[this.active]
-    const rate = Math.max(
-      DJ_MIN_RATE,
-      Math.min(DJ_MAX_RATE, syncRate(curGrid.bpm, incGrid.bpm, intensity))
-    )
+    const rate = Math.max(DJ_MIN_RATE, Math.min(DJ_MAX_RATE, syncRate(curGrid.bpm, incGrid.bpm, intensity)))
 
     // прошлый хвост бас-свопа мог не успеть вернуться в 0 — начинаем с чистой полки
     this.resetSlotBass(false)
@@ -1929,14 +2485,14 @@ export class AudioEngine {
     // ждём ближайшую долю текущего трека, только если она совсем рядом:
     // ждать дольше — значит заметно отложить начало стыка
     const boundary = currentEl ? beatBoundary(curGrid, currentEl.currentTime) : null
-    const waitSec = boundary && boundary.nextBeatIn > 0 && boundary.nextBeatIn < DJ_BEAT_SNAP_SEC
-      ? boundary.nextBeatIn
-      : 0
+    const waitSec =
+      boundary && boundary.nextBeatIn > 0 && boundary.nextBeatIn < DJ_BEAT_SNAP_SEC ? boundary.nextBeatIn : 0
     if (waitSec > 0) {
       await new Promise<void>((resolve) => setTimeout(resolve, waitSec * 1000))
       // пауза/ручной переход за время ожидания: входящий не запускаем
       if (this.destroyed || token !== this.switchToken || !this.playing) {
-        if (token === this.switchToken) this.switching = false
+        if (token !== this.switchToken || this.destroyed) return
+        this.switching = false
         this.resetDjElement(el)
         this.resetSlotBass(false)
         return
@@ -1946,6 +2502,7 @@ export class AudioEngine {
     try {
       await el.play()
     } catch {
+      if (this.destroyed || token !== this.switchToken || !this.playing) return
       this.switching = false
       this.resetDjElement(el)
       this.resetSlotBass(false)
@@ -1953,9 +2510,10 @@ export class AudioEngine {
       return
     }
     // та же проверка, что в beginCrossfade: после await могли поставить паузу
-    if (this.destroyed || token !== this.switchToken || !this.playing) {
+    if (this.destroyed || token !== this.switchToken) return
+    if (!this.playing) {
       el.pause()
-      if (token === this.switchToken) this.switching = false
+      this.switching = false
       this.resetDjElement(el)
       this.resetSlotBass(false)
       return
@@ -2001,23 +2559,20 @@ export class AudioEngine {
     rate: number,
     restoreSec: number
   ): void {
-    setTimeout(() => {
-      if (this.destroyed || token !== this.switchToken) return
-      this.resetSlotBass(true)
-      const el = this.els[incomingSlot]
-      if (!el || this.loadedId[incomingSlot] !== incomingId) return
-      this.restoreDjRate(el, incomingSlot, incomingId, rate, restoreSec)
-    }, Math.max(0, dur * 1000 + 40))
+    setTimeout(
+      () => {
+        if (this.destroyed || token !== this.switchToken) return
+        this.resetSlotBass(true)
+        const el = this.els[incomingSlot]
+        if (!el || this.loadedId[incomingSlot] !== incomingId) return
+        this.restoreDjRate(el, incomingSlot, incomingId, rate, restoreSec)
+      },
+      Math.max(0, dur * 1000 + 40)
+    )
   }
 
   /** Плавный возврат playbackRate к 1.0 шагами по rateRamp. */
-  private restoreDjRate(
-    el: HTMLAudioElement,
-    slot: Slot,
-    id: string,
-    from: number,
-    seconds: number
-  ): void {
+  private restoreDjRate(el: HTMLAudioElement, slot: Slot, id: string, from: number, seconds: number): void {
     if (!Number.isFinite(from) || !Number.isFinite(seconds) || Math.abs(from - 1) < 0.0005) {
       this.resetDjElement(el)
       return
@@ -2088,6 +2643,7 @@ export class AudioEngine {
         this.recoverSwitch(target, expected)
         return
       }
+      this.invalidateLoads()
       this.active = incoming
       this.index = target
       // Переход состоялся: дальше цикл снова свободен искать следующий стык, а
@@ -2110,13 +2666,15 @@ export class AudioEngine {
       const shown = this.queue[this.index]
       const info = this.loadedInfo[this.active]
       if (info) {
-        this.emitQuality(info.mime, info.bitrateKbps)
+        this.emitQuality(info)
         this.handlers.onSource(this.sourceOf(info, shown ?? null), Boolean(info.fallback))
       } else {
         this.handlers.onSource(this.sourceOf(null, shown ?? null), false)
       }
       this.handlers.onTrackChange(shown ? this.displayOf(shown) : null)
       if (shown) this.emitCopy(shown)
+      this.noteStarted()
+      this.sampleSound()
       // прогресс/позиция для SMTC и Discord не должны ждать следующего тика
       this.emitSnapshot(performance.now(), this.playing)
       this.emitQueue()
@@ -2192,6 +2750,7 @@ export class AudioEngine {
     } else {
       this.playing = false
       this.emitSnapshot(performance.now(), false)
+      this.finishListening()
       this.stopLoop()
     }
   }
@@ -2252,16 +2811,17 @@ export class AudioEngine {
   private emitSnapshot(now = performance.now(), playing = this.playing): void {
     this.lastEmit = now
     const el = this.els[this.active]
-    if (!el) return
-    const duration = Number.isFinite(el.duration) ? el.duration : (this.queue[this.index]?.durationSec ?? 0)
-    const time = el.src ? el.currentTime || 0 : 0
+    const duration =
+      el && Number.isFinite(el.duration) ? el.duration : (this.queue[this.index]?.durationSec ?? 0)
+    this.listenedSeconds()
+    const time = el?.src ? el.currentTime || 0 : (this.pendingSeek?.seconds ?? 0)
     this.handlers.onSnapshot({
       playing,
       time,
       duration,
       rms: playing ? this.rms : 0,
       gainDb: this.normDb,
-      trackId: this.queue[this.index]?.id ?? null,
+      trackId: this.loadedInfo[this.active]?.actualTrack?.id ?? this.queue[this.index]?.id ?? null,
       buffering: playing && this.buffering
     })
   }
@@ -2313,7 +2873,16 @@ export class AudioEngine {
   private checkActivePlayback(now: number): void {
     if (now - this.lastPlayCheck < 1500) return
     this.lastPlayCheck = now
-    if (!this.playing || this.switching || this.destroyed || this.buffering) return
+    if (!this.playing || this.switching || this.destroyed) return
+    if (this.buffering) {
+      // Если waiting/stalled пришёл без таймера (например, до canplay),
+      // заводим его здесь, чтобы буферизация не висела вечно.
+      if (!this.stallTimer && !this.loadTimer) {
+        const track = this.queue[this.index]
+        if (track) this.armStallTimer(track)
+      }
+      return
+    }
     const ctx = this.ctx
     if (ctx && ctx.state !== 'running') {
       void ctx.resume()

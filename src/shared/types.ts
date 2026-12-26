@@ -25,6 +25,7 @@ export interface Track {
   catalogRank?: number
   /** обычная загрузка с верифицированного канала */
   verified?: boolean
+  plays?: number
 }
 
 export interface BrowsePage {
@@ -59,10 +60,45 @@ export interface Section {
   albums?: { id: string; title: string; year?: string; coverUrl?: string }[]
 }
 
+export interface AudioSourceInfo {
+  trackId: string | null
+  provider: 'yandex' | 'youtube' | 'local' | 'soundcloud' | null
+  mime: string | null
+  container: string | null
+  codec: string | null
+  bitrateKbps: number | null
+  sampleRateHz: number | null
+  channels: number | null
+  fallback: boolean
+  variant: boolean
+}
+
+export interface DefaultOutputInfo {
+  id: string
+  name: string
+}
+export interface AudioOutputInfo {
+  sampleRateHz: number | null
+  channels: number | null
+  state: string | null
+  deviceId: string
+  appliedDeviceId: string
+  deviceError: string | null
+  sinkSupported: boolean
+}
+
+export interface AudioInfo {
+  source: AudioSourceInfo | null
+  output: AudioOutputInfo
+}
 export interface ResolvedStream {
   url: string
   mime: string
   bitrateKbps?: number
+  /** фактические параметры источника, если их сообщил провайдер */
+  codec?: string
+  sampleRate?: number
+  channels?: number
   ttlMs: number
   /** откуда реально пришёл звук (может отличаться от provider трека) */
   source?: 'yandex' | 'youtube' | 'local' | 'soundcloud'
@@ -75,6 +111,8 @@ export interface ResolvedStream {
   variant?: boolean
   /** id видео выбранного варианта */
   variantVideoId?: string
+  /** фактическое исполнение, выбранное карточкой песни */
+  actualTrack?: Track
   /** id YouTube-видео, если звук пришёл с YouTube */
   videoId?: string
   hls?: boolean
@@ -198,6 +236,7 @@ export interface DownloadItem {
 }
 
 export interface DownloadsSnapshot {
+  added?: number
   items: DownloadItem[]
   paused: boolean
   active: number
@@ -311,6 +350,20 @@ export interface YoutubeImportResult {
   skipped: number
   remaining: number
   total: number
+  cancelled?: boolean
+}
+
+/** Живой прогресс переноса Яндекса в YouTube (main → renderer). */
+export interface YoutubeImportProgress {
+  /** обработано треков (включая кэшированные) */
+  done: number
+  total: number
+  remaining: number
+  /** найдено совпадений в этом запуске */
+  imported: number
+  skipped: number
+  searched: number
+  cancelled: boolean
 }
 
 export type PlayerCommand = 'toggle' | 'next' | 'prev'
@@ -329,7 +382,7 @@ export interface PlayerReport {
 export type FlowTier = 'hit' | 'recent' | 'deep'
 
 /** F2-4: режимы потока — пресеты поверх новизны. */
-export type FlowMode = 'auto' | 'calm' | 'energetic' | 'discovery' | 'familiar'
+export type FlowMode = 'moment' | 'auto' | 'calm' | 'energetic' | 'discovery' | 'familiar'
 
 /** F2-1: жанры для запуска потока — id совпадают с бакетами genres.json. */
 export const FLOW_GENRES: { id: string; name: string }[] = [
@@ -350,6 +403,7 @@ export const FLOW_GENRES: { id: string; name: string }[] = [
 ]
 
 export interface FlowOptions {
+  tuning?: import('./flowSettings').FlowSettings
   novelty?: number
   includeSeeds?: string[]
   excludeSeeds?: string[]
@@ -367,6 +421,16 @@ export interface FlowOptions {
 }
 
 export interface FlowRoute {
+  selection?: {
+    group: 'artist' | 'similar' | 'favorite' | 'bold' | 'heard'
+    adjacent: boolean
+    index: number
+    agreement: number
+    relative?: number
+    experiment: boolean
+  }
+  fit?: number
+  reason?: string
   seed: string
   via?: string
   library?: boolean
@@ -376,9 +440,22 @@ export interface FlowRoute {
   hop?: number
   anchorId?: string
   tier?: FlowTier
+  /** id пула-источника для обучения эффективности источников */
+  sourceId?: string
 }
 
-export type FlowAnchorRole = 'like' | 'top' | 'middle' | 'history' | 'unexpected' | 'manual'
+export type FlowAnchorRole =
+  | 'core'
+  | 'recent'
+  | 'session'
+  | 'adjacent'
+  // Старые роли сохранены для загрузки прежних сессий.
+  | 'like'
+  | 'top'
+  | 'middle'
+  | 'history'
+  | 'unexpected'
+  | 'manual'
 
 export interface FlowAnchor {
   track: Track
@@ -485,7 +562,30 @@ export interface TasteArtist {
   blocked: boolean
 }
 
+export type FlowFeedbackAction = 'more' | 'less' | 'skipArtist' | 'undo'
+
+/** ??????? ??????? ????????: ?????? ?? ???????? ??????. */
+export type FlowSkipReason = 'mood' | 'genre' | 'old' | 'other'
+
+/** ????????? ??????????: ????? ?????? ???????? ?????????? ?????? ?? ????? ????????. */
+export interface FlowMoreResult {
+  tracks: Track[]
+  exhausted: boolean
+  retryable: boolean
+  error?: string
+}
+
+/** ??????????? ??????? ????????? ? ??????????? ????????? ???????. */
+export interface FlowStation {
+  id: string
+  name: string
+  options: FlowOptions
+  createdAt: number
+  updatedAt: number
+}
+
 export interface FlowInfo {
+  diagnostics?: import('./flowSettings').FlowDiagnostics
   active: boolean
   seeds: FlowSeed[]
   novelty: number
@@ -504,6 +604,146 @@ export type LinkTarget =
   /** Готовая страница: плейлист, альбом или артист — открывается как обычная. */
   | { kind: 'page'; page: BrowsePage }
 
+export type MemoryPeriod =
+  | { kind: 'day'; date: string }
+  | { kind: 'month'; month: string }
+  | { kind: 'range'; from: string; to: string }
+
+export interface MemoryTrackStat {
+  track: Track
+  plays: number
+  seconds: number
+  firstPlayedAt: number
+  lastPlayedAt: number
+  incomplete: boolean
+  secondsKnown: boolean
+}
+
+export interface MemoryArtistStat {
+  incomplete: boolean
+  name: string
+  plays: number
+  seconds: number
+  tracks: number
+  firstPlayedAt: number
+  lastPlayedAt: number
+  secondsKnown: boolean
+}
+
+export interface MemoryTimelinePoint {
+  date: string
+  plays: number
+  seconds: number
+}
+
+export interface MemoryYearAgo {
+  label: string
+  from: number
+  to: number
+  totalPlays: number
+  totalSeconds: number
+  secondsKnown: boolean
+  topTracks: MemoryTrackStat[]
+  topArtists: MemoryArtistStat[]
+}
+
+export interface MemoryFadedArtist {
+  name: string
+  recentPlays: number
+  previousPlays: number
+  lastPlayedAt: number
+}
+
+export interface MemorySummary {
+  completedPlays: number
+  period: { from: number; to: number; label: string; days: number }
+  totalPlays: number
+  totalSeconds: number
+  uniqueTracks: number
+  uniqueArtists: number
+  legacyPlays: number
+  incomplete: boolean
+  secondsKnown: boolean
+  firstKnownAt: number | null
+  topTracks: MemoryTrackStat[]
+  topArtists: MemoryArtistStat[]
+  timeline: MemoryTimelinePoint[]
+  yearAgo: MemoryYearAgo | null
+  fadedArtists: MemoryFadedArtist[]
+  fadedReliableDays: number
+  fadedInsufficient: boolean
+}
+
+export interface MemoryTrackInsight extends MemoryTrackStat {
+  timeline: { month: string; plays: number; seconds: number }[]
+}
+
+export interface MemorySearchResult {
+  tracks: MemoryTrackStat[]
+  artists: MemoryArtistStat[]
+}
+
+export interface MemoryArtistInsight extends MemoryArtistStat {
+  timeline: { month: string; plays: number; seconds: number }[]
+}
+
+export interface MemoryPlayStart {
+  sessionId: string
+  track: Track
+  startedAt?: number
+}
+
+export interface MemoryPlayProgress {
+  sessionId: string
+  listenedSeconds: number
+  durationSec?: number | null
+}
+
+export interface MemoryPlayEnd {
+  sessionId: string
+  listenedSeconds: number
+  endedAt?: number
+  completed?: boolean
+  durationSec?: number | null
+}
+
+export interface SongCardVariant {
+  id: string
+  track: Track
+  source: 'youtube' | 'soundcloud' | 'yandex' | 'local'
+  versionKind: import('./songCard').SongVersionKind
+  versionLabel: string
+  versionId: string
+  available: boolean
+  preferred: boolean
+  liked: boolean
+  current: boolean
+  note?: string
+}
+
+export interface SongCardStats {
+  plays: number
+  seconds: number
+  secondsKnown: boolean
+  legacyPlays: number
+  likes: number
+  firstPlayedAt: number
+  lastPlayedAt: number
+}
+
+export interface SongCardData {
+  songId: string
+  title: string
+  artist: string
+  versionKind: import('./songCard').SongVersionKind
+  versionLabel: string
+  sharedStats: boolean
+  preferredTrackId: string | null
+  preferredVersionId: string | null
+  stats: SongCardStats
+  variants: SongCardVariant[]
+  suggestion: SongCardVariant | null
+}
 export interface UndertowApi {
   home(): Promise<Section[]>
   topChart(scope?: ChartScope, force?: boolean): Promise<TopChart>
@@ -554,12 +794,21 @@ export interface UndertowApi {
   playlistReorder(id: string, from: number, to: number): Promise<Playlist | null>
   playlistsImport(): Promise<{ created: number; skipped: number; titles: string[] }>
   playlistsExport(): Promise<string | null>
-  flowMore(): Promise<Track[]>
+  flowSound(id: string, sound: import('./flowSound').FlowSound): Promise<void>
+  flowTune(tuning: import('./flowSettings').FlowSettings, reset: boolean, mode?: FlowMode): Promise<void>
+  flowRecover(ids: string[]): Promise<{ ids: string[]; extra?: Track }>
+  flowOrder(ids: string[]): Promise<string[]>
+  flowMore(): Promise<FlowMoreResult>
   flowInfo(): Promise<FlowInfo>
   flowRoute(trackId: string): Promise<FlowRoute | null>
   /** id треков, которые выдало текущее «Течение» — для пометок в очереди. */
   flowRouteIds(): Promise<string[]>
-  flowFeedback(action: 'more' | 'less' | 'skipArtist', track: Track): Promise<{ tracks: Track[] }>
+  flowFeedback(
+    action: FlowFeedbackAction,
+    track: Track,
+    playedSeconds?: number,
+    reason?: FlowSkipReason
+  ): Promise<{ tracks: Track[] }>
   flowListen(action: 'completed' | 'skipped' | 'partial', track: Track, playedSeconds: number): Promise<void>
   flowLast(): Promise<LastFlowInfo>
   /** F2-2: локальный отчёт о потоке за последние N дней. */
@@ -577,6 +826,12 @@ export interface UndertowApi {
   /** Идея 10: ручная настройка вкуса — список артистов и правка оценки. */
   flowTasteList(): Promise<TasteArtist[]>
   flowTasteSet(name: string, value: number | 'block' | 'reset'): Promise<TasteArtist[]>
+  /** Идея 3: сохранённые станции «Течения». */
+  flowStations(): Promise<FlowStation[]>
+  flowStationSave(name: string, options: FlowOptions): Promise<FlowStation[]>
+  flowStationRemove(id: string): Promise<FlowStation[]>
+  /** Спринт 2: положительный сигнал (лайк/плейлист/офлайн/повтор). */
+  flowSignal(kind: 'like' | 'playlist' | 'offline' | 'replay', track: Track): Promise<void>
   /** Идея 4: история текущего/прошлого потока для «Реки сессии». */
   flowTimeline(limit?: number): Promise<FlowTimelineItem[]>
   /** Идея 9: данные карты музыки. */
@@ -590,8 +845,27 @@ export interface UndertowApi {
   like(track: Track, liked: boolean): Promise<LikeResult>
   addHistory(track: Track): Promise<void>
   clearHistory(): Promise<void>
+  memorySummary(period: MemoryPeriod): Promise<MemorySummary>
+  memorySearch(query: string): Promise<MemorySearchResult>
+  memoryTrack(trackId: string): Promise<MemoryTrackInsight | null>
+  memoryArtist(name: string): Promise<MemoryArtistInsight | null>
+  songUnavailable(id: string): Promise<void>
+  songCard(track: Track): Promise<SongCardData>
+  songCardFind(track: Track): Promise<SongCardData>
+  songCardPreferred(track: Track, preferred: Track | null): Promise<SongCardData>
+  songCardShared(track: Track, shared: boolean): Promise<SongCardData>
+  songCardAttachLocal(track: Track): Promise<SongCardData>
+  defaultOutput(): Promise<DefaultOutputInfo>
+  onDefaultOutput(cb: (info: DefaultOutputInfo) => void): () => void
+  onMemoryFlush(cb: () => void): () => void
+  memoryFlushed(): void
+  memoryStart(event: MemoryPlayStart): Promise<void>
+  memoryProgress(event: MemoryPlayProgress): Promise<void>
+  memoryEnd(event: MemoryPlayEnd): Promise<void>
   importYandexLikes(): Promise<ImportResult>
   importYandexToYoutube(limit?: number): Promise<YoutubeImportResult>
+  cancelImportYoutube(): Promise<void>
+  onImportProgress(cb: (progress: YoutubeImportProgress) => void): () => void
   versions(track: Track): Promise<TrackVersion[]>
   releases(force?: boolean): Promise<{ items: ReleaseItem[]; updatedAt: number; artists: number }>
   fallbackList(track: Track): Promise<{ pinned: boolean; items: FallbackCandidate[] }>
@@ -604,7 +878,7 @@ export interface UndertowApi {
   searchMore(query: string, offset: number, limit?: number): Promise<Track[]>
   /** Ссылка YouTube / YouTube Music из буфера: трек, плейлист, альбом или артист. */
   resolveLink(url: string): Promise<LinkTarget>
-  resolve(trackId: string, fresh?: boolean, meta?: Track): Promise<ResolvedStream>
+  resolve(trackId: string, fresh?: boolean, meta?: Track, manual?: boolean): Promise<ResolvedStream>
   /**
    * Только dev-сборки. В проде методы есть (контракт preload), но отклоняются
    * понятной ошибкой, не обращаясь к незарегистрированному каналу (MC-22).

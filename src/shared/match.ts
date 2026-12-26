@@ -102,8 +102,8 @@ export function levenshtein(a: string, b: string): number {
   const key = `${a}\u0000${b}`
   const cached = lru.get(key)
   if (cached !== undefined) return cached
-  const prev: number[] = new Array<number>(b.length + 1)
-  const curr: number[] = new Array<number>(b.length + 1)
+  const prev: number[] = Array.from({ length: b.length + 1 }, () => 0)
+  const curr: number[] = Array.from({ length: b.length + 1 }, () => 0)
   for (let j = 0; j <= b.length; j++) prev[j] = j
   for (let i = 1; i <= a.length; i++) {
     curr[0] = i

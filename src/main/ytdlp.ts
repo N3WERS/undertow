@@ -7,6 +7,7 @@
  * A-08: одновременно работает не больше MAX_PROCESSES процессов, а очередь
  * сортируется по приоритету — пользовательский резолв не стоит за прогревом.
  */
+import { MAX_OFFLINE_BYTES, OfflineLimitError, checkOfflineSize } from './offlineLimit'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join, delimiter } from 'node:path'
@@ -471,6 +472,8 @@ export interface YtdlpCandidate {
   abr: number | null
   formatId: string
   acodec: string
+  asr?: number | null
+  channels?: number | null
 }
 
 interface RawFormat {
@@ -481,6 +484,8 @@ interface RawFormat {
   format_id?: string
   acodec?: string
   vcodec?: string
+  asr?: number | null
+  audio_channels?: number | null
   protocol?: string
   format_note?: string
 }
@@ -541,7 +546,9 @@ export async function ytFormats(
     ext: (f.ext || 'm4a').toLowerCase(),
     abr: typeof f.abr === 'number' ? f.abr : typeof f.tbr === 'number' ? f.tbr : null,
     formatId: String(f.format_id ?? ''),
-    acodec: String(f.acodec ?? '')
+    acodec: String(f.acodec ?? ''),
+    asr: typeof f.asr === 'number' ? f.asr : null,
+    channels: typeof f.audio_channels === 'number' ? f.audio_channels : null
   }))
 }
 
@@ -602,6 +609,9 @@ export interface YtdlpSearchResolve {
   ext: string
   abr: number | null
   url: string
+  acodec?: string
+  asr?: number | null
+  channels?: number | null
 }
 
 /**
@@ -619,7 +629,7 @@ export async function ytSearchResolve(
   signal?: AbortSignal,
   priority = PRIORITY_USER
 ): Promise<YtdlpSearchResolve | null> {
-  const fmt = '%(id)s\t%(title)s\t%(duration)s\t%(uploader)s\t%(ext)s\t%(abr)s\t%(url)s'
+  const fmt = '%(id)s\t%(title)s\t%(duration)s\t%(uploader)s\t%(ext)s\t%(abr)s\t%(url)s\t%(acodec)s\t%(asr)s\t%(audio_channels)s'
   const out = await run(
     [
       '--no-warnings',
@@ -640,7 +650,7 @@ export async function ytSearchResolve(
     .find((l) => l.split('\t').length >= 7 && /^https?:/.test(l.split('\t')[6] ?? ''))
   if (!line) return null
 
-  const [videoId, title, duration, uploader, ext, abr, url] = line.split('\t')
+  const [videoId, title, duration, uploader, ext, abr, url, acodec, asr, channels] = line.split('\t')
   if (!videoId || !url) return null
 
   return {
@@ -650,7 +660,10 @@ export async function ytSearchResolve(
     duration: duration && duration !== 'NA' ? Number(duration) : null,
     ext,
     abr: abr && abr !== 'NA' ? Number(abr) : null,
-    url
+    url,
+    acodec: acodec && acodec !== 'NA' ? acodec : undefined,
+    asr: asr && asr !== 'NA' ? Number(asr) : null,
+    channels: channels && channels !== 'NA' ? Number(channels) : null
   }
 }
 
@@ -685,6 +698,10 @@ export async function ytDownload(
     '--no-warnings',
     '--force-ipv4',
     '--newline',
+    '--max-filesize',
+    String(MAX_OFFLINE_BYTES),
+    '--progress-template',
+    'download:undertow-bytes=%(progress.downloaded_bytes)s [download] %(progress._percent_str)s',
     '--no-part',
     '--no-playlist',
     '--force-overwrites',
@@ -736,8 +753,17 @@ export async function ytDownload(
       }
       signal?.addEventListener('abort', onAbort, { once: true })
 
+      let partial = ''
       child.stdout?.on('data', (d) => {
-        const text = d.toString()
+        const text = partial + d.toString()
+        partial = text.slice(text.lastIndexOf('\n') + 1).slice(-200)
+        for (const match of text.matchAll(/undertow-bytes=(\d+)\s/g)) {
+          if (Number(match[1]) > MAX_OFFLINE_BYTES) {
+            killTree(child)
+            done(() => reject(new OfflineLimitError()))
+            return
+          }
+        }
         const m = /\[download\]\s+([\d.]+)%/.exec(text)
         if (m) {
           const pct = Math.round(Number(m[1]))
@@ -776,6 +802,7 @@ export async function ytDownload(
       size = s.size
     }
   }
+  checkOfflineSize(size)
   if (!best || size < 20_000) {
     await Promise.all(files.map((f) => rm(path.join(dir, f), { force: true }).catch(() => undefined)))
     throw new ProviderError(ErrorCodes.YTDLP, 'yt-dlp скачал пустой файл')

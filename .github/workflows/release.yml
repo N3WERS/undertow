@@ -64,8 +64,28 @@ jobs:
       - name: Установить зависимости
         run: npm ci
 
+      # Лог прогона сохраняется и при падении превращается в аннотации:
+      # без этого в публичном репозитории причина красного job'а не видна
+      # (логи скачиваются только с токеном), и приходится угадывать.
       - name: Проверить типы, линт и тесты
-        run: npm run check
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'check.log'
+          npm run check *>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            $lines = @(Get-Content $log)
+            # Первый упавший тест + следующие за ним строки: там сообщение
+            # ассерта и стек, по которым видно, что именно сломалось.
+            $hit = $lines | Select-String -Pattern '^not ok|error TS[0-9]|^✖ failing' | Select-Object -First 1
+            if ($hit) {
+              $from = [Math]::Max(0, $hit.LineNumber - 1)
+              $to = [Math]::Min($lines.Count - 1, $from + 30)
+              $lines[$from..$to] | ForEach-Object { Write-Host "::error::$_" }
+            } else {
+              $lines | Select-Object -Last 25 | ForEach-Object { Write-Host "::error::$_" }
+            }
+            exit 1
+          }
 
       # F09: манифест бинарей обхода DPI пересобирается из актуальных файлов и
       # сверяется с закреплёнными SHA-256 сторонних бинарей (scripts/zapret-pinned.json).

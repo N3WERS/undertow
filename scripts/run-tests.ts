@@ -15,6 +15,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { registerHooks } from 'node:module'
 
@@ -24,6 +25,10 @@ import { registerHooks } from 'node:module'
 //  2. `import { app } from 'electron'` в чистом node не связывается как ESM
 //     (пакет CommonJS), поэтому подменяем его на безопасную заглушку: тестам
 //     нужна только чистая логика, без реального Electron.
+const sandbox = fs.mkdtempSync(path.join(tmpdir(), 'undertow-tests-'))
+process.env.TEMP = sandbox
+process.on('exit', () => fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 3 }))
+
 const ELECTRON_STUB = [
   'const noop = () => undefined;',
   // userData во временном каталоге: модули логирования/JSON при записи дёргают

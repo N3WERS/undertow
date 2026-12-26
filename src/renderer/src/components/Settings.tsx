@@ -1,16 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import type { DpiStatus, ProviderState, UpdateState } from '../../../shared/types'
+import type { AudioInfo, DpiStatus, ProviderState, UpdateState } from '../../../shared/types'
+import SoundPanel from './SoundPanel'
+import type { OutputDeviceInfo, SoundSettings } from '../audio/sound'
 import FlowReportPanel from './FlowReportPanel'
 import TastePanel from './TastePanel'
 import DjPanel, { type DjIntensity } from './DjPanel'
 import { APP_AUTHOR, APP_VERSION } from '../version'
-import {
-  bandLabel,
-  EQ_BANDS,
-  EQ_PRESETS,
-  presetFor,
-  type EqSettings
-} from '../audio/eq'
 
 interface Props {
   state: ProviderState | null
@@ -20,17 +15,27 @@ interface Props {
   onCrossfade: (v: number) => void
   normalize: boolean
   onNormalize: (v: boolean) => void
+  wave: number
+  onWave: (v:number)=>void
   ambient: boolean
   onAmbient: (v: boolean) => void
+  motionEnabled: boolean
+  onMotionEnabled: (v: boolean) => void
   dj: boolean
   djIntensity: DjIntensity
   onDj: (v: boolean) => void
   onDjIntensity: (v: DjIntensity) => void
-  eq: EqSettings
-  onEq: (v: EqSettings) => void
+  sound: SoundSettings
+  onSound: (v: SoundSettings) => void
+  devices: OutputDeviceInfo[]
+  outputDeviceId: string
+  onOutputDevice: (id: string) => void
+  deviceSupported: boolean
+  audioInfo: AudioInfo | null
+  defaultOutput: { id: string; name: string }
   dpi: DpiStatus | null
   onDpi: (s: DpiStatus) => void
-  focus?: 'dpi' | 'updates' | null
+  focus?: 'dpi' | 'updates' | 'sound' | null
   onFocusDone?: () => void
 }
 
@@ -42,14 +47,22 @@ export default function Settings({
   onCrossfade,
   normalize,
   onNormalize,
-  ambient,
+  wave,onWave,ambient,
   onAmbient,
+  motionEnabled,
+  onMotionEnabled,
   dj,
   djIntensity,
   onDj,
   onDjIntensity,
-  eq,
-  onEq,
+  sound,
+  onSound,
+  devices,
+  outputDeviceId,
+  onOutputDevice,
+  deviceSupported,
+  audioInfo,
+  defaultOutput,
   dpi,
   onDpi,
   focus,
@@ -70,13 +83,6 @@ export default function Settings({
   })
   const [presenceBusy, setPresenceBusy] = useState(false)
   const yn = state?.yandex
-  const eqPreset = presetFor(eq.gains)
-
-  const setBand = (i: number, value: number) => {
-    const gains = [...eq.gains]
-    gains[i] = value
-    onEq({ ...eq, enabled: true, gains })
-  }
 
   useEffect(() => {
     let alive = true
@@ -115,9 +121,9 @@ export default function Settings({
 
   // плашка в заголовке ведёт не просто в настройки, а прямо к нужному блоку
   useEffect(() => {
-    if (focus !== 'dpi' && focus !== 'updates') return
+    if (!focus) return
     const scroller = scrollRef.current
-    const target = focus === 'dpi' ? dpiRef.current : updatesRef.current
+    const target = focus === 'sound' ? document.querySelector('.sound-panel') : focus === 'dpi' ? dpiRef.current : updatesRef.current
     if (!scroller || !target) return
     const top =
       scroller.scrollTop + target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12
@@ -210,7 +216,7 @@ export default function Settings({
   const dpiCanToggle = Boolean(dpi?.supported) && Boolean(dpi?.available || dpi?.running) && !dpiBusy
 
   return (
-    <div className="scroll" ref={scrollRef}>
+    <div className="scroll settings-page" ref={scrollRef}>
       <div className="page-head">
         <div>
           <h1>Настройки</h1>
@@ -218,7 +224,38 @@ export default function Settings({
         </div>
       </div>
 
-      <section className="panel surface-hero surface-deep">
+      <section className="panel ui-surface ui-surface--panel settings-motion-panel">
+        <div className="panel-head">
+          <div>
+            <h2>Движение и эффекты</h2>
+            <p>Плавные переходы, вода, свет и анимации. При выключении интерфейс остаётся спокойным и экономит ресурсы.</p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={motionEnabled}
+            aria-label="Движение и эффекты"
+            className={`motion-switch ui-switch${motionEnabled ? ' on' : ''}`}
+            onClick={() => onMotionEnabled(!motionEnabled)}
+          >
+            <span />
+          </button>
+        </div>
+        <label className="check">
+          <input type="checkbox" checked={ambient} onChange={(e) => onAmbient(e.target.checked)} />
+          <span className="ui-switch" aria-hidden="true"><span /></span>
+          <span className="check-copy">
+            <b>Подсветка от обложки</b>
+            <em>Плеер и «Течение» мягко окрашиваются в цвета текущей обложки. Можно выключить.</em>
+          </span>
+        </label>
+        <label className="wave-range">Свет волны
+          <input type="range" min="0" max="100" value={wave} onChange={e=>onWave(Number(e.target.value))}/>
+          <output>{wave}%</output>
+        </label>
+      </section>
+
+      <section className="panel ui-surface ui-surface--panel">
         <div className="panel-head">
           <div>
             <h2>Яндекс.Музыка</h2>
@@ -227,20 +264,20 @@ export default function Settings({
               тридцатисекундные обрывки, поэтому такой Яндекс автоматически отключается и всё играет через YouTube.
             </p>
           </div>
-          <span className={`pill ${yn?.active ? 'ok' : 'off'}`}>
+          <span className={`pill ui-badge ${yn?.active ? 'ok' : 'off'}`}>
             {yn?.active ? 'основной' : yn?.hasToken ? 'выключен' : 'не подключён'}
           </span>
         </div>
 
         <form
-          className="token-row"
+          className="token-row ui-form-row"
           onSubmit={(e) => {
             e.preventDefault()
             if (!busy) void run('save')
           }}
         >
           <input
-            className="token-input"
+            className="token-input ui-field ui-field--input"
             type="password"
             value={token}
             onChange={(e) => setToken(e.target.value)}
@@ -248,12 +285,12 @@ export default function Settings({
             spellCheck={false}
             autoComplete="off"
           />
-          <button className="play-btn" type="submit" disabled={!token.trim() || busy !== null}>
+          <button className="play-btn ui-action ui-action--primary" type="submit" disabled={!token.trim() || busy !== null}>
             {busy === 'save' ? <span className="spinner" /> : null}
             Проверить и подключить
           </button>
           {yn?.hasToken && (
-            <button className="play-btn ghost" type="button" disabled={busy !== null} onClick={() => void run('clear')}>
+            <button className="play-btn ui-action ui-action--secondary ghost" type="button" disabled={busy !== null} onClick={() => void run('clear')}>
               Отключить
             </button>
           )}
@@ -302,7 +339,7 @@ export default function Settings({
         </div>
       </section>
 
-      <section className="panel surface-hero surface-deep">
+      <section className="panel ui-surface ui-surface--panel">
         <div className="panel-head">
           <div>
             <h2>Звук</h2>
@@ -311,18 +348,18 @@ export default function Settings({
               Поток идёт через локальный прокси — иначе браузерный движок не пропускает чужое аудио в обработку.
             </p>
           </div>
-          <span className="pill ok">включено</span>
+          <span className="pill ui-badge ok">включено</span>
         </div>
 
-        <div className="field">
+        <div className="crossfade-field">
           <label htmlFor="xfade" className="range-label">
             <span>Переход между треками</span>
-            <b>{crossfade === 0 ? 'gapless' : `${crossfade} с`}</b>
+            <b>{crossfade === 0 ? 'Без паузы' : `${crossfade} с`}</b>
           </label>
           <input
             id="xfade"
             type="range"
-            className="range-input"
+            className="range-input ui-slider"
             min={0}
             max={15}
             step={1}
@@ -337,7 +374,7 @@ export default function Settings({
 
         <label className="check">
           <input type="checkbox" checked={normalize} onChange={(e) => onNormalize(e.target.checked)} />
-          <span className="check-box" aria-hidden="true" />
+          <span className="ui-switch" aria-hidden="true"><span /></span>
           <span className="check-copy">
             <b>Выравнивать громкость</b>
             <em>
@@ -346,102 +383,32 @@ export default function Settings({
             </em>
           </span>
         </label>
-
-        <label className="check">
-          <input type="checkbox" checked={ambient} onChange={(e) => onAmbient(e.target.checked)} />
-          <span className="check-box" aria-hidden="true" />
-          <span className="check-copy">
-            <b>Подсветка от обложки</b>
-            <em>Плеер и «Течение» мягко окрашиваются в цвета текущей обложки. Можно выключить.</em>
-          </span>
-        </label>
-
-        <DjPanel
-          enabled={dj}
-          intensity={djIntensity}
-          onEnabled={onDj}
-          onIntensity={onDjIntensity}
-        />
-
-        <div className={`eq-block${eq.enabled ? '' : ' off'}`}>
-          <div className="eq-head">
-            <label className="check eq-switch">
-              <input
-                type="checkbox"
-                checked={eq.enabled}
-                onChange={(e) => onEq({ ...eq, enabled: e.target.checked })}
-              />
-              <span className="check-box" aria-hidden="true" />
-              <span className="check-copy">
-                <b>Эквалайзер</b>
-                <em>10 полос · {eqPreset?.label ?? 'Свой'}</em>
-              </span>
-            </label>
-            <button
-              className="eq-reset"
-              type="button"
-              onClick={() => onEq({ ...eq, preamp: 0, gains: EQ_BANDS.map(() => 0) })}
-            >
-              Сбросить
-            </button>
-          </div>
-
-          <div className="eq-presets" role="group" aria-label="Пресеты эквалайзера">
-            {EQ_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                className={`eq-preset${eqPreset?.id === preset.id ? ' on' : ''}`}
-                onClick={() => onEq({ ...eq, enabled: true, gains: [...preset.gains] })}
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="eq-bands">
-            {EQ_BANDS.map((hz, i) => (
-              <label className="eq-band" key={hz}>
-                <span className="eq-gain">{eq.gains[i] > 0 ? `+${eq.gains[i]}` : eq.gains[i]}</span>
-                <input
-                  type="range"
-                  min={-12}
-                  max={12}
-                  step={1}
-                  value={eq.gains[i]}
-                  aria-label={`${hz} Гц`}
-                  onChange={(e) => setBand(i, Number(e.target.value))}
-                />
-                <span className="eq-hz">{bandLabel(hz)}</span>
-              </label>
-            ))}
-          </div>
-
-          <div className="eq-preamp">
-            <label htmlFor="eq-preamp">Preamp</label>
-            <input
-              id="eq-preamp"
-              type="range"
-              min={-12}
-              max={0}
-              step={1}
-              value={eq.preamp}
-              onChange={(e) => onEq({ ...eq, enabled: true, preamp: Number(e.target.value) })}
-            />
-            <b>{eq.preamp > 0 ? `+${eq.preamp}` : eq.preamp} дБ</b>
-          </div>
-          <p className="eq-note">
-            Запас по громкости перед фильтрами. Если после подъёма баса слышны искажения — опусти preamp на 2–4 дБ.
-          </p>
-        </div>
       </section>
+
+      <DjPanel
+        enabled={dj}
+        intensity={djIntensity}
+        onEnabled={onDj}
+        onIntensity={onDjIntensity}
+      />
+
+      <SoundPanel
+        sound={sound}
+        onSound={onSound}
+        devices={devices}
+        outputDeviceId={outputDeviceId}
+        onOutputDevice={onOutputDevice}
+        deviceSupported={deviceSupported}
+        audioInfo={audioInfo}
+        defaultOutput={defaultOutput}
+      />
 
       {/* F2-2/F2-6: локальный недельный отчёт «Течения» — сразу после звука. */}
       <FlowReportPanel />
 
       <TastePanel onToast={onToast} />
 
-      <section id="settings-updates" ref={updatesRef} className="panel surface-hero surface-deep">
+      <section id="settings-updates" ref={updatesRef} className="panel ui-surface ui-surface--panel">
         <div className="panel-head">
           <div>
             <h2>Обновления</h2>
@@ -451,7 +418,7 @@ export default function Settings({
             </p>
           </div>
           <span
-            className={`pill ${
+            className={`pill ui-badge ${
               update?.status === 'available' || update?.status === 'downloaded'
                 ? 'ok'
                 : update?.status === 'error'
@@ -508,7 +475,7 @@ export default function Settings({
         <div className="panel-foot">
           {update?.status === 'available' ? (
             <button
-              className="play-btn"
+              className="play-btn ui-action ui-action--primary"
               type="button"
               onClick={() => {
                 void window.undertow.updateDownload().then(setUpdate)
@@ -518,7 +485,7 @@ export default function Settings({
             </button>
           ) : update?.status === 'downloaded' ? (
             <button
-              className="play-btn"
+              className="play-btn ui-action ui-action--primary"
               type="button"
               onClick={() => void window.undertow.updateInstall()}
             >
@@ -545,7 +512,7 @@ export default function Settings({
         </div>
       </section>
 
-      <section id="settings-dpi" ref={dpiRef} className="panel surface-hero surface-deep">
+      <section id="settings-dpi" ref={dpiRef} className="panel ui-surface ui-surface--panel">
         <div className="panel-head">
           <div>
             <h2>Обход блокировок</h2>
@@ -555,7 +522,7 @@ export default function Settings({
               Остальной трафик не трогается. Переключение идёт через службу, без UAC.
             </p>
           </div>
-          <span className={`pill ${dpi?.state === 'on' ? 'ok' : 'off'}`}>{dpiLabel}</span>
+          <span className={`pill ui-badge ${dpi?.state === 'on' ? 'ok' : 'off'}`}>{dpiLabel}</span>
         </div>
 
         <label className="check">
@@ -565,7 +532,7 @@ export default function Settings({
             disabled={!dpiCanToggle}
             onChange={(e) => void toggleDpi(e.target.checked)}
           />
-          <span className="check-box" aria-hidden="true" />
+          <span className="ui-switch" aria-hidden="true"><span /></span>
           <span className="check-copy">
             <b>Обход DPI для YouTube</b>
             <em>
@@ -607,7 +574,7 @@ export default function Settings({
         </div>
       </section>
 
-      <section className="panel surface-hero surface-deep">
+      <section className="panel ui-surface ui-surface--panel">
         <div className="panel-head">
           <div>
             <h2>Система</h2>
@@ -616,7 +583,7 @@ export default function Settings({
               из меню Пуск и панели задач.
             </p>
           </div>
-          <span className={`pill ${startup ? 'ok' : 'off'}`}>{startup ? 'включено' : 'выключено'}</span>
+          <span className={`pill ui-badge ${startup ? 'ok' : 'off'}`}>{startup ? 'включено' : 'выключено'}</span>
         </div>
         <label className="check">
           <input
@@ -633,7 +600,7 @@ export default function Settings({
                 .catch((e: unknown) => onToast(e instanceof Error ? e.message : String(e), 'error'))
             }}
           />
-          <span className="check-box" aria-hidden="true" />
+          <span className="ui-switch" aria-hidden="true"><span /></span>
           <span className="check-copy">
             <b>Запускать вместе с Windows</b>
             <em>Приложение стартует свёрнутым в трей, без окна поверх рабочего стола.</em>
@@ -664,7 +631,7 @@ export default function Settings({
                   .finally(() => setPresenceBusy(false))
               }}
             />
-            <span className="check-box" aria-hidden="true" />
+            <span className="ui-switch" aria-hidden="true"><span /></span>
             <span className="check-copy">
               <b>Discord Rich Presence</b>
               <em>Показывать текущий трек в профиле Discord. Client ID уже встроен в приложение.</em>
@@ -684,7 +651,7 @@ export default function Settings({
         </div>
       </section>
 
-      <section className="panel surface-hero surface-deep">
+      <section className="panel ui-surface ui-surface--panel">
         <div className="panel-head">
           <div>
             <h2>Диагностика</h2>
@@ -707,13 +674,13 @@ export default function Settings({
         </div>
       </section>
 
-      <section className="panel surface-hero surface-deep">
+      <section className="panel ui-surface ui-surface--panel">
         <div className="panel-head">
           <div>
             <h2>YouTube</h2>
             <p>Работает всегда и без аккаунта. Если Яндекс активен — добирает то, чего в нём нет.</p>
           </div>
-          <span className={`pill ${state?.youtube.ready ? 'ok' : 'off'}`}>
+          <span className={`pill ui-badge ${state?.youtube.ready ? 'ok' : 'off'}`}>
             {state?.youtube.ready ? 'готов' : 'yt-dlp не найден'}
           </span>
         </div>

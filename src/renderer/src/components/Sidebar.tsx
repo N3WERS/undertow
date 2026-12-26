@@ -1,21 +1,12 @@
-import {
-  IconDownload,
-  IconExpand,
-  IconHome,
-  IconLibrary,
-  IconList,
-  IconSearch,
-  IconSettings,
-  IconShrink,
-  IconSpark,
-  IconWave
-} from './Icons'
-import type { ProviderState } from '../../../shared/types'
+import { useLayoutEffect, useRef } from 'react'
+import { IconSearch, IconSettings } from './Icons'
+import { BrandMark } from './Brand'
 
 export type View =
   | 'home'
   | 'releases'
   | 'flow'
+  | 'memory'
   | 'river'
   | 'map'
   | 'search'
@@ -24,99 +15,36 @@ export type View =
   | 'playlists'
   | 'settings'
 
-interface Props {
-  view: View
-  onChange: (v: View) => void
-  state: ProviderState | null
-  /** Панель свёрнута в узкий рейл. */
-  collapsed?: boolean
-  onToggle?: () => void
-}
 
-type Item = { id: View; label: string; icon: typeof IconHome }
+const pages = { home:'Главная', releases:'Новинки', flow:'Течение', memory:'Память', library:'Библиотека', playlists:'Плейлисты' } as const
 
-export default function Sidebar({ view, onChange, state, collapsed, onToggle }: Props) {
-  const yn = state?.yandex
-  const listen: Item[] = [
-    { id: 'home', label: 'Главная', icon: IconHome },
-    { id: 'releases', label: 'Новинки', icon: IconSpark },
-    { id: 'flow', label: 'Течение', icon: IconWave },
-    { id: 'search', label: 'Поиск', icon: IconSearch }
-  ]
-  const collection: Item[] = [
-    { id: 'library', label: 'Библиотека', icon: IconLibrary },
-    { id: 'saved', label: 'Сохранённые', icon: IconDownload },
-    { id: 'playlists', label: 'Плейлисты', icon: IconList }
-  ]
-  const settings: Item = { id: 'settings', label: 'Настройки', icon: IconSettings }
-  const primary = state?.primary === 'yandex' ? 'Яндекс' : 'YouTube'
-  const account = yn?.login?.trim() || null
-
-  const row = ({ id, label, icon: Icon }: Item) => (
-    <button
-      key={id}
-      className={`nav-item${view === id ? ' active' : ''}`}
-      onClick={() => onChange(id)}
-      title={label}
-      aria-label={label}
-      aria-current={view === id ? 'page' : undefined}
-    >
-      <span className="nav-icon">
-        <Icon />
-      </span>
-      <span>{label}</span>
+export default function Navigation({view, onChange}: {view:View; onChange:(v:View)=>void}) {
+  const ref = useRef<HTMLElement>(null)
+  const active = view === 'saved' ? 'library' : view
+  useLayoutEffect(() => {
+    const nav = ref.current!
+    const measure = () => {
+      const current = nav.querySelector<HTMLElement>('[aria-current]')
+      nav.style.setProperty('--line-x', current ? current.offsetLeft + current.offsetWidth * .225 + 'px' : '0px')
+      nav.style.setProperty('--line-w', current ? current.offsetWidth * .55 + 'px' : '0px')
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(nav)
+    for (const child of nav.children) observer.observe(child)
+    measure()
+    return () => observer.disconnect()
+  }, [active])
+  return <>
+    <button className="crest" onClick={()=>onChange('home')} aria-label="Undertow · Главная">
+      <BrandMark size={32}/><span className="brand-name">Undertow</span>
     </button>
-  )
-
-  return (
-    <aside className="sidebar">
-      <div className="sidebar-glow" aria-hidden="true" />
-      <nav className="nav">
-        <div className="nav-label">Слушать</div>
-        {listen.map(row)}
-        <div className="nav-label nav-label-gap">Коллекция</div>
-        {collection.map(row)}
-      </nav>
-
-      <div className="sidebar-bottom">
-        <button
-          className="sidebar-toggle"
-          onClick={onToggle}
-          title={collapsed ? 'Развернуть панель' : 'Свернуть панель'}
-          aria-label={collapsed ? 'Развернуть панель' : 'Свернуть панель'}
-          aria-expanded={!collapsed}
-        >
-          <span className="nav-icon">{collapsed ? <IconExpand /> : <IconShrink />}</span>
-          <span>{collapsed ? 'Развернуть' : 'Свернуть'}</span>
-        </button>
-        {row(settings)}
-        <div className="sidebar-foot surface-hero surface-deep">
-          <div className="foot-title">Источники</div>
-          <div className="row">
-            <span className="foot-name">
-              <i className={`status-dot${state?.primary === 'yandex' ? ' on' : ''}`} />
-              Основной
-            </span>
-            <b>{primary}</b>
-          </div>
-          <div className="row">
-            <span className="foot-name">
-              <i className={`status-dot${yn?.active ? ' on' : ''}`} />
-              Яндекс
-            </span>
-            <b className="account-name" title={account ?? undefined}>
-              {!yn?.hasToken ? 'нет токена' : (account ?? 'подключён')}
-            </b>
-          </div>
-          <div className="row">
-            <span className="foot-name">
-              <i className={`status-dot${state?.youtube.ytdlp ? ' on' : ''}`} />
-              yt-dlp
-            </span>
-            <b>{state?.youtube.ytdlp ?? '—'}</b>
-          </div>
-        </div>
-      </div>
-    </aside>
-  )
+    <nav ref={ref} className="routes" aria-label="Разделы">
+      {(Object.keys(pages) as (keyof typeof pages)[]).map(id =>
+        <button key={id} data-route={id} aria-current={active===id?'page':undefined} onClick={()=>onChange(id)}>{pages[id]}</button>)}
+    </nav>
+    <div className="utilities">
+      <button data-route="search" title="Поиск" aria-label="Поиск" aria-current={active==='search'?'page':undefined} onClick={()=>onChange('search')}><IconSearch/></button>
+      <button data-route="settings" title="Настройки" aria-label="Настройки" aria-current={active==='settings'?'page':undefined} onClick={()=>onChange('settings')}><IconSettings/></button>
+    </div>
+  </>
 }

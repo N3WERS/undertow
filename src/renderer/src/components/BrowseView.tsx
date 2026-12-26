@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { BrowsePage, Track } from '../../../shared/types'
 import TrackList from './TrackList'
+import CoverImage from './CoverImage'
 import { IconBookmark, IconDownload, IconPlay, IconRadio, IconWave } from './Icons'
 import { enqueueDownloads } from '../downloads'
 
@@ -12,7 +13,7 @@ interface Props {
   currentId: string | null
   playing: boolean
   likedIds?: Set<string>
-  onPlay: (track: Track, list: Track[]) => void
+  onPlay: (track: Track, list: Track[], source?: 'collection') => void
   onToggle: () => void
   onLike?: (track: Track) => void
   onHover?: (track: Track) => void
@@ -87,7 +88,7 @@ export default function BrowseView({
     void window.undertow
       .genreForArtist(genreArtist, genreYmId)
       .then((items) => {
-        if (alive) setGenre(items)
+        if (alive) setGenre(Array.isArray(items) ? items : [])
       })
       .catch(() => {
         if (alive) setGenre([])
@@ -99,7 +100,7 @@ export default function BrowseView({
 
   const head = (
     <div className="browse-top">
-      <button className="back-btn" onClick={onBack} title="Назад">
+      <button className="back-btn ui-action ui-action--icon ui-action--compact" onClick={onBack} title="Назад">
         ←
       </button>
       <span className="browse-kicker">
@@ -112,8 +113,8 @@ export default function BrowseView({
     return (
       <div className="scroll">
         {head}
-        <div className="browse-head">
-          <div className="skeleton browse-cover" />
+        <div className="browse-head ui-surface ui-surface--panel">
+          <div className="skeleton browse-cover ui-cover" />
           <div style={{ flex: 1 }}>
             <div className="skeleton" style={{ height: 30, width: 260, marginBottom: 12 }} />
             <div className="skeleton" style={{ height: 14, width: 180, marginBottom: 20 }} />
@@ -129,7 +130,7 @@ export default function BrowseView({
     return (
       <div className="scroll">
         {head}
-        <div className="empty">
+        <div className="empty ui-empty">
           <b>Не удалось открыть страницу</b>
           {error ?? 'Пустой ответ'}
         </div>
@@ -143,39 +144,30 @@ export default function BrowseView({
     <div className="scroll">
       {head}
 
-      <div className="browse-head surface-hero surface-deep fade-up">
+      <div className="browse-head ui-surface ui-surface--panel surface-hero surface-deep fade-up">
         {page.coverUrl ? (
           <div className="browse-wash" style={{ backgroundImage: `url(${page.coverUrl})` }} aria-hidden="true" />
         ) : null}
         <div className="browse-scrim" aria-hidden="true" />
-        {page.coverUrl ? (
-          <img className="browse-cover" src={page.coverUrl} alt="" />
-        ) : (
-          <div className="browse-cover" />
-        )}
-        {genre.length ? (
-          <div className="browse-genre">
-            <span className="browse-genre-name">
-              {genre[0].name.charAt(0).toUpperCase() + genre[0].name.slice(1)}
-            </span>
-            {genre.length > 1 ? (
-              <span className="browse-genre-more">
-                {genre[1].name.charAt(0).toUpperCase() + genre[1].name.slice(1)}
-              </span>
-            ) : null}
-          </div>
-        ) : null}
+        <CoverImage className="browse-cover ui-cover" src={page.coverUrl} seed={page.id || page.title} loading="eager" />
         <div className="browse-info">
           <h1 className="browse-title">{page.title}</h1>
-          <p className="browse-sub">{page.subtitle}</p>
-          <div className="browse-actions">
-            <button className="play-btn" disabled={!playable.length} onClick={() => onPlay(playable[0], playable)}>
+          {genre.length > 0 && (
+            <div className="browse-genre">
+              {genre.slice(0, 2).map(({ id, name }) => (
+                <span key={id}>{name.charAt(0).toUpperCase() + name.slice(1)}</span>
+              ))}
+            </div>
+          )}
+          {page.subtitle && <p className="browse-sub">{page.subtitle}</p>}
+          <div className="browse-actions ui-action-row">
+            <button className="play-btn ui-action ui-action--primary" disabled={!playable.length} onClick={() => onPlay(playable[0], playable, 'collection')}>
               <IconPlay width={15} height={15} />
               Слушать всё
             </button>
             {playable.length > 0 ? (
               <button
-                className="ghost-btn"
+                className="ghost-btn ui-action ui-action--secondary"
                 title="Поставить все треки в очередь загрузок"
                 onClick={() => void enqueueDownloads(playable)}
               >
@@ -185,7 +177,7 @@ export default function BrowseView({
             ) : null}
             {onFlow && playable.length > 0 ? (
               <button
-                className="ghost-btn"
+                className="ghost-btn ui-action ui-action--secondary"
                 title="Запустить Течение от этого списка"
                 onClick={() => onFlow(playable, page.title)}
               >
@@ -197,7 +189,7 @@ export default function BrowseView({
                 треки как якоря, поэтому кнопка есть только у сохранённых. */}
             {kind === 'album' && albumSaved && onFlowAlbum && page.tracks.length > 0 ? (
               <button
-                className="ghost-btn flow-from-btn"
+                className="ghost-btn ui-action ui-action--secondary flow-from-btn"
                 title={`Течение из альбома «${page.title}»`}
                 onClick={onFlowAlbum}
               >
@@ -206,14 +198,14 @@ export default function BrowseView({
               </button>
             ) : null}
             {kind === 'artist' && onRadio ? (
-              <button className="ghost-btn radio-btn" onClick={onRadio} disabled={radioLoading}>
+              <button className="ghost-btn ui-action ui-action--secondary radio-btn" onClick={onRadio} disabled={radioLoading}>
                 <IconRadio width={14} height={14} />
                 {radioLoading ? 'собираю…' : 'Радио'}
               </button>
             ) : null}
             {kind === 'album' && onToggleAlbum ? (
               <button
-                className={`ghost-btn save-album-btn${albumSaved ? ' on' : ''}`}
+                className={`ghost-btn ui-action ui-action--secondary save-album-btn${albumSaved ? ' on' : ''}`}
                 onClick={onToggleAlbum}
                 disabled={!page.tracks.length}
                 title={albumSaved ? 'Убрать альбом из библиотеки' : 'Сохранить альбом в библиотеку'}
@@ -239,8 +231,8 @@ export default function BrowseView({
                 key={a.id}
                 onClick={() => onOpenAlbum({ id: a.id, title: a.title, artist: page.title })}
               >
-                <div className="card-img">
-                  {a.coverUrl ? <img src={a.coverUrl} alt="" loading="lazy" /> : null}
+                <div className="card-img ui-cover">
+                  <CoverImage src={a.coverUrl} seed={a.id || a.title} />
                   <span className="card-fade">открыть</span>
                 </div>
                 <div className="card-title">{a.title}</div>
@@ -266,7 +258,7 @@ export default function BrowseView({
                 onClick={() => onOpenArtist?.({ id: a.id, name: a.name })}
               >
                 <div className="artist-card-img">
-                  {a.coverUrl ? <img src={a.coverUrl} alt="" loading="lazy" /> : null}
+                  <CoverImage src={a.coverUrl} seed={a.id || a.name} />
                 </div>
                 <div className="artist-card-name">{a.name}</div>
               </button>
@@ -297,7 +289,7 @@ export default function BrowseView({
             onSimilar={onSimilar}
           />
         ) : (
-          <div className="empty">
+          <div className="empty ui-empty">
             <b>Пусто</b>Ни одного доступного трека.
           </div>
         )}

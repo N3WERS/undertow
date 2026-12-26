@@ -1,0 +1,943 @@
+/* ============================================================================
+ * Undertow — дизайн-система (единый источник правды)
+ * Токены, типографика, базовые правила и переиспользуемые классы .ui-*.
+ * Подключается ПЕРВЫМ в styles.css; профильные файлы только уточняют роли.
+ * ========================================================================== */
+
+@font-face {
+  font-family: 'Onest';
+  src: url('../assets/fonts/onest-cyrillic-wght-normal.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: 'Onest';
+  src: url('../assets/fonts/onest-latin-wght-normal.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  /* Тёмная «Глубина»: два уровня непрозрачных поверхностей */
+  color-scheme: dark;
+  --ut-field-height: 40px;
+  --ut-bg: #030e19;
+  --ut-nav: #061a29;
+  --ut-panel: #081624;
+  --ut-raised: #102839;
+  --ut-raised-2: #213746;
+  --ut-ink: #f4f9ff;
+  --ut-soft: #a5bdce;
+  --ut-aqua: #94f4ff;
+  --ut-cyan: #5af3ff;
+  --ut-blue: #83bcf5;
+  --ut-violet: #b3a1ed;
+  --ut-line: #c5eaff1c;
+  --ut-line-strong: #effaff33;
+  --ut-danger: #ff8a8a;
+  --ut-warning: #f2c879;
+  --ut-success: #86e1d7;
+  --ut-card-shadow: 0 24px 64px rgba(0, 0, 0, .5);
+  --ut-action-bg: rgba(220, 242, 255, .045);
+  --ut-field-bg: rgba(165, 214, 255, .05);
+  --ut-cover-radius: 12px;
+  --ut-row-radius: 10px;
+  --ut-panel-radius: 16px;
+  --ut-control-radius: 12px;
+  --ut-scrim: 0.6;
+
+  /* Шкала отступов 4/8/12/16/20/24/32 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+
+  /* Движение 140–200 мс */
+  --motion-fast: 140ms;
+  --motion: 180ms;
+  --motion-slow: 200ms;
+  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+
+  /* Алиасы унаследованных переменных — профильные файлы используют их же */
+  --bg: var(--ut-bg);
+  --bg-2: var(--ut-nav);
+  --surface: var(--ut-panel);
+  --surface-2: var(--ut-raised);
+  --surface-3: var(--ut-raised-2);
+  --text: var(--ut-ink);
+  --text-dim: #d2dde5;
+  --text-mute: var(--ut-soft);
+  --accent: var(--ut-aqua);
+  --accent-soft: rgba(148, 244, 255, 0.13);
+  --accent-wash: rgba(148, 244, 255, 0.08);
+  --accent-2: var(--ut-blue);
+  --danger: var(--ut-danger);
+  --warning: var(--ut-warning);
+  --success: var(--ut-success);
+  --line: var(--ut-line);
+  --line-strong: var(--ut-line-strong);
+  --radius: 12px;
+  --radius-sm: 10px;
+  --radius-lg: 18px;
+  --titlebar: clamp(56px, 8vh, 72px);
+  --glass: clamp(76px, 9.6vh, 92px);
+  --foot: clamp(8px, 4vh - 20px, 16px);
+  --player: calc(var(--glass) + var(--foot));
+  --gutter: max(clamp(28px,6.25vw - 34.5px,80px),50vw - 800px);
+  --hover: #d6f5ff10;
+  --selected: #76eaff26;
+  
+
+  /* Единая шкала слоёв: поповер плеера → тосты → мини → палитра → модалка. */
+  --z-panel: 45;
+  --z-toast: 60;
+  --z-theater: 70;
+  --z-palette: 160;
+  --z-modal: 200;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--ut-bg);
+  color: var(--ut-ink);
+  font-family: 'Onest', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  letter-spacing: -0.012em;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+body,
+button,
+input,
+select,
+textarea {
+  font-family: 'Onest', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  letter-spacing: -0.012em;
+}
+
+button,
+input,
+select,
+textarea,
+a {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+img {
+  display: block;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  color: var(--ut-ink);
+}
+h1 {
+  font-size: 28px;
+  font-weight: 680;
+  line-height: 1.15;
+  letter-spacing: -0.035em;
+}
+h2 {
+  font-size: 19px;
+  font-weight: 650;
+  line-height: 1.25;
+  letter-spacing: -0.025em;
+}
+h3 {
+  font-size: 14px;
+  font-weight: 620;
+  line-height: 1.35;
+  letter-spacing: -0.012em;
+}
+
+time,
+.track-dur,
+.time,
+.duration,
+.progress-time,
+.tab-count,
+.sound-value,
+.player-progress-tip {
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background: rgba(148, 244, 255, 0.28);
+}
+
+:where(button, a, input, select, textarea, [role='tab'], [tabindex]):focus-visible {
+  outline: 2px solid var(--ut-aqua);
+  outline-offset: 3px;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(165, 183, 200, 0.22);
+  border-radius: 99px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(165, 183, 200, 0.38);
+  background-clip: padding-box;
+}
+
+/* --------------------------------- действия -------------------------------- */
+
+.ui-action.ui-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--ut-control-radius);
+  border: 1px solid var(--ut-line-strong);
+  background: var(--ut-action-bg);
+  color: var(--ut-ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  line-height: 1;
+  white-space: nowrap;
+  box-shadow: none;
+  backdrop-filter: none;
+  transform: none;
+  filter: none;
+  transition:
+    background var(--motion) var(--ease),
+    border-color var(--motion) var(--ease),
+    color var(--motion) var(--ease),
+    transform var(--motion-fast) var(--ease),
+    box-shadow var(--motion) var(--ease);
+}
+.ui-action.ui-action svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.ui-action.ui-action:hover:not(:disabled) {
+  background: rgba(220, 242, 255, 0.085);
+  border-color: rgba(148, 244, 255, 0.28);
+  color: var(--ut-ink);
+  transform: none;
+  filter: none;
+  box-shadow: none;
+}
+.ui-action.ui-action:active:not(:disabled) {
+  transform: scale(0.975);
+}
+.ui-action.ui-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Первичное действие: светлая заливка, тёмный текст/иконка, 48 px */
+.ui-action.ui-action--primary {
+  height: 48px;
+  padding: 0 var(--space-5);
+  border: 0;
+  border-radius: 99px;
+  background: var(--ut-aqua);
+  color: #062032;
+  font-size: 14px;
+  font-weight: 650;
+  box-shadow: 0 5px 18px rgba(0, 0, 0, 0.22);
+}
+.ui-action.ui-action--primary:hover:not(:disabled) {
+  background: #bdffff;
+  color: #05222b;
+  border-color: transparent;
+  box-shadow: 0 7px 22px rgba(148, 244, 255, 0.22);
+  transform: translateY(-1px);
+}
+.ui-action.ui-action--primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+/* Маленькое «слушать всё» в заголовке секции */
+.ui-action.ui-action--section,
+.ui-action.ui-action--primary.ui-action--section {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 var(--space-3);
+  gap: 5px;
+  border: 0;
+  border-radius: 99px;
+  background: var(--ut-aqua);
+  color: #062032;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  box-shadow: none;
+  opacity: 1;
+}
+.ui-action.ui-action--section svg {
+  width: 13px;
+  height: 13px;
+}
+.ui-action.ui-action--section:hover:not(:disabled) {
+  background: #bdffff;
+  color: #05222b;
+  transform: none;
+  box-shadow: none;
+}
+
+/* Вторичное действие 34–36 px */
+.ui-action.ui-action--secondary {
+  height: 40px;
+  border: 1px solid var(--ut-line-strong);
+  border-radius: 99px;
+  background: var(--ut-action-bg);
+  color: var(--ut-ink);
+}
+
+/* Компактное действие 28–30 px для строк и панелей */
+.ui-action.ui-action--compact {
+  height: 36px;
+  padding: 0 11px;
+  gap: 6px;
+  border-radius: 99px;
+  font-size: 13px;
+}
+.ui-action.ui-action--compact:not(.ui-action--primary, .ui-action--danger) {
+  background: var(--ut-action-bg);
+  color: var(--ut-ink);
+}
+
+/* Иконка без подписи */
+.ui-action.ui-action--icon {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ut-soft);
+}
+.ui-action.ui-action--icon:hover:not(:disabled) {
+  background: rgba(220, 242, 255, 0.075);
+  border-color: transparent;
+  color: var(--ut-ink);
+}
+.ui-action.ui-action--icon.on,
+.ui-action.ui-action--icon.open,
+.ui-action.ui-action--icon[aria-pressed='true'] {
+  background: rgba(148, 244, 255, 0.12);
+  border-color: transparent;
+  color: var(--ut-aqua);
+}
+.player-tools .norm-btn.ui-action.ui-action--icon {
+  width: auto;
+  padding: 0 8px;
+}
+.ui-action.ui-action--icon.ui-action--compact {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 50%;
+}
+.ui-action.ui-action--icon svg {
+  width: 17px;
+  height: 17px;
+}
+
+/* Опасное действие — только с подписью */
+.ui-action.ui-action--danger {
+  border-color: rgba(255, 138, 138, 0.34);
+  background: rgba(255, 138, 138, 0.12);
+  color: #ffb1b1;
+}
+.ui-action.ui-action--danger:hover:not(:disabled) {
+  border-color: rgba(255, 138, 138, 0.55);
+  background: rgba(255, 138, 138, 0.2);
+  color: #fff;
+}
+
+/* ------------------------------- поверхности ------------------------------- */
+
+/* Обычные панели — тёмное матовое стекло (как в macOS): чуть темнее базовой
+   панели, полупрозрачный фон с размытием того, что под ним, и тонкий блик по верху. */
+.ui-surface.ui-surface--panel {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+.ui-surface.ui-surface--raised {
+  background: var(--ut-raised);
+  border: 1px solid var(--ut-line-strong);
+  border-radius: var(--ut-panel-radius);
+  box-shadow: var(--ut-card-shadow);
+}
+.ui-surface.ui-surface--flat {
+  background: rgba(220, 242, 255, 0.035);
+  border: 1px solid var(--ut-line);
+  border-radius: 12px;
+  box-shadow: none;
+}
+
+.ui-cover.ui-cover {
+  border-radius: var(--ut-cover-radius);
+  overflow: hidden;
+}
+.ui-cover.ui-cover--tile {
+  background: var(--ut-raised);
+  border: 1px solid var(--ut-line);
+  box-shadow: none;
+  transition: transform var(--motion-slow) var(--ease), box-shadow var(--motion-slow) var(--ease);
+}
+:is(button, .rel-card):is(:hover, :focus-within) > .ui-cover--tile {
+  transform: translateY(-3px);
+  box-shadow: 0 14px 28px rgba(0, 0, 0, .32);
+}
+.ui-cover.ui-cover--small {
+  border-radius: 8px;
+}
+
+/* Строки списков */
+.ui-row.ui-row {
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  transition:
+    background var(--motion-fast) var(--ease),
+    box-shadow var(--motion-fast) var(--ease);
+}
+.ui-row.ui-row:hover {
+  background: var(--ut-action-bg);
+}
+.ui-row.ui-row.active,
+.ui-row.ui-row.on,
+.ui-row.ui-row.current,
+.ui-row.ui-row.playing,
+.ui-row.ui-row[aria-current='true'] {
+  background: rgba(148, 244, 255, 0.095);
+  box-shadow: inset 0 0 0 1px rgba(148, 244, 255, 0.2);
+  color: var(--ut-ink);
+}
+
+/* --------------------------------- поля ------------------------------------ */
+
+input,
+select,
+textarea {
+  background: var(--ut-field-bg);
+  color: var(--ut-ink);
+  border: 1px solid var(--ut-line);
+  border-radius: var(--ut-control-radius);
+}
+input:focus,
+select:focus,
+textarea:focus {
+  outline: none;
+  border-color: rgba(148, 244, 255, 0.5);
+  box-shadow: 0 0 0 3px rgba(148, 244, 255, 0.1);
+}
+input::placeholder,
+textarea::placeholder {
+  color: rgba(165, 183, 200, 0.62);
+}
+
+.ui-field.ui-field {
+  height: var(--ut-field-height);
+  padding: 0 11px;
+  border: 1px solid var(--ut-line);
+  border-radius: var(--ut-control-radius);
+  background: var(--ut-field-bg);
+  color: var(--ut-ink);
+  font-family: inherit;
+  font-size: 13px;
+  box-shadow: none;
+  transition:
+    border-color var(--motion) var(--ease),
+    background var(--motion) var(--ease),
+    box-shadow var(--motion) var(--ease);
+}
+.ui-field.ui-field:focus,
+.ui-field.ui-field:focus-within {
+  outline: none;
+  border-color: rgba(148, 244, 255, 0.52);
+  background: rgba(165, 214, 255, 0.065);
+  box-shadow: 0 0 0 3px rgba(148, 244, 255, 0.11);
+}
+.ui-field.ui-field--box {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.ui-field.ui-field--box input,
+.ui-field.ui-field--box select,
+.ui-field.ui-field--box textarea {
+  flex: 1;
+  min-width: 0;
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+  color: inherit;
+  font: inherit;
+}
+.ui-field.ui-field--box input:focus,
+.ui-field.ui-field--box select:focus {
+  border: 0;
+  box-shadow: none;
+  outline: none;
+}
+.ui-field.ui-field--box:focus-within {
+  box-shadow: 0 0 0 3px rgba(148, 244, 255, 0.11);
+}
+.ui-field.ui-field--input,
+.ui-field.ui-field--select {
+  padding: 0 11px;
+}
+/* Одинаковая геометрия у полей и соседних команд. */
+.ui-form-row > .ui-action:not(.ui-action--icon),
+.ui-form-row > .ui-field {
+  height: var(--ut-field-height);
+  min-height: var(--ut-field-height);
+  padding-inline: 14px;
+  border-radius: var(--ut-control-radius);
+  font-size: 13px;
+}
+.ui-form-row > .ui-action[aria-pressed=true] {
+  background: var(--selected);
+  color: var(--ut-aqua);
+  border-color: var(--ut-line-strong);
+}
+.ui-form-row > .ui-field { padding-inline: 12px; }
+.ui-action-row > .ui-action,
+.ui-action-row > details > summary.ui-action {
+  height: 48px;
+  padding-inline: 18px;
+  font-size: 14px;
+}
+
+select.ui-field {
+  cursor: pointer;
+  min-width: 0;
+  color-scheme: dark;
+  text-overflow: ellipsis;
+}
+select.ui-field:disabled { cursor: default; opacity: .68; }
+select.ui-field option {
+  background: var(--ut-panel);
+  color: var(--ut-ink);
+}
+/* В Electron раскрытый список остаётся нативным, включая поиск по буквам. */
+@supports (appearance: base-select) {
+  select.ui-field, select.ui-field::picker(select) { appearance: base-select; }
+  select.ui-field {
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-weight: 500;
+  }
+  select.ui-field::picker-icon {
+    content: "";
+    width: 7px;
+    height: 7px;
+    flex: none;
+    margin: -3px 3px 0 0;
+    border: solid var(--ut-soft);
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(45deg);
+    transition: transform var(--motion) var(--ease);
+  }
+  select.ui-field:open::picker-icon { transform: translateY(3px) rotate(225deg); border-color: var(--ut-aqua); }
+  select.ui-field::picker(select) {
+    padding: 5px;
+    margin-block: 5px;
+    min-width: anchor-size(width);
+    max-width: min(460px, 85vw);
+    max-height: min(340px, 50vh);
+    overflow: auto;
+    border: 1px solid var(--ut-line-strong);
+    border-radius: 14px;
+    background: var(--ut-panel);
+    color: var(--ut-ink);
+    box-shadow: var(--ut-card-shadow);
+    font: inherit;
+  }
+  select.ui-field option {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 9px 11px;
+    min-height: 36px;
+    font-size: 13px;
+    border-radius: 9px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  select.ui-field option::checkmark { order: 1; margin-left: auto; color: var(--ut-aqua); }
+  select.ui-field option:is(:hover, :focus-visible) { background: var(--hover); outline-offset: -2px; }
+  select.ui-field option:checked { background: var(--selected); color: var(--ut-aqua); }
+}
+
+/* ---------------------------- вкладки, чипы, бейджи ------------------------ */
+
+.ui-chip.ui-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  margin: 0;
+  padding: 0 var(--space-3);
+  border: 1px solid transparent;
+  border-radius: 99px;
+  background: var(--ut-action-bg);
+  color: var(--ut-soft);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 560;
+  letter-spacing: -0.012em;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none;
+  transition:
+    background var(--motion) var(--ease),
+    color var(--motion) var(--ease),
+    border-color var(--motion) var(--ease);
+}
+.ui-chip.ui-chip:hover {
+  background: rgba(220, 242, 255, 0.075);
+  color: var(--ut-ink);
+  border-color: transparent;
+}
+.ui-chip.ui-chip.active,
+.ui-chip.ui-chip.on,
+.ui-chip.ui-chip.open,
+.ui-chip.ui-chip[aria-pressed='true'],
+.ui-chip.ui-chip[aria-selected='true'],
+.ui-chip.ui-chip[aria-checked='true'] {
+  background: var(--selected);
+  border-color: rgba(148, 244, 255, 0.26);
+  color: var(--ut-ink);
+  font-weight: 600;
+}
+.ui-chip.ui-chip:active {
+  transform: scale(0.98);
+}
+.ui-chip.ui-chip:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.ui-chip.ui-chip .tab-count {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(220, 242, 255, 0.07);
+  color: var(--ut-soft);
+  font-size: 10.5px;
+}
+
+.ui-tabs.ui-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 0 12px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--ut-line);
+}
+
+.ui-badge.ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--ut-line);
+  border-radius: 7px;
+  background: rgba(220, 242, 255, 0.04);
+  color: var(--ut-soft);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.ui-badge.ui-badge--ok,
+.ui-badge.ui-badge.ok,
+.ui-badge.ui-badge.on {
+  border-color: rgba(148, 244, 255, 0.28);
+  background: rgba(148, 244, 255, 0.12);
+  color: var(--ut-aqua);
+}
+.ui-badge.ui-badge.off {
+  border-color: var(--ut-line);
+  background: rgba(220, 242, 255, 0.04);
+  color: var(--ut-soft);
+}
+.ui-badge.ui-badge--warn {
+  border-color: rgba(242, 200, 121, 0.32);
+  background: rgba(242, 200, 121, 0.12);
+  color: var(--ut-warning);
+}
+.ui-badge.ui-badge--danger {
+  border-color: rgba(255, 138, 138, 0.32);
+  background: rgba(255, 138, 138, 0.12);
+  color: var(--ut-danger);
+}
+
+/* ------------------------- переключатели и ползунки ------------------------ */
+
+.ui-switch.ui-switch {
+  position: relative;
+  flex: none;
+  width: 46px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--ut-line);
+  border-radius: 99px;
+  background: rgba(220, 242, 255, 0.08);
+  transition:
+    background var(--motion) var(--ease),
+    border-color var(--motion) var(--ease);
+}
+.ui-switch.ui-switch span {
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--ut-soft);
+  transition:
+    transform var(--motion-slow) var(--ease),
+    background var(--motion) var(--ease);
+}
+.check input:checked + .ui-switch,
+.ui-switch.ui-switch.on,
+.ui-switch.ui-switch[aria-checked='true'] {
+  background: rgba(148, 244, 255, 0.26);
+  border-color: rgba(148, 244, 255, 0.5);
+}
+.check input:checked + .ui-switch span,
+.ui-switch.ui-switch.on span,
+.ui-switch.ui-switch[aria-checked='true'] span {
+  transform: translateX(20px);
+  background: var(--ut-aqua);
+}
+
+input[type='range'],
+.ui-slider.ui-slider {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  accent-color: var(--ut-aqua);
+  box-shadow: none;
+  cursor: pointer;
+}
+input[type='range']::-webkit-slider-runnable-track,
+.ui-slider.ui-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 99px;
+  background: #effaff33;
+}
+input[type='range']::-webkit-slider-thumb,
+.ui-slider.ui-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 50%;
+  background: #eafdfb;
+  border: 2px solid var(--ut-aqua);
+  box-shadow: 0 0 0 3px rgba(148, 244, 255, 0.14);
+}
+input[type='range']:focus-visible,
+.ui-slider.ui-slider:focus-visible {
+  outline: 2px solid var(--ut-aqua);
+  outline-offset: 3px;
+}
+input[type='checkbox'],
+input[type='radio'] {
+  accent-color: var(--ut-aqua);
+}
+
+/* ------------------------- подложки, модалки, тосты ------------------------ */
+
+.ui-backdrop.ui-backdrop {
+  background: rgba(3, 8, 13, 0.68);
+  backdrop-filter: blur(12px);
+}
+
+.ui-toast.ui-toast {
+  border-radius: var(--ut-panel-radius);
+  background: var(--ut-raised);
+  border: 1px solid var(--ut-line-strong);
+  color: var(--ut-ink);
+  box-shadow: var(--ut-card-shadow);
+}
+.ui-toast.ui-toast.error {
+  border-color: rgba(255, 138, 138, 0.35);
+  background: #2a1c22;
+}
+
+/* ---------------------- состояния: пусто, ошибка, загрузка ----------------- */
+
+.ui-empty.ui-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-6) var(--space-4);
+  color: var(--ut-soft);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+}
+.ui-error.ui-error {
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 138, 138, 0.3);
+  border-radius: 12px;
+  background: rgba(255, 138, 138, 0.09);
+  color: #ffb1b1;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.ui-skeleton.ui-skeleton,
+.skeleton {
+  background: linear-gradient(90deg, rgba(220, 242, 255, 0.045), #c5eaff1c, rgba(220, 242, 255, 0.045));
+  background-size: 200% 100%;
+  animation: uiShimmer 1.2s linear infinite;
+  border-radius: 10px;
+}
+@keyframes uiShimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+.ui-spinner.ui-spinner,
+.spinner {
+  width: 20px;
+  height: 20px;
+  border: 2px solid rgba(148, 244, 255, 0.22);
+  border-top-color: var(--ut-aqua);
+  border-radius: 50%;
+  animation: uiSpin 0.8s linear infinite;
+}
+@keyframes uiSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ------------------------------- движение --------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .spinner,
+  .ui-spinner {
+    animation-duration: 1.2s !important;
+    animation-iteration-count: infinite !important;
+  }
+  .splash {
+    animation: none;
+  }
+}
+html[data-undertow-motion='off'] *,
+html[data-undertow-motion='off'] *::before,
+html[data-undertow-motion='off'] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+/* В покое Театр остаётся с картинкой: .immersion-canvas рисует один статичный
+   кадр (ImmersionBackdrop при выключенном движении не запускает цикл), а
+   .immersion-cinema-bg — статичный размытый фон обложки. Скрываем только
+   живую воду и шум. */
+html[data-undertow-motion='off'] .player-water,
+html[data-undertow-motion='off'] .player-water-reflection,
+html[data-undertow-motion='off'] .theater-water,
+html[data-undertow-motion='off'] .player::before,
+html[data-undertow-motion='off'] .flow-river,
+html[data-undertow-motion='off'] .splash-aura {
+  display: none !important;
+}
+
+.content .scroll .page-head h1, .content .memory-head h1, .queue-panel h1 {
+  font-size:clamp(42px,4vw,62px); font-weight:700; line-height:1.08; letter-spacing:-.054em;
+  color:var(--ut-ink); overflow-wrap:anywhere; margin:4px 0 8px;
+}
+.content :is(.section-head,.flow-setup-titles,.rel-group-head,.memory-card-head,.panel-head,.sound-head,.taste-head) h2 {
+  font-size:24px; font-weight:650; letter-spacing:-.038em;line-height:1.18;color:var(--ut-ink)
+}
+.content .page-head {align-items:center;margin-bottom:24px}
+.content .page-head p {font-size:14px;color:var(--ut-soft);max-width:70ch}
+.content .section-head {margin-bottom:16px}
+.content .track.ui-row {min-height:60px;border-bottom:1px solid var(--line);border-radius:0}
+.content .track.ui-row:is(:hover,:focus-within,.playing) {border-radius:10px;background:var(--hover)}
+.track.ui-row button.ui-action {opacity:1;color:var(--ut-soft)}
+.track.ui-row button.ui-action:is(:hover,.on) {color:var(--ut-aqua)}
+.track.ui-row .track-cover {width:44px;height:44px}
+.track.ui-row .track-sub-line {margin-top:3px;font-size:12.5px}
+.ui-tabs .tab.ui-chip {height:36px;padding-inline:16px}
+.ui-tabs .tab.ui-chip::after {display:none}

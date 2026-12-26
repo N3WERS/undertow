@@ -1,3 +1,4 @@
+import CoverImage from './CoverImage'
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Track } from '../../../shared/types'
 import { fmtTime } from '../format'
@@ -86,7 +87,7 @@ export default memo(function TheaterQueue({ queue, index, playing, flowIds, onPl
         return (
           <div
             key={`${t.id}-${i}`}
-            className={`tp-qrow${current ? ' current' : ''}${played ? ' played' : ''}${
+            className={`tp-qrow ui-row${current ? ' current' : ''}${played ? ' played' : ''}${
               overAt === i && dragFrom !== null && dragFrom !== i ? ' drop' : ''
             }`}
             role="listitem"
@@ -133,13 +134,7 @@ export default memo(function TheaterQueue({ queue, index, playing, flowIds, onPl
                 }
               }}
             >
-              {t.coverUrl ? (
-                <img className="tp-qcover" src={t.coverUrl} alt="" loading="lazy" />
-              ) : (
-                <span className="tp-qcover empty">
-                  <IconWave width={13} height={13} />
-                </span>
-              )}
+              <CoverImage className="tp-qcover" src={t.coverUrl} seed={t.id || t.title} />
               <span className="tp-qtext">
                 <span className="tp-qname">
                   {current ? (

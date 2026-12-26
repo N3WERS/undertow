@@ -1,8 +1,11 @@
 import type { Track } from './providers/types'
+import { snapshot } from './library'
+import { getYandexToken } from './store'
 import { localSections } from './recommend'
 import * as playlists from './playlists'
 import * as releases from './releases'
 import * as youtube from './providers/youtube'
+import * as yandex from './providers/yandex'
 
 /**
  * F1-3: дополнительные источники треков для «Течения».
@@ -11,11 +14,15 @@ import * as youtube from './providers/youtube'
  * уже были локальные подборки (забытые лайки, «продолжить»), свои плейлисты и
  * кэш новинок любимых артистов. Здесь они превращаются в готовые пулы:
  * `flow.ts` сам решает, сколько и с каким весом их подмешивать.
+ *
+ * Спринт 2: добавлены провайдерные источники Яндекса — похожие треки и
+ * похожие артисты. Это даёт потоку материалы, когда YouTube недоступен или
+ * якоря пришли из Яндекса, и разнообразит выдачу.
  */
 export interface FlowSourcePool {
   id: string
   name: string
-  kind: 'recommend' | 'playlist' | 'release'
+  kind: 'recommend' | 'playlist' | 'release' | 'provider'
   tracks: Track[]
 }
 
@@ -23,6 +30,9 @@ const MAX_RECOMMEND_TRACKS = 10
 const MAX_PLAYLIST_TRACKS = 8
 const MAX_PLAYLISTS = 2
 const MAX_RELEASES = 2
+const SOURCE_CACHE_TTL = 5 * 60_000
+const MAX_YANDEX_TRACK_SEEDS = 3
+const MAX_YANDEX_ARTIST_SEEDS = 2
 
 function dedupe(tracks: Track[], limit: number): Track[] {
   const seen = new Set<string>()
@@ -105,30 +115,107 @@ async function releasePools(): Promise<FlowSourcePool[]> {
   return pools
 }
 
-/**
- * F2-5: чарт как кросс-провайдерный «свежий» пул. Импорт динамический, чтобы
- * не тянуть провайдеров в цикл импортов (providers → flow → flow-sources).
- */
-async function chartPools(): Promise<FlowSourcePool[]> {
-  try {
-    const { topChart } = await import('./providers/index')
-    const chart = await topChart('ru')
-    const tracks = dedupe(chart.items, 12)
-    if (tracks.length < 6) return []
-    return [{ id: 'chart:ru', name: chart.title || 'Чарт: Россия', kind: 'release', tracks }]
-  } catch {
-    return []
+async function yandexPools(anchors: Track[]): Promise<FlowSourcePool[]> {
+  const token = getYandexToken()
+  if (!token) return []
+  const lib = snapshot()
+  const all = [...anchors, ...lib.likes, ...lib.history]
+  const yandexTracks = dedupe(
+    all.filter((t) => t.provider === 'yandex' && t.id.startsWith('ym:')),
+    MAX_YANDEX_TRACK_SEEDS
+  )
+  const artistSeeds: { id: string; name: string }[] = []
+  const seenArtists = new Set<string>()
+  for (const t of all) {
+    if (t.provider !== 'yandex') continue
+    const id = String(t.artistId ?? '').trim()
+    if (!/^\d+$/.test(id) || seenArtists.has(id)) continue
+    seenArtists.add(id)
+    const name = (t.artists?.[0]?.name ?? t.artist ?? '').split(',')[0].trim()
+    artistSeeds.push({ id, name })
+    if (artistSeeds.length >= MAX_YANDEX_ARTIST_SEEDS) break
   }
+
+  const [trackPools, artistPools] = await Promise.all([
+    Promise.all(
+      yandexTracks.map(async (seed) => {
+        const numeric = seed.id.replace(/^ym:/, '')
+        const tracks = dedupe(
+          await yandex.similarTracks(token, numeric, 16).catch(() => [] as Track[]),
+          14
+        )
+        if (tracks.length < 4) return null
+        const pool: FlowSourcePool = {
+          id: `ym:similar:${seed.id}`,
+          name: `Похоже на «${seed.title}»`,
+          kind: 'provider',
+          tracks
+        }
+        return pool
+      })
+    ),
+    Promise.all(
+      artistSeeds.map(async (seed) => {
+        const similar = await yandex.similarArtists(token, seed.id, 3).catch(() => [])
+        const lists = await Promise.all(
+          similar.slice(0, 2).map((a) =>
+            yandex.artistTracks(token, a.id, 12, 0).catch(() => [] as Track[])
+          )
+        )
+        const tracks = dedupe(lists.flat(), 14)
+        if (tracks.length < 4) return null
+        const label = seed.name || 'артиста'
+        const pool: FlowSourcePool = {
+          id: `ym:artist:${seed.id}`,
+          name: `Похожие на ${label}`,
+          kind: 'provider',
+          tracks
+        }
+        return pool
+      })
+    )
+  ])
+
+  return [...trackPools, ...artistPools].filter((pool): pool is FlowSourcePool => pool !== null)
+}
+
+let sourceCache: { key: string; at: number; pools: FlowSourcePool[] } | null = null
+
+function clonePools(pools: FlowSourcePool[]): FlowSourcePool[] {
+  return pools.map((pool) => ({ ...pool, tracks: [...pool.tracks] }))
 }
 
 /**
  * Собирает все дополнительные пулы. Ошибка любого источника не ломает поток:
- * максимум он останется без этой добавки.
+ * максимум он останется без этой добавки. Результат кэшируется на 5 минут,
+ * чтобы дозаправки не дёргали релизы/чарт/Яндекс заново.
  */
-export async function gatherFlowSources(): Promise<FlowSourcePool[]> {
-  const [fromReleases, fromChart] = await Promise.all([
+export async function gatherFlowSources(
+  anchorTracks: Track[] = [],
+  force = false
+): Promise<FlowSourcePool[]> {
+  const key = anchorTracks
+    .slice(0, 4)
+    .map((t) => t.id)
+    .join(',')
+  if (!force && sourceCache && sourceCache.key === key && Date.now() - sourceCache.at < SOURCE_CACHE_TTL) {
+    return clonePools(sourceCache.pools)
+  }
+  const [fromReleases, fromYandex] = await Promise.all([
     releasePools().catch(() => [] as FlowSourcePool[]),
-    chartPools()
+    yandexPools(anchorTracks).catch(() => [] as FlowSourcePool[])
   ])
-  return [...recommendPools(), ...playlistPools(), ...fromReleases, ...fromChart]
+  const pools = [
+    ...recommendPools(),
+    ...playlistPools(),
+    ...fromReleases,
+    ...fromYandex
+  ]
+  sourceCache = { key, at: Date.now(), pools: clonePools(pools) }
+  return clonePools(pools)
+}
+
+/** Сброс кэша источников (например, после ручного обновления подборок). */
+export function clearFlowSourcesCache(): void {
+  sourceCache = null
 }

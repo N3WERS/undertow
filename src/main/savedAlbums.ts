@@ -11,7 +11,7 @@ import { app } from 'electron'
 import { join } from 'node:path'
 import { sanitizeTrack } from './library'
 import type { BrowsePage, Track } from './providers/types'
-import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
+import { quarantineCorrupt, readJson, jsonTransactions } from './jsonStore'
 
 export interface SavedAlbum {
   id: string
@@ -30,7 +30,6 @@ interface AlbumsFile {
 }
 
 const FILE_VERSION = 1 as const
-const MAX_ALBUMS = 500
 let cache: AlbumsFile | null = null
 
 function filePath(): string {
@@ -79,12 +78,7 @@ function load(): AlbumsFile {
   return cache
 }
 
-function flush(next?: AlbumsFile): void {
-  const data = next ?? load()
-  if (next) cache = next
-  // jsonStore сам сериализует записи по файлу и держит `.bak` прошлой ревизии
-  void writeJson(filePath(), data, true)
-}
+const change = jsonTransactions(filePath, load, (next) => { cache = next })
 
 function pagesTracks(tracks: Track[]): Track[] {
   return tracks.map((t) => sanitizeTrack(t)).filter((t) => t.playable)
@@ -105,37 +99,33 @@ export function list(): SavedAlbum[] {
   return load().items
 }
 
-export function save(page: BrowsePage): SavedAlbum[] {
+export async function save(page: BrowsePage): Promise<SavedAlbum[]> {
   if (page.kind !== 'album') throw new Error('Это не альбом')
-  if (!page.tracks.length) throw new Error('В альбоме нет доступных треков')
-
+  const tracks = pagesTracks(page.tracks)
+  if (!tracks.length) throw new Error('В альбоме нет доступных треков')
   const first = page.tracks[0]
   const id = keyOf({ id: page.id, title: page.title, artist: first?.artist })
-  const data = load()
   const artist = first?.artist || page.subtitle.split(' · ')[0] || 'Неизвестный исполнитель'
-  const duplicate = data.items.some(
-    (a) => a.id === id || (a.title.toLowerCase() === page.title.toLowerCase() && a.artist.toLowerCase() === artist.toLowerCase())
-  )
-  if (!duplicate) {
-    const album: SavedAlbum = {
-      id,
-      title: page.title,
-      artist,
-      year: first?.year,
-      coverUrl: page.coverUrl ?? first?.coverUrl,
-      tracks: pagesTracks(page.tracks),
-      savedAt: Date.now()
+  return change((data) => {
+    const duplicate = data.items.some(
+      (a) => a.id === id || (a.title.toLowerCase() === page.title.toLowerCase() && a.artist.toLowerCase() === artist.toLowerCase())
+    )
+    if (!duplicate) {
+      data.items.unshift({
+        id, title: page.title, artist, year: first?.year,
+        coverUrl: page.coverUrl ?? first?.coverUrl,
+        tracks, savedAt: Date.now()
+      })
     }
-    flush({ version: FILE_VERSION, items: [album, ...data.items].slice(0, MAX_ALBUMS) })
-  }
-  return load().items
+    return data.items
+  })
 }
 
-export function remove(id: string): SavedAlbum[] {
-  const data = load()
-  const items = data.items.filter((a) => a.id !== id)
-  if (items.length !== data.items.length) flush({ version: FILE_VERSION, items })
-  return load().items
+export function remove(id: string): Promise<SavedAlbum[]> {
+  return change((data) => {
+    data.items = data.items.filter((a) => a.id !== id)
+    return data.items
+  })
 }
 
 /** Проверка для кнопки на странице альбома. */

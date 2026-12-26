@@ -1,15 +1,16 @@
 {
   "name": "undertow",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "Undertow — personal music streaming client",
+  "description": "Undertow вЂ” personal music streaming client",
   "main": "./out/main/index.mjs",
   "scripts": {
     "dev": "electron-vite dev",
     "dev:safe": "electron-vite dev --noSandbox -- --user-data-dir=.devdata",
     "typecheck": "tsc -b",
     "test": "node --experimental-strip-types scripts/run-tests.ts",
+    "test:electron": "node scripts/test-electron.mjs",
     "test:watch": "node --watch --experimental-strip-types scripts/run-tests.ts",
     "check": "npm run typecheck && npm run lint && npm test",
     "build": "npm run typecheck && electron-vite build",
@@ -23,6 +24,7 @@
     "ytdlp:dev": "node scripts/dev-ytdlp.mjs"
   },
   "devDependencies": {
+    "@electron/asar": "^3.4.1",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",

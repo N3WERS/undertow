@@ -43,9 +43,13 @@ export function useOffline(): OfflineState {
 }
 
 let loading: Promise<void> | null = null
+let refreshPending = false
 
 export function refreshOffline(): Promise<void> {
-  if (loading) return loading
+  if (loading) {
+    refreshPending = true
+    return loading
+  }
   loading = window.undertow
     .offlineList()
     .then((snap) => {
@@ -63,6 +67,10 @@ export function refreshOffline(): Promise<void> {
     })
     .finally(() => {
       loading = null
+      if (refreshPending) {
+        refreshPending = false
+        return refreshOffline()
+      }
     })
   return loading
 }
@@ -105,7 +113,7 @@ function initOffline(): () => void {
  * Возвращает teardown — для HMR и аккуратного демонтажа.
  */
 export function initStores(): () => void {
-  const offDownloads = initDownloads()
+  const offDownloads = initDownloads(() => void refreshOffline())
   const offOffline = initOffline()
   return () => {
     offDownloads()
@@ -141,17 +149,32 @@ export async function saveTrack(track: Track): Promise<OfflineEntry> {
 }
 
 export async function removeOffline(id: string): Promise<boolean> {
-  const ok = await window.undertow.offlineRemove(id)
-  await refreshOffline()
-  if (ok) notify('Локальная копия удалена')
-  return ok
+  try {
+    const ok = await window.undertow.offlineRemove(id)
+    if (ok) notify('Локальная копия удалена')
+    else notify('Не удалось удалить копию. Проверьте, не занят ли файл.', 'error')
+    return ok
+  } catch (error) {
+    notify(`Не удалось удалить копию: ${String(error)}`, 'error')
+    return false
+  } finally {
+    await refreshOffline()
+  }
 }
 
 export async function clearOffline(): Promise<number> {
-  const n = await window.undertow.offlineClear()
-  await refreshOffline()
-  if (n) notify(`Удалено копий: ${n}`)
-  return n
+  const count = state.items.length
+  try {
+    const n = await window.undertow.offlineClear()
+    if (n < count) notify(`Удалено копий: ${n}. Не удалось удалить: ${count - n}`, 'error')
+    else if (n) notify(`Удалено копий: ${n}`)
+    return n
+  } catch (error) {
+    notify(`Не удалось очистить сохранённые: ${String(error)}`, 'error')
+    return 0
+  } finally {
+    await refreshOffline()
+  }
 }
 
 export function fmtBytes(bytes: number): string {

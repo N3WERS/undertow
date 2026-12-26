@@ -30,8 +30,8 @@ import { killAllYtdlp } from './ytdlp'
 import { flushFlowStores } from './flow'
 import { assertSender, isAppUrl } from './validators'
 
-const BG = '#070a0e'
-const MINI_BG = '#0b0d12'
+const BG = '#030e19'
+const MINI_BG = '#0e1c27'
 const MINI_W = 460
 const MINI_H = 300
 
@@ -197,12 +197,8 @@ function setupMediaKeys(): void {
 /**
  * Иконка приложения для окна/трея.
  *
- * В `build/icon.ico` все кадры, включая мелкие, раньше были сжаты PNG-ом
- * (так умеет Windows-шелл, но Chromium/`nativeImage` такие кадры на части
- * сборок не декодирует — иконка окна и трей оставались пустыми). Теперь ICO
- * собран с DIB-кадрами 16…128 (см. `scripts/make-icons.py`), а для рантайма
- * предпочитаем обычный PNG: `nativeImage` читает его всегда.
- * Путь запасной — ico: если PNG не доехал из extraResources.
+ * scripts/generate-brand-icons.mjs готовит DIB-кадры 16…256 для Windows.
+ * Для nativeImage сначала используем PNG, затем ICO как запасной вариант.
  */
 function appIconImage(): Electron.NativeImage {
   const candidates = app.isPackaged
@@ -221,6 +217,10 @@ function appIconImage(): Electron.NativeImage {
 
 /** 16×16 для трея: Windows сам масштабирует, но лучше дать готовый размер. */
 function trayIconImage(): Electron.NativeImage {
+  const trayMark = nativeImage.createFromPath(app.isPackaged
+    ? join(process.resourcesPath, 'tray.png')
+    : join(import.meta.dirname, '../../build/tray-16.png'))
+  if (!trayMark.isEmpty()) return trayMark
   const image = appIconImage()
   if (image.isEmpty()) return nativeImage.createEmpty()
   return image.resize({ width: 16, height: 16 })
@@ -364,7 +364,7 @@ function setMini(on: boolean): boolean {
     win.setAlwaysOnTop(true, 'floating')
     win.setTitleBarOverlay({ color: MINI_BG, symbolColor: '#8b9cb0', height: 46 })
   } else {
-    win.setTitleBarOverlay({ color: BG, symbolColor: '#8b9cb0', height: 46 })
+    win.setTitleBarOverlay({ color: '#00000000', symbolColor: '#a5bdce', height: 46 })
     win.setAlwaysOnTop(false)
     win.setResizable(true)
     win.setMaximizable(true)
@@ -401,8 +401,24 @@ function loginSettings(): { path?: string; args: string[] } {
   return { path: process.execPath, args: [app.getAppPath(), '--hidden'] }
 }
 
+let lastDefaultOutput = { id: '', name: '' }
+let defaultOutputTimer: ReturnType<typeof setInterval> | null = null
+async function refreshDefaultOutput(): Promise<void> {
+  if (process.platform !== 'win32') return
+  const next = await smtc.defaultRenderEndpoint()
+  if (!next) return
+  if (next.id === lastDefaultOutput.id && next.name === lastDefaultOutput.name) return
+  lastDefaultOutput = next
+  if (win && !win.isDestroyed()) win.webContents.send('audio:default-output', next)
+}
+function startDefaultOutputPolling(): void {
+  if (defaultOutputTimer) return
+  void refreshDefaultOutput()
+  defaultOutputTimer = setInterval(() => void refreshDefaultOutput(), 1500)
+}
 function registerWindowIpc(): void {
   ipcMain.handle('app:env', () => ({ dev: !app.isPackaged, version: app.getVersion() }))
+  ipcMain.handle('audio:default-output', () => lastDefaultOutput)
   ipcMain.handle('window:mini-state', () => isMini)
   ipcMain.handle('presence:get', () => presence.getConfig())
   ipcMain.handle('presence:set', async (e, next: unknown) => {
@@ -660,7 +676,7 @@ function createWindow(): void {
     title: 'Undertow',
     icon: appIconImage(),
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: BG, symbolColor: '#8b9cb0', height: 46 },
+    titleBarOverlay: { color: '#00000000', symbolColor: '#a5bdce', height: 46 },
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(import.meta.dirname, '../preload/index.cjs'),
@@ -817,7 +833,7 @@ if (!singleInstance) {
       void presence.init().catch((e: unknown) => {
         log('presence init failed:', e instanceof Error ? e.message : String(e))
       })
-      void smtc.start().catch((e: unknown) => {
+      void smtc.start().then(startDefaultOutputPolling).catch((e: unknown) => {
         log('smtc start failed:', e instanceof Error ? e.message : String(e))
       })
 
@@ -831,7 +847,7 @@ if (!singleInstance) {
       setTimeout(() => {
         void providers.backfillDurations().then((n) => {
           if (n > 0 && win && !win.isDestroyed()) win.webContents.send('library:durations', n)
-        })
+        }).catch((e: unknown) => log('library: ошибка обновления длительности', String(e)))
       }, 2500)
 
       app.on('activate', () => {
@@ -851,6 +867,30 @@ if (!singleInstance) {
  * загрузки терялись. Здесь сначала принудительно флашим модули (каждый сам
  * отменяет свой таймер), затем ждём очереди jsonStore и буфер лога.
  */
+function flushRendererMemory(): Promise<void> {
+  const wc = win?.webContents
+  if (!wc || wc.isDestroyed()) return Promise.resolve()
+  return new Promise((resolve) => {
+    let done = false
+    const finish = (): void => {
+      if (done) return
+      done = true
+      ipcMain.removeListener('memory:flushed', on)
+      clearTimeout(timer)
+      resolve()
+    }
+    const on = (event: { sender: unknown }): void => {
+      if (event.sender === wc) finish()
+    }
+    ipcMain.on('memory:flushed', on)
+    const timer = setTimeout(finish, 1500)
+    try {
+      wc.send('memory:flush')
+    } catch {
+      finish()
+    }
+  })
+}
 async function flushAll(): Promise<void> {
   try {
     library.flush()
@@ -871,8 +911,14 @@ async function flushAll(): Promise<void> {
   }
   await Promise.allSettled([downloads.flush(), flushLog()])
   // скачанные/библиотечные записи могли встать в очередь только что
+  await flushRendererMemory()
   await flushJsonWrites()
   await flushLog()
+  try {
+    providers.closeMemory()
+  } catch (e) {
+    log('flushAll: memory', e instanceof Error ? e.message : String(e))
+  }
 }
 
 app.on('before-quit', (event) => {
@@ -883,6 +929,7 @@ app.on('before-quit', (event) => {
   } catch (e) {
     log('killAllYtdlp failed:', e instanceof Error ? e.message : String(e))
   }
+  if (defaultOutputTimer) clearInterval(defaultOutputTimer)
   smtc.stop()
   globalShortcut.unregisterAll()
   if (tray) {

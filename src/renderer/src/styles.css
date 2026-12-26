@@ -1,14 +1,25 @@
 /* Точка входа стилей.
  *
- * Файл собран из одного большого styles.css и оставлен роутером: порядок
- * @import-ов повторяет исходный порядок правил (последние перекрывают
- * предыдущие при равной специфичности). Не меняйте порядок без ревизии
- * визуальных слоёв «Течения» — они намеренно идут после базовых.
+ * Первым идёт system.css — единые токены, база и переиспользуемые классы .ui-*.
+ * Профильные файлы только уточняют роли; поздние переопределения из компонентов
+ * перенесены сюда централизованно. Бывший последний слой redesign.css
+ * распределён по профильным файлам.
  */
+@import './styles/system.css';
 @import './styles/base.css';
+@import './styles/window.css';
+@import './styles/glass.css';
 @import './styles/widgets.css';
 @import './styles/screens.css';
+@import './styles/player-panels.css';
 @import './styles/sound.css';
+@import './styles/song-card.css';
 @import './styles/flow.css';
 @import './styles/ambient.css';
 @import './styles/live.css';
+@import './styles/memory.css';
+@import './styles/immersion.css';
+@import './styles/river.css';
+@import './styles/taste.css';
+@import './styles/map.css';
+@import './styles/spectrum.css';

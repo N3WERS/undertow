@@ -248,6 +248,21 @@ namespace UndertowSmtc
                         Reply(stream, "200 OK", "undertow-smtc");
                         return;
                     }
+                    if (path == "/audio-default")
+                    {
+                        if (method != "GET")
+                        {
+                            Reply(stream, "405 Method Not Allowed", "no");
+                            return;
+                        }
+                        if (!TokenMatches(requestToken))
+                        {
+                            Reply(stream, "403 Forbidden", "no");
+                            return;
+                        }
+                        Reply(stream, "200 OK", AudioEndpoint.DefaultRenderLine());
+                        return;
+                    }
                     if (path != "/state")
                     {
                         Reply(stream, "404 Not Found", "no");
@@ -559,6 +574,108 @@ namespace UndertowSmtc
                         /* старые сборки Windows без UpdateTimelineProperties */
                     }
                 }
+            }
+        }
+    }
+}
+namespace UndertowSmtc
+{
+    [System.Runtime.InteropServices.ComImport]
+    [System.Runtime.InteropServices.Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
+    [System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMMDeviceEnumerator
+    {
+        [System.Runtime.InteropServices.PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+        [System.Runtime.InteropServices.PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+        [System.Runtime.InteropServices.PreserveSig] int GetDevice([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string id, out IMMDevice device);
+        [System.Runtime.InteropServices.PreserveSig] int RegisterEndpointNotificationCallback(IntPtr client);
+        [System.Runtime.InteropServices.PreserveSig] int UnregisterEndpointNotificationCallback(IntPtr client);
+    }
+
+    [System.Runtime.InteropServices.ComImport]
+    [System.Runtime.InteropServices.Guid("D666063F-1587-4E43-81F1-B948E807363F")]
+    [System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMMDevice
+    {
+        [System.Runtime.InteropServices.PreserveSig] int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.IUnknown)] out object iface);
+        [System.Runtime.InteropServices.PreserveSig] int OpenPropertyStore(int access, out IPropertyStore store);
+        [System.Runtime.InteropServices.PreserveSig] int GetId([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] out string id);
+        [System.Runtime.InteropServices.PreserveSig] int GetState(out int state);
+    }
+
+    [System.Runtime.InteropServices.ComImport]
+    [System.Runtime.InteropServices.Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    [System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IPropertyStore
+    {
+        [System.Runtime.InteropServices.PreserveSig] int GetCount(out int count);
+        [System.Runtime.InteropServices.PreserveSig] int GetAt(int index, out PropertyKey key);
+        [System.Runtime.InteropServices.PreserveSig] int GetValue(ref PropertyKey key, out PropVariant value);
+        [System.Runtime.InteropServices.PreserveSig] int SetValue(ref PropertyKey key, ref PropVariant value);
+        [System.Runtime.InteropServices.PreserveSig] int Commit();
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    internal struct PropertyKey
+    {
+        public Guid fmtid;
+        public int pid;
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 24)]
+    internal struct PropVariant
+    {
+        [System.Runtime.InteropServices.FieldOffset(0)] public ushort vt;
+        [System.Runtime.InteropServices.FieldOffset(8)] public IntPtr ptr;
+    }
+
+    internal static class AudioEndpoint
+    {
+        [System.Runtime.InteropServices.DllImport("ole32.dll")]
+        private static extern int PropVariantClear(ref PropVariant pv);
+
+        public static string DefaultRenderLine()
+        {
+            IMMDeviceEnumerator enumerator = null;
+            IMMDevice device = null;
+            IPropertyStore store = null;
+            try
+            {
+                Type type = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
+                enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(type);
+                if (enumerator.GetDefaultAudioEndpoint(0, 0, out device) != 0 || device == null) return "";
+                string id;
+                if (device.GetId(out id) != 0 || string.IsNullOrEmpty(id)) return "";
+                string name = "";
+                try
+                {
+                    if (device.OpenPropertyStore(0, out store) == 0 && store != null)
+                    {
+                        PropertyKey key = new PropertyKey();
+                        key.fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0");
+                        key.pid = 14;
+                        PropVariant value;
+                        if (store.GetValue(ref key, out value) == 0)
+                        {
+                            try
+                            {
+                                if (value.vt == 31 && value.ptr != IntPtr.Zero)
+                                    name = System.Runtime.InteropServices.Marshal.PtrToStringUni(value.ptr) ?? "";
+                            }
+                            finally { PropVariantClear(ref value); }
+                        }
+                    }
+                }
+                catch { name = ""; }
+                name = name.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ");
+                return id.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ") + "\t" + name;
+            }
+            catch { return ""; }
+            finally
+            {
+                if (store != null) Marshal.ReleaseComObject(store);
+                if (device != null) Marshal.ReleaseComObject(device);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
             }
         }
     }

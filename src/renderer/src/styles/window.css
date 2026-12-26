@@ -1,0 +1,80 @@
+@property --light {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #3196c2;
+}
+.ambient-on .app { --light: rgb(var(--ambient-a)); }
+.app {
+  isolation:isolate; display:grid; height:100%; min-width:0;
+  grid-template: var(--titlebar) minmax(0,1fr) var(--player) / minmax(0,1fr);
+  background: linear-gradient(155deg,#061a29,transparent 52%), var(--ut-bg);
+  transition: --light .68s ease;
+}
+.app::before {
+  content:''; position:fixed; inset:0; z-index:-2; pointer-events:none;
+  background:radial-gradient(ellipse 75% 82% at 81% 26%,color-mix(in srgb,var(--light) 31%,transparent),transparent 80%),
+    radial-gradient(ellipse 52% 56% at 19% 108%,color-mix(in srgb,var(--light) 20%,transparent),transparent 84%);
+}
+.ocean { position:fixed; inset:0; overflow:hidden; z-index:-1; pointer-events:none }
+.swell { position:absolute; width:100%; height:75%; transform:translate(19%,-15%) scale(.91); opacity:.41; transition:transform 1.1s,opacity .72s; mask-image:linear-gradient(transparent,#000 15% 73%,transparent),linear-gradient(90deg,transparent,#000 22%);mask-composite:intersect }
+.swell-breathe { position:absolute; inset:0; will-change:transform }
+.swell canvas { width:100%;height:100%;display:block }
+/* блики удара на гребне: отдельный слой, базовая текстура не перерисовывается */
+.swell .ocean-glow {position:absolute; left:40%; top:10%; width:50%; height:52%; mix-blend-mode:screen}
+.app[data-scene=home] .swell { transform:none;opacity:1;mask-image:linear-gradient(transparent,#000 15% 73%,transparent),linear-gradient(100deg,#0005 14%,#000 46%);mask-composite:intersect }
+.app[data-scene=flow] .swell { transform:translate(4%,4%) scale(1.13) rotate(-5deg);opacity:1 }
+.app:is([data-scene=river],[data-scene=map],.theater-on) .ocean {display:none}
+.app[data-scene=settings] .swell {opacity:.13}
+.body { display:grid;grid-template-columns:minmax(0,1fr); min-height:0 }
+.content > .scroll { padding-inline:var(--gutter) calc(var(--gutter) - 10px);scroll-padding-bottom:28px }
+.mast {
+  -webkit-app-region:drag; display:flex;align-items:center;justify-content:space-between;
+  padding:0 max(164px,calc(100vw - env(titlebar-area-width, 100vw) + 22px),var(--gutter)) 0 var(--gutter);
+  transition:background .22s;z-index:5;
+}
+.mast.scrolled {background:#061a29e8}
+.mast button { -webkit-app-region:no-drag; color:var(--ut-soft); display:flex;align-items:center;justify-content:center; height:40px;font-size:14px;font-weight:550; transition:color .14s }
+.mast .crest { color:var(--ut-ink);gap:9px }
+.crest .brand-name { font-size:21px;font-weight:720;letter-spacing:-.055em }
+.routes,.utilities { display:flex;align-items:center;position:relative }
+.routes { gap:clamp(12px,4vw - 28px,26px) }
+.routes::after {content:'';position:absolute;bottom:0;left:var(--line-x);width:var(--line-w);height:2px;background:var(--ut-aqua);box-shadow:0 0 12px var(--ut-cyan);transition:left .22s var(--ease),width .22s }
+.mast button:hover { color:white }
+.mast button[aria-current] { color:var(--ut-aqua);font-weight:680 }
+.utilities button { width:40px;border-radius:50% }
+.utilities button:hover,.shelf-step:hover { background:var(--hover) }
+.utilities svg { width:19px;height:19px }
+@media(max-width:1110px){.crest .brand-name {display:none}}
+.content > .home-scroll { padding-top:0 }
+.home-hero {position:relative;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;height:clamp(206px,60vh - 184px,380px);padding-bottom:10px}
+.home-hero h1 {font-size:clamp(68px,min(7.25vw,11.4vh),108px);line-height:1.04;font-weight:700;letter-spacing:-.071em;margin:8px 0 clamp(16px,3vh,32px)}
+.eyebrow {display:flex;align-items:center;gap:10px;text-transform:uppercase;letter-spacing:2px;font-size:11.5px;font-weight:670;color:var(--ut-aqua)}
+.wave-actions {display:flex;align-items:center;gap:10px}
+.wave-actions .ui-action {font-size:14px; padding-inline:21px}
+.wave-actions .ui-action--secondary {background:#102839ab;border:0}
+.home-scroll .section.home-shelf {margin:0 0 42px;padding:0}
+.home-shelf .section-head {margin:0 0 16px}
+.home-shelf-grid {
+  --gap:clamp(14px,1.55vw,24px);--cols:6;display:grid;grid-auto-flow:column;
+  grid-auto-columns:calc((100% + var(--gap))/var(--cols) - var(--gap));gap:var(--gap);
+  overflow-x:auto;scrollbar-width:none;scroll-snap-type:x mandatory;padding-block:5px;margin-block:-5px;
+}
+@media(min-width:1510px){.home-shelf-grid{--cols:7}}
+@media(min-width:1760px){.home-shelf-grid{--cols:8}}
+.home-shelf-grid .home-shelf-card {scroll-snap-align:start;gap:10px}
+.home-shelf-grid .home-shelf-meta {width:100%;gap:3px}
+.home-shelf-grid .home-shelf-meta b {font-size:14px}
+.home-shelf-grid .home-shelf-meta span {font-size:12.5px}
+.shelf-step {width:36px;height:36px;border-radius:50%;font:26px/1 'Segoe UI';color:var(--ut-ink);order:3}
+
+.home-shelf .section-title { text-shadow:0 2px 6px var(--ut-bg) }
+.home-shelf .section-title .section-sub {color:#c3d9e7}
+.content .home-shelf .section-head {align-items:center}
+.home-scroll .chips-wrap {top:0;margin-inline:0;border-radius:16px}
+
+.app:has(.mast.scrolled,.flow-page.running,.flow-setup.open) .swell {opacity:.22}
+.app[data-scene=flow] .swell {mask-image:linear-gradient(transparent,#000 15% 65%,transparent),linear-gradient(90deg,transparent 5%,#000 60%);mask-composite:intersect}
+.app:has(.mast.scrolled) .swell {transform:translate(12%,-8%)}
+.mast .routes button {font-weight:550}
+.mast .routes button[aria-current] {font-weight:680}
+.mast :focus-visible,.shelf-step:focus-visible {outline:2px solid var(--accent);outline-offset:3px}

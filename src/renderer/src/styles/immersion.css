@@ -1,0 +1,296 @@
+﻿/* Режимы погружения Театра (пункт 7). */
+.immersion {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  border-radius: inherit;
+}
+
+.immersion-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.immersion-cinema-bg {
+  position: absolute;
+  inset: -8%;
+  background-size: cover;
+  background-position: center;
+  filter: blur(38px) saturate(1.15) brightness(0.42);
+  transform: scale(1.08);
+  opacity: 0.78;
+}
+
+.immersion::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at 68% 53%, rgba(3, 10, 21, .5), transparent 58%);
+}
+.immersion-minimal::after, .immersion-vinyl::after { display: none; }
+.immersion-cinema::after {
+  background: radial-gradient(ellipse at 50% 55%, rgba(3, 8, 15, .16), rgba(3, 8, 15, .5));
+}
+.theater .theater-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 14px;
+}
+.theater .theater-close { justify-self: end; }
+.theater .theater-kicker {
+  overflow: hidden;
+  white-space: nowrap;
+  color: #b6cddb;
+}
+.theater .theater-artist, .theater .theater-step, .theater .theater-album,
+.theater .theater-scrub, .theater .theater-copy { color: #c1d3df; }
+.theater .theater-info { text-shadow: 0 1px 5px #02091288; }
+.theater .theater-main { min-height: min-content; }
+.theater .theater-foot { justify-content: center; }
+.theater .theater-title, .theater .theater-artist { overflow-wrap: anywhere; }
+.theater .theater-artist, .minimal-artist, .cinema-artist {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.theater .theater-step:hover, .theater .theater-album:hover { color: white; }
+.immersion-switch {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  margin: 0 auto;
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(4, 10, 14, 0.38);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(10px);
+  max-width: min(620px, 68vw);
+}
+
+.immersion-switch-btn {
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.immersion-switch-btn:focus-visible {
+  outline: 2px solid #8ef2ea;
+  outline-offset: 2px;
+}
+
+@media (max-width: 760px) {
+  .immersion-switch {
+    max-width: 100%;
+    border-radius: 12px;
+  }
+  .theater .theater-top { grid-template-columns: minmax(0, 1fr) auto; }
+  .theater .theater-kicker { display: none; }
+}
+
+/* При открытии панели сохраняем доступ ко всем кнопкам даже в низком окне. */
+.theater.has-panel .theater-panel { height: clamp(200px, calc(100vh - 465px), 280px); }
+.theater.has-panel .theater-main { padding: 10px 0; }
+.theater.has-panel .cinema-lyric, .theater.has-panel .minimal-title { font-size: clamp(24px, 4vh, 40px); }
+.theater.has-panel .minimal-hero { margin-bottom: 0; }
+.theater.has-panel .minimal-title { -webkit-line-clamp: 2; }
+@media (max-height: 740px) {
+  .theater.has-panel .theater-inner { padding-block: 10px; }
+  .theater.has-panel .theater-transport, .theater.has-panel .theater-foot,
+  .theater.has-panel .theater-scrub, .theater.has-panel .cinema-meta { margin-top: 8px; }
+  .theater.has-panel .theater-play { width: 48px; height: 48px; }
+}
+@media (max-width: 930px) {
+  .theater .theater-dock-btn { padding-inline: 5px; gap: 4px; }
+}
+
+/* Полноценные/* Полноценные раскладки Кино/Минимализм/Винил */
+
+.immersion-info-minimal,
+.immersion-info-cinema {
+  max-width: min(760px, 72vw);
+  margin: 0 auto;
+  text-align: center;
+}
+
+.minimal-hero { margin-bottom: 18px; }
+.minimal-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 0;
+  font-size: clamp(34px, 5.6vw, 82px);
+  line-height: 1.04;
+  letter-spacing: -0.04em;
+  font-weight: 650;
+  color: #f4fdff;
+  text-shadow: 0 4px 26px rgba(0,0,0,.5);
+  overflow-wrap: anywhere;
+}
+.minimal-artist { margin-top: 12px; font-size: clamp(14px, 1.4vw, 20px); opacity: .82; }
+.immersion-info-minimal .theater-scrub,
+.immersion-info-cinema .theater-scrub { margin-top: 22px; }
+
+
+.cinema-lyric {
+  margin: 0;
+  font-size: clamp(26px, 3.8vw, 58px);
+  font-weight: 620;
+  line-height: 1.1;
+  letter-spacing: -0.025em;
+  color: #fffdf8;
+  text-shadow: 0 4px 34px rgba(0,0,0,.72), 0 1px 4px rgba(0,0,0,.65);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-height: 3.4em;
+}
+.cinema-lyric.plain {
+  display: block;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  line-height: 1.28;
+  max-height: 3.84em;
+}
+.cinema-meta .theater-album { margin-top: 0; align-self: center; }
+.cinema-meta {
+  margin-top: 14px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: rgba(235,245,248,.78);
+}
+
+/* Винил внутри слота обложки */
+.vinyl-wrap {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 1;
+}
+.vinyl-record {
+  position: relative;
+  width: 88%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: repeating-radial-gradient(circle at 50% 50%, #11141a 0 2px, #1b1f27 2px 4px, #0b0d12 4px 7px);
+  box-shadow: 0 28px 60px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.08), inset 0 0 40px rgba(0,0,0,.55);
+  will-change: transform;
+}
+.vinyl-record { animation: vinylSpin 3.6s linear infinite; }
+.theater.paused .vinyl-record, .immersion.still ~ .theater-inner .vinyl-record { animation-play-state: paused; }
+@keyframes vinylSpin { to { transform: rotate(360deg); } }
+.vinyl-grooves {
+  position: absolute;
+  inset: 5%;
+  border-radius: 50%;
+  background: repeating-radial-gradient(circle at 50% 50%, rgba(255,255,255,.04) 0 1px, transparent 1px 5px);
+  pointer-events: none;
+}
+.vinyl-label {
+  position: absolute;
+  inset: 31%;
+  border-radius: 50%;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, #1b5a61, #5d4b90);
+  border: 1px solid rgba(255,255,255,.15);
+}
+.vinyl-label img { width: 100%; height: 100%; object-fit: cover; }
+.vinyl-shine {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(from 20deg, rgba(255,255,255,0) 0deg, rgba(255,255,255,.16) 30deg, rgba(255,255,255,0) 72deg, rgba(255,255,255,.08) 190deg, rgba(255,255,255,0) 230deg);
+  pointer-events: none;
+}
+.vinyl-spindle {
+  position: absolute;
+  left: 50%; top: 50%;
+  width: 4%; height: 4%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: #0a0c10;
+  box-shadow: 0 0 0 2px rgba(255,255,255,.16);
+}
+.vinyl-tonearm {
+  position: absolute;
+  right: 1%;
+  top: 7%;
+  width: 3px;
+  height: 46%;
+  background: linear-gradient(180deg, rgba(225,235,245,.75), rgba(140,155,170,.45));
+  transform: rotate(24deg);
+  transform-origin: top center;
+  border-radius: 3px;
+  pointer-events: none;
+}
+.vinyl-tonearm::before {
+  content: '';
+  position: absolute;
+  left: 50%; top: -7px;
+  width: 16px; height: 16px;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #dfeaf2, #60707d);
+}
+.vinyl-tonearm::after {
+  content: '';
+  position: absolute;
+  left: 50%; bottom: -9px;
+  width: 10px; height: 16px;
+  transform: translateX(-50%);
+  border-radius: 3px;
+  background: #2a3039;
+}
+
+@media (max-width: 760px) {
+  .immersion-info-minimal, .immersion-info-cinema { max-width: 92vw; }
+  .theater-dock { flex-wrap: wrap; max-height: 42vh; overflow-y: auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vinyl-record { animation: none; }
+}
+
+.theater.immersion-mode-minimal .theater-main,
+.theater.immersion-mode-cinema .theater-main,
+.theater.immersion-mode-minimal.has-panel .theater-main,
+.theater.immersion-mode-cinema.has-panel .theater-main {
+  grid-template-columns: minmax(0, 760px);
+  justify-content: center;
+  justify-items: center;
+}
+.theater.immersion-mode-minimal .immersion-info-minimal,
+.theater.immersion-mode-cinema .immersion-info-cinema {
+  width: 100%;
+  margin: 0 auto;
+}
+
+
+/* ---- Театр (перенесено из бывшего redesign.css) ---- */
+/* ------------------------------- Театр -------------------------------------- */
+.theater-inner { max-width: 1240px; }
+.theater-title { letter-spacing: -.045em; }
+.theater-album, .theater-artist { color: var(--ut-soft); }
+.theater-top .immersion-switch { background: rgba(4,16,29,.72); border-color: var(--ut-line); }
+.theater-close { border-radius: 12px; }
+.theater-dock button { border-radius: 10px; }
+
+/* аккуратный transition обложки театра */
+.theater .theater-art img { animation: utCoverIn .45s cubic-bezier(.22,.75,.22,1); }
+@keyframes utCoverIn { from { opacity: .35; transform: scale(1.035); } to { opacity: 1; transform: none; } }

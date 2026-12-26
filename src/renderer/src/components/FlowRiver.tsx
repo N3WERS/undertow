@@ -1,9 +1,9 @@
+import CoverImage from './CoverImage'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, JSX, KeyboardEvent } from 'react'
 import type { FlowRoute, FlowTier, FlowTimelineItem } from '../../../shared/types'
 import { plural } from '../format'
 import { IconPlay, IconPlus, IconWave } from './Icons'
-import '../styles/river.css'
 
 /**
  * Идея 4: «Река сессии» — визуальный таймлайн сыгранных треков «Течения».
@@ -363,7 +363,7 @@ export default function FlowRiver({
       ) : null}
 
       {error ? (
-        <div className="river-error" role="alert">
+        <div className="river-error ui-error" role="alert">
           <span>Не удалось прочитать реку сессии: {error}</span>
           <button type="button" onClick={() => onRetry()}>
             Повторить
@@ -393,7 +393,7 @@ export default function FlowRiver({
       ) : null}
 
       {showEmpty ? (
-        <div className="river-empty surface-hero surface-deep">
+        <div className="river-empty ui-surface ui-surface--panel">
           <span className="river-empty-art" aria-hidden="true">
             <IconWave width={24} height={24} />
           </span>
@@ -402,7 +402,7 @@ export default function FlowRiver({
             <p>Запустите Течение — и увидите, как оно течёт.</p>
           </div>
           {onGoFlow ? (
-            <button type="button" className="play-btn river-empty-btn" onClick={onGoFlow}>
+            <button type="button" className="play-btn ui-action ui-action--primary river-empty-btn" onClick={onGoFlow}>
               Перейти в Течение
             </button>
           ) : null}
@@ -488,17 +488,11 @@ export default function FlowRiver({
 
           {activeItem ? (
             <article
-              className="river-card surface-hero surface-deep"
+              className="river-card ui-surface ui-surface--panel"
               aria-labelledby="river-card-title"
             >
-              <div className="river-card-cover">
-                {activeItem.track.coverUrl ? (
-                  <img src={activeItem.track.coverUrl} alt="" loading="lazy" />
-                ) : (
-                  <span aria-hidden="true">
-                    {activeItem.track.artist.slice(0, 1).toUpperCase()}
-                  </span>
-                )}
+              <div className="river-card-cover ui-cover">
+                <CoverImage src={activeItem.track.coverUrl} seed={activeItem.track.id || activeItem.track.title} />
               </div>
               <div className="river-card-body">
                 <span className="river-card-kicker">
@@ -523,7 +517,7 @@ export default function FlowRiver({
                   </span>
                   {activeAgo ? <span className="river-card-ago">{activeAgo}</span> : null}
                   {activeTier ? (
-                    <span className={`flow-tier flow-tier-${activeTier}`}>
+                    <span className={`flow-tier ui-badge flow-tier-${activeTier}`}>
                       {TIER_LABEL[activeTier]}
                     </span>
                   ) : null}
@@ -532,10 +526,10 @@ export default function FlowRiver({
                     {activeReason.detail ? <i>{activeReason.detail}</i> : null}
                   </span>
                 </div>
-                <div className="river-card-actions">
+                <div className="river-card-actions ui-action-row">
                   <button
                     type="button"
-                    className="play-btn river-play"
+                    className="play-btn ui-action ui-action--primary river-play"
                     onClick={() => onPlay(activeItem)}
                   >
                     <IconPlay width={14} height={14} />
@@ -543,7 +537,7 @@ export default function FlowRiver({
                   </button>
                   <button
                     type="button"
-                    className="river-queue"
+                    className="river-queue ui-action ui-action--secondary"
                     onClick={() => onQueue(activeItem)}
                   >
                     <IconPlus width={13} height={13} />

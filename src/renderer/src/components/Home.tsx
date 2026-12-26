@@ -2,7 +2,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ChartScope, Section, TopChart, Track } from '../../../shared/types'
 import TrackList from './TrackList'
 import { fmtDayLong, fmtTime } from '../format'
-import { IconClose, IconPlay, IconSpark } from './Icons'
+import { IconSettings, IconWave, IconClose, IconPlay, IconSpark } from './Icons'
+
+import CoverImage from './CoverImage'
+import { motionIsReduced } from '../lib/motion'
 
 interface Props {
   sections: Section[]
@@ -14,7 +17,7 @@ interface Props {
   error: string | null
   currentId: string | null
   playing: boolean
-  onPlay: (track: Track, list: Track[]) => void
+  onPlay: (track: Track, list: Track[], source?: 'collection') => void
   onToggle: () => void
   onLocked: (track: Track) => void
   likedIds?: Set<string>
@@ -37,6 +40,10 @@ interface Props {
   onOpenAlbum?: (target: { id?: string; title: string; artist?: string; trackTitle?: string }) => void
   onAddToPlaylist?: (track: Track) => void
   onSimilar?: (track: Track) => void
+  onSearch: () => void
+  onConfigure: () => void
+  onStartFlow?: () => void
+  flowActive?: boolean
 }
 
 /** Из id секции достаём сущность, для которой есть отдельная страница. */
@@ -131,7 +138,7 @@ function Hero({
   onOpenAlbum?: (target: { id?: string; title: string; artist?: string; trackTitle?: string }) => void
 }) {
   return (
-    <section className="hero surface-hero surface-deep fade-up">
+    <section className="hero ui-surface ui-surface--panel surface-hero surface-deep fade-up">
       {track.coverUrl && <div className="hero-bg" style={{ backgroundImage: `url(${track.coverUrl})` }} />}
       <div className="hero-meta">
         <span className="hero-kicker">{kicker}</span>
@@ -144,14 +151,14 @@ function Hero({
           <span className="hero-tag">{track.provider === 'yandex' ? 'Яндекс Музыка' : 'YouTube Music'}</span>
           <span className="hero-tag">{tracksWord(list.length)} в подборке</span>
         </div>
-        <div className="hero-actions">
-          <button className="play-btn" onClick={() => onPlay(track, list)}>
+        <div className="hero-actions ui-action-row">
+          <button className="play-btn ui-action ui-action--primary" onClick={() => onPlay(track, list)}>
             <IconPlay width={15} height={15} />
             Слушать
           </button>
           {track.artist && onOpenArtist ? (
             <button
-              className="ghost-btn"
+              className="ghost-btn ui-action ui-action--secondary"
               onClick={() => onOpenArtist({ id: track.artistId, name: track.artist as string })}
             >
               Об артисте
@@ -159,7 +166,7 @@ function Hero({
           ) : null}
           {track.album && onOpenAlbum ? (
             <button
-              className="ghost-btn"
+              className="ghost-btn ui-action ui-action--secondary"
               title={`Открыть альбом: ${track.album}`}
               onClick={() =>
                 onOpenAlbum({
@@ -175,7 +182,7 @@ function Hero({
           ) : null}
         </div>
       </div>
-      {track.coverUrl && <img className="hero-cover" src={track.coverUrl} alt="" />}
+      <CoverImage className="hero-cover ui-cover" src={track.coverUrl} seed={track.id || track.title} />
     </section>
   )
 }
@@ -195,7 +202,7 @@ function ChartHero({
   scope: ChartScope
   loading: boolean
   open: boolean
-  onPlay: (track: Track, list: Track[]) => void
+  onPlay: (track: Track, list: Track[], source?: 'collection') => void
   onToggle: () => void
   onScope: (scope: ChartScope) => void
   onHover?: (track: Track) => void
@@ -205,7 +212,7 @@ function ChartHero({
   return (
     <section
       id="home-chart"
-      className={`chart-hero surface-hero surface-deep fade-up${loading ? ' loading' : ''}`}
+      className={`chart-hero ui-surface ui-surface--panel surface-hero surface-deep fade-up${loading ? ' loading' : ''}`}
       aria-busy={loading}
     >
       <div className="chart-copy">
@@ -213,7 +220,7 @@ function ChartHero({
           <span className="chart-kicker">Чарт недели</span>
           <div className="chart-scope" role="group" aria-label="Регион чарта">
             <button
-              className={scope === 'ru' ? 'on' : ''}
+              className={`ui-chip${scope === 'ru' ? ' on' : ''}`}
               onClick={() => onScope('ru')}
               aria-pressed={scope === 'ru'}
               disabled={loading}
@@ -221,7 +228,7 @@ function ChartHero({
               Россия
             </button>
             <button
-              className={scope === 'us' ? 'on' : ''}
+              className={`ui-chip${scope === 'us' ? ' on' : ''}`}
               onClick={() => onScope('us')}
               aria-pressed={scope === 'us'}
               disabled={loading}
@@ -229,7 +236,7 @@ function ChartHero({
               США
             </button>
             <button
-              className={scope === 'world' ? 'on' : ''}
+              className={`ui-chip${scope === 'world' ? ' on' : ''}`}
               onClick={() => onScope('world')}
               aria-pressed={scope === 'world'}
               disabled={loading}
@@ -256,17 +263,17 @@ function ChartHero({
             </>
           ) : null}
         </div>
-        <div className="chart-actions">
+        <div className="chart-actions ui-action-row">
           <button
-            className="play-btn"
-            onClick={() => onPlay(chart.items[0], chart.items)}
+            className="play-btn ui-action ui-action--primary"
+            onClick={() => onPlay(chart.items[0], chart.items, 'collection')}
             disabled={loading}
           >
             <IconPlay width={15} height={15} />
             Слушать чарт
           </button>
           <button
-            className={`chart-toggle${open ? ' open' : ''}`}
+            className={`chart-toggle ui-action ui-action--secondary${open ? ' open' : ''}`}
             onClick={onToggle}
             disabled={loading}
           >
@@ -286,7 +293,7 @@ function ChartHero({
             disabled={loading}
           >
             <span className="chart-card-art">
-              {t.coverUrl ? <img src={t.coverUrl} alt="" /> : <span className="chart-card-empty" />}
+              <CoverImage src={t.coverUrl} seed={t.id || t.title} />
               <span className="chart-card-rank">{String(i + 1).padStart(2, '0')}</span>
               <span className="chart-card-play">
                 <IconPlay width={15} height={15} />
@@ -327,7 +334,10 @@ export default function Home({
   onOpenArtist,
   onOpenAlbum,
   onAddToPlaylist,
-  onSimilar
+  onSimilar,
+  onSearch,onConfigure,
+  onStartFlow,
+  flowActive
 }: Props) {
   // раскрытые секции: по умолчанию видно 8 строк, кнопка показывает все
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
@@ -337,13 +347,23 @@ export default function Home({
   const personal = sections.some((s) => s.id.startsWith('rec-'))
   const trending = sections.find((s) => s.layout === 'list' && s.items.some((i) => i.playable))
   const heroTrack = trending?.items.find((i) => i.playable && i.coverUrl) ?? trending?.items[0]
+  // Полка предназначена для треков. Альбомы и артисты сохраняют свои действия.
+  const lists = sections.filter((s) => s.layout === 'list' && s.items.some((item) => item.playable))
+  const featuredSection = lists.find((s) => s.items.length >= 6) ?? lists[0]
+  const restSections = sections.filter((s) => s !== featuredSection)
+  const navigation = [
+    ...(featuredSection ? [featuredSection] : []),
+    ...(chart ? [{ id: 'home-chart', title: 'Чарт' }] : []),
+    ...restSections
+  ]
+  const scrollBehavior = (): ScrollBehavior => motionIsReduced() ? 'instant' : 'smooth'
 
   // липкая панель быстрых переходов по секциям
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const chipsRef = useRef<HTMLDivElement | null>(null)
   const chipsNavRef = useRef<HTMLElement | null>(null)
   const sectionRefs = useRef<Record<string, HTMLElement | null>>({})
-  const [active, setActive] = useState<string | null>('home-chart')
+  const [active, setActive] = useState<string | null>(null)
   const [stuck, setStuck] = useState(false)
   const [edges, setEdges] = useState({ left: false, right: false })
   const scrollRaf = useRef<number | null>(null)
@@ -354,8 +374,8 @@ export default function Home({
     const sc = scrollRef.current
     if (!sc) return
     const base = sc.getBoundingClientRect().top - sc.scrollTop
-    for (const s of sections) {
-      const el = sectionRefs.current[s.id]
+    for (const s of navigation) {
+      const el = s.id === 'home-chart' ? document.getElementById(s.id) : sectionRefs.current[s.id]
       if (el) sectionOffsets.current[s.id] = el.getBoundingClientRect().top - base
     }
     offsetsDirty.current = false
@@ -363,7 +383,8 @@ export default function Home({
 
   useLayoutEffect(() => {
     offsetsDirty.current = true
-  }, [sections, expanded, chart])
+    if (!scrollRef.current?.scrollTop) setActive(null)
+  }, [sections, expanded, chart, chartOpen])
 
   useEffect(() => {
     const onResize = (): void => {
@@ -402,23 +423,14 @@ export default function Home({
 
   const jumpTo = (id: string): void => {
     const sc = scrollRef.current
-    const el = sectionRefs.current[id]
+    const el = id === 'home-chart' ? document.getElementById(id) : sectionRefs.current[id]
     if (!sc || !el) return
     // цель — сразу под липкой полосой. Высота полосы, а не её текущий низ:
     // в самом верху страницы она ещё не прилипла и стоит ниже
     const barH = chipsRef.current?.getBoundingClientRect().height ?? 0
     const target = sc.getBoundingClientRect().top + barH + 40
     const delta = el.getBoundingClientRect().top - target
-    sc.scrollTo({ top: sc.scrollTop + delta, behavior: 'smooth' })
-  }
-
-  const jumpToChart = (): void => {
-    const sc = scrollRef.current
-    const el = document.getElementById('home-chart')
-    if (!sc || !el) return
-    const barH = chipsRef.current?.getBoundingClientRect().height ?? 0
-    const target = sc.getBoundingClientRect().top + barH + 40
-    sc.scrollTo({ top: sc.scrollTop + el.getBoundingClientRect().top - target, behavior: 'smooth' })
+    sc.scrollTo({ top: sc.scrollTop + delta, behavior: scrollBehavior() })
   }
 
   /** Держим нажатый чип по центру полосы, чтобы он не уезжал под край. */
@@ -428,7 +440,7 @@ export default function Home({
     const navRect = nav.getBoundingClientRect()
     const elRect = el.getBoundingClientRect()
     const delta = elRect.left - navRect.left - (nav.clientWidth - elRect.width) / 2
-    nav.scrollBy({ left: delta, behavior: 'smooth' })
+    nav.scrollBy({ left: delta, behavior: scrollBehavior() })
   }
 
   const trackScroll = (): void => {
@@ -447,61 +459,240 @@ export default function Home({
       const flush = Boolean(wrap) && wrap!.getBoundingClientRect().top <= scRect.top + 1
       setStuck((prev) => (prev === flush ? prev : flush))
 
-      let current: string | null = chart ? 'home-chart' : null
-      for (const s of sections) {
+      let current: string | null = navigation[0]?.id ?? null
+      for (const s of navigation) {
         const top = sectionOffsets.current[s.id]
         if (top !== undefined && top <= line) current = s.id
       }
       // последняя секция может не дотянуться до линии — подсвечиваем её у дна
       if (sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4) {
-        current = sections[sections.length - 1]?.id ?? current
+        current = navigation[navigation.length - 1]?.id ?? current
       }
       setActive(current)
     })
   }
 
-  if (loading) {
+  const shelf = useRef<HTMLDivElement>(null)
+  const [overflow,setOverflow] = useState(false)
+  useLayoutEffect(()=>{
+    const row=shelf.current
+    if(!row)return
+    const resize=new ResizeObserver(()=>setOverflow(row.scrollWidth>row.clientWidth+1))
+    resize.observe(row)
+    return ()=>resize.disconnect()
+  },[featuredSection,loading,expanded])
+  const renderSection = (s: Section, idx: number) => {
+    const featured = s === featuredSection
+    const isArtist = s.id.startsWith('rec-artist')
+    const open = Boolean(expanded[s.id])
+    const canExpand = !featured && s.layout === 'list' && s.items.length > 8
     return (
-      <div className="scroll">
-        <div className="page-head">
-          <div>
-            <h1>Главная</h1>
-            <p>Подтягиваю новинки и тренды…</p>
+      <section
+        className={`section fade-up${featured ? ' home-shelf' : ''}${isArtist ? ' section-artist' : ''}`}
+        key={s.id}
+        ref={(el) => {
+          sectionRefs.current[s.id] = el
+        }}
+        style={{ animationDelay: `${Math.min(idx * 45, 220)}ms` }}
+      >
+        <div className="section-head">
+          <div className="section-title">
+            {s.coverUrl ? (
+              <CoverImage className="section-avatar" src={s.coverUrl} seed={s.id} />
+            ) : null}
+            <div>
+              <h2>{s.title}</h2>
+              {s.subtitle ? <div className="section-sub">{s.subtitle}</div> : null}
+            </div>
+          </div>
+          <div className="section-tools">
+            {featured && !open && overflow && [-1,1].map(dir=>
+              <button key={dir} className="shelf-step" aria-label={dir<0?'Назад':'Вперёд'} onClick={()=>shelf.current?.scrollBy({left:dir*shelf.current.clientWidth,behavior:motionIsReduced()?'instant':'smooth'})}>{dir<0?'‹':'›'}</button>)}
+            {featured && (
+              <button className="section-more ui-action ui-action--secondary ui-action--compact" aria-expanded={open} onClick={() => toggleSection(s.id)}>
+                {open ? 'Обложки' : 'Все треки · ' + s.items.length}
+              </button>
+            )}
+            {s.layout === 'list' && s.items.length ? (
+              <button
+                className="section-play ui-action ui-action--primary ui-action--section"
+                title="Поставить всю подборку в очередь"
+                onClick={() => onPlay(s.items.find((item) => item.playable) ?? s.items[0], s.items, 'collection')}
+              >
+                <IconPlay width={11} height={11} />
+                слушать всё
+              </button>
+            ) : null}
+            {(() => {
+              const target = sectionTarget(s.id)
+              if (!target || !onOpenPage) return null
+              return (
+                <button
+                  className="section-more ui-action ui-action--secondary ui-action--compact"
+                  title={target.kind === 'artist' ? 'Открыть страницу артиста' : 'Открыть альбом'}
+                  onClick={() => onOpenPage(target.kind, { ...target, title: s.title })}
+                >
+                  {target.kind === 'artist' ? 'артист' : 'альбом'} →
+                </button>
+              )
+            })()}
+            {onHideSection ? (
+              <button
+                className="section-hide"
+                title="Больше не показывать эту секцию"
+                onClick={() => onHideSection(s.id)}
+              >
+                <IconClose width={13} height={13} />
+              </button>
+            ) : null}
           </div>
         </div>
-        <div className="skeleton chart-skeleton" />
-        {[0, 1].map((i) => (
-          <div key={i} style={{ marginBottom: 30 }}>
-            <div className="skeleton" style={{ height: 16, width: 180, marginBottom: 14 }} />
-            <div className="skeleton" style={{ height: 132 }} />
-          </div>
-        ))}
-      </div>
-    )
-  }
 
-  if (error) {
-    return (
-      <div className="scroll">
-        <div className="page-head">
-          <div>
-            <h1>Главная</h1>
-            <p>Ленту получить не удалось</p>
+        {isArtist && onOpenAlbum ? (() => {
+          const albums = sectionAlbums(s)
+          if (albums.length < 2) return null
+          return (
+            <div className="album-strip">
+              {albums.map((a) => (
+                <button
+                  key={a.key}
+                  className="album-thumb"
+                  title={`Открыть альбом: ${a.title}`}
+                  onClick={() =>
+                    onOpenAlbum({
+                      id: a.id,
+                      title: a.title,
+                      artist: a.artist,
+                      trackTitle: a.trackTitle
+                    })
+                  }
+                >
+                  <span className="album-thumb-img">
+                    <CoverImage src={a.cover} seed={a.id || a.key || a.title} />
+                  </span>
+                  <span className="album-thumb-title">{a.title}</span>
+                  {a.year ? <span className="album-thumb-year">{a.year}</span> : null}
+                </button>
+              ))}
+            </div>
+          )
+        })() : null}
+
+        {featured && !open ? (
+          <div className="home-shelf-grid" ref={shelf}>
+            {s.items.map((item, i) => (
+              <button
+                key={`${item.id}-${i}`}
+                className={`home-shelf-card${currentId === item.id ? ' active' : ''}`}
+                onClick={() => {
+                  if (item.id === currentId) onToggle()
+                  else if (item.playable) onPlay(item, s.items, 'collection')
+                  else onLocked(item)
+                }}
+              >
+                <span className="home-shelf-art ui-cover ui-cover--tile">
+                  <CoverImage src={item.coverUrl} seed={item.id || item.title} loading={i < 3 ? 'eager' : 'lazy'} />
+                  <span className="home-shelf-play" aria-hidden="true"><IconPlay width={14} height={14} /></span>
+                </span>
+                <span className="home-shelf-meta">
+                  <b title={item.title}>{item.title || 'Без названия'}</b>
+                  <span>{item.artist || 'Неизвестный исполнитель'}</span>
+                </span>
+              </button>
+            ))}
           </div>
-        </div>
-        <div className="empty">
-          <b>Ошибка загрузки</b>
-          {error}
-        </div>
-      </div>
+        ) : s.layout === 'list' ? (
+          <>
+            <TrackList
+              tracks={s.items}
+              limit={open ? undefined : 8}
+              currentId={currentId}
+              playing={playing}
+              onPlay={onPlay}
+              onToggle={onToggle}
+              onLocked={onLocked}
+              likedIds={likedIds}
+              onLike={onLike}
+              onHover={onHover}
+              onAddToQueue={onAddToQueue}
+              onOpenArtist={onOpenArtist}
+              onOpenAlbum={onOpenAlbum}
+              onAddToPlaylist={onAddToPlaylist}
+              onSimilar={onSimilar}
+              playContext={s.items}
+            />
+            {canExpand ? (
+              <button
+                className={`expand-btn${open ? ' open' : ''}`}
+                onClick={() => toggleSection(s.id)}
+              >
+                {open ? 'свернуть' : `показать все ${s.items.length}`}
+              </button>
+            ) : null}
+          </>
+        ) : (
+          <div className="cards">
+            {s.items.map((item, i) => (
+              <button
+                className="card"
+                key={`${item.id}-${i}`}
+                onClick={() => {
+                  const album = item.id.match(/^ym-album:(\d+)$/)
+                  const artist = item.id.match(/^ym-artist:(\d+)$/)
+                  if (album && onOpenPage) onOpenPage('album', { id: album[1], title: item.title })
+                  else if (artist && onOpenPage) onOpenPage('artist', { id: artist[1], title: item.title })
+                  else if (onOpenPage && item.kind === 'artist') {
+                    // YouTube-карточка: id канала нам не поможет, но имя открывается
+                    const name = item.title.replace(/\s*-\s*Topic$/i, '')
+                    onOpenPage('artist', { name, title: name })
+                  } else if (onOpenPage && item.kind === 'album') {
+                    // у YouTube Music есть настоящий id альбома — открываем его
+                    const ytm = item.id.match(/^yt:(MPREb[\w-]+)$/)
+                    onOpenPage('album', ytm ? { id: `yt-album:${ytm[1]}`, title: item.title } : { title: item.title })
+                  } else onLocked(item)
+                }}
+              >
+                <div className="card-img ui-cover">
+                  <CoverImage src={item.coverUrl} seed={item.id || item.title} />
+                  <span className="card-fade">
+                    {item.kind === 'album'
+                      ? 'альбом'
+                      : item.kind === 'artist'
+                        ? 'артист'
+                        : item.kind === 'playlist'
+                          ? 'плейлист'
+                          : item.kind === 'video'
+                            ? 'видео'
+                            : 'трек'}
+                  </span>
+                </div>
+                <div className="card-title">{item.title}</div>
+                <div className="card-sub">{item.artist}</div>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
     )
   }
 
   return (
-    <div className="scroll" ref={scrollRef} onScroll={trackScroll}>
-      <div className="page-head">
+    <div className="scroll home-scroll" ref={scrollRef} onScroll={trackScroll}>
+      <section className="home-hero">
+        <span className="eyebrow"><IconWave width={18} height={18}/> Персональная волна</span>
+        <h1>Течение</h1>
+        <div className="wave-actions ui-action-row">
+          <button className="home-hero-cta ui-action ui-action--primary" onClick={onStartFlow}>
+            <IconPlay width={17} height={17}/>{flowActive ? 'К течению' : 'Слушать'}
+          </button>
+          <button className="ui-action ui-action--secondary" onClick={onConfigure}><IconSettings/>Настроить</button>
+        </div>
+      </section>
+      {loading && !sections.length && <div className="home-shelf-grid" aria-label="Загружаю музыку" aria-busy>{Array.from({length:6},(_,i)=><span key={i} className="skeleton" style={{aspectRatio:1}}/>)}</div>}
+      {error && <div role="alert" className="ui-error">{error} <button className="ui-action ui-action--secondary" onClick={onRefresh}>Повторить</button></div>}
+      {featuredSection && renderSection(featuredSection, 0)}
+      <div className="home-compact-head">
         <div>
-          <h1>Главная</h1>
           <p>
             {personal
               ? (() => {
@@ -514,11 +705,11 @@ export default function Home({
               : 'Новинки и тренды · обновлено только что'}
           </p>
         </div>
-        {personal ? (
+        {(personal || onRefresh || hiddenCount) ? (
           <div className="head-tools">
             {hiddenCount ? (
               <button
-                className="ghost-btn"
+                className="ghost-btn ui-action ui-action--secondary"
                 onClick={onRestoreHidden}
                 title="Вернуть скрытые секции на главную"
               >
@@ -526,7 +717,7 @@ export default function Home({
               </button>
             ) : null}
             {onRefresh ? (
-              <button className="ghost-btn" onClick={onRefresh} disabled={refreshing} title="Пересобрать подборку заново">
+              <button className="ghost-btn ui-action ui-action--secondary" onClick={onRefresh} disabled={refreshing} title="Пересобрать подборку заново">
                 <IconSpark width={14} height={14} />
                 {refreshing ? 'собираю…' : 'обновить подборку'}
               </button>
@@ -545,7 +736,7 @@ export default function Home({
           {edges.left ? (
             <button
               className="chips-nav left"
-              onClick={() => chipsNavRef.current?.scrollBy({ left: -240, behavior: 'smooth' })}
+              onClick={() => chipsNavRef.current?.scrollBy({ left: -240, behavior: scrollBehavior() })}
               aria-label="Предыдущие подборки"
             >
               ‹
@@ -557,36 +748,24 @@ export default function Home({
             ref={chipsNavRef}
             onScroll={syncEdges}
           >
-            {chart ? (
-              <button
-                className={`section-chip${active === 'home-chart' ? ' active' : ''}`}
-                onClick={(e) => {
-                  jumpToChart()
-                  centerChip(e.currentTarget)
-                }}
-                title="Перейти к чарту"
-              >
-                Чарт
-              </button>
-            ) : null}
-            {sections.map((s) => (
+            {navigation.map((s) => (
               <button
                 key={s.id}
-                className={`section-chip${active === s.id ? ' active' : ''}`}
+                className={`section-chip ui-chip${(active ?? navigation[0]?.id) === s.id ? ' active' : ''}`}
                 onClick={(e) => {
                   jumpTo(s.id)
                   centerChip(e.currentTarget)
                 }}
                 title={s.title}
               >
-                {chipLabel(s)}
+                {'items' in s ? chipLabel(s) : s.title}
               </button>
             ))}
           </nav>
           {edges.right ? (
             <button
               className="chips-nav right"
-              onClick={() => chipsNavRef.current?.scrollBy({ left: 240, behavior: 'smooth' })}
+              onClick={() => chipsNavRef.current?.scrollBy({ left: 240, behavior: scrollBehavior() })}
               aria-label="Следующие подборки"
             >
               ›
@@ -594,6 +773,8 @@ export default function Home({
           ) : null}
         </div>
       ) : null}
+
+
 
       {chart ? (
         <ChartHero
@@ -631,11 +812,11 @@ export default function Home({
               </div>
             </div>
             <div className="section-tools">
-              <button className="section-play" onClick={() => onPlay(chart.items[0], chart.items)}>
+              <button className="section-play ui-action ui-action--primary ui-action--section" onClick={() => onPlay(chart.items[0], chart.items, 'collection')}>
                 <IconPlay width={11} height={11} />
                 слушать всё
               </button>
-              <button className="section-more" onClick={() => setChartOpen((v) => !v)}>
+              <button className="section-more ui-action ui-action--secondary ui-action--compact" onClick={() => setChartOpen((v) => !v)}>
                 {chartOpen ? 'свернуть' : `все ${chart.items.length}`} →
               </button>
             </div>
@@ -670,173 +851,11 @@ export default function Home({
         </section>
       ) : null}
 
-      {sections.map((s, idx) => {
-        const isArtist = s.id.startsWith('rec-artist')
-        const open = Boolean(expanded[s.id])
-        const canExpand = s.layout === 'list' && s.items.length > 8
-        return (
-        <section
-          className={`section fade-up${isArtist ? ' section-artist' : ''}`}
-          key={s.id}
-          ref={(el) => {
-            sectionRefs.current[s.id] = el
-          }}
-          style={{ animationDelay: `${Math.min(idx * 45, 220)}ms` }}
-        >
-          <div className="section-head">
-            <div className="section-title">
-              {s.coverUrl ? (
-                <img className="section-avatar" src={s.coverUrl} alt="" loading="lazy" />
-              ) : null}
-              <div>
-                <h2>{s.title}</h2>
-                {s.subtitle ? <div className="section-sub">{s.subtitle}</div> : null}
-              </div>
-            </div>
-            <div className="section-tools">
-              {s.layout === 'list' && s.items.length ? (
-                <button
-                  className="section-play"
-                  title="Поставить всю подборку в очередь"
-                  onClick={() => onPlay(s.items[0], s.items)}
-                >
-                  <IconPlay width={11} height={11} />
-                  слушать всё
-                </button>
-              ) : null}
-              {(() => {
-                const target = sectionTarget(s.id)
-                if (!target || !onOpenPage) return null
-                return (
-                  <button
-                    className="section-more"
-                    title={target.kind === 'artist' ? 'Открыть страницу артиста' : 'Открыть альбом'}
-                    onClick={() => onOpenPage(target.kind, { ...target, title: s.title })}
-                  >
-                    {target.kind === 'artist' ? 'артист' : 'альбом'} →
-                  </button>
-                )
-              })()}
-              {onHideSection ? (
-                <button
-                  className="section-hide"
-                  title="Больше не показывать эту секцию"
-                  onClick={() => onHideSection(s.id)}
-                >
-                  <IconClose width={13} height={13} />
-                </button>
-              ) : null}
-            </div>
-          </div>
+      {restSections.map(renderSection)}
 
-          {isArtist && onOpenAlbum ? (() => {
-            const albums = sectionAlbums(s)
-            if (albums.length < 2) return null
-            return (
-              <div className="album-strip">
-                {albums.map((a) => (
-                  <button
-                    key={a.key}
-                    className="album-thumb"
-                    title={`Открыть альбом: ${a.title}`}
-                    onClick={() =>
-                      onOpenAlbum({
-                        id: a.id,
-                        title: a.title,
-                        artist: a.artist,
-                        trackTitle: a.trackTitle
-                      })
-                    }
-                  >
-                    <span className="album-thumb-img">
-                      <img src={a.cover} alt="" loading="lazy" />
-                    </span>
-                    <span className="album-thumb-title">{a.title}</span>
-                    {a.year ? <span className="album-thumb-year">{a.year}</span> : null}
-                  </button>
-                ))}
-              </div>
-            )
-          })() : null}
-
-          {s.layout === 'list' ? (
-            <>
-              <TrackList
-                tracks={s.items}
-                limit={open ? undefined : 8}
-                currentId={currentId}
-                playing={playing}
-                onPlay={onPlay}
-                onToggle={onToggle}
-                onLocked={onLocked}
-                likedIds={likedIds}
-                onLike={onLike}
-                onHover={onHover}
-                onAddToQueue={onAddToQueue}
-                onOpenArtist={onOpenArtist}
-                onOpenAlbum={onOpenAlbum}
-                onAddToPlaylist={onAddToPlaylist}
-                onSimilar={onSimilar}
-                playContext={s.items}
-              />
-              {canExpand ? (
-                <button
-                  className={`expand-btn${open ? ' open' : ''}`}
-                  onClick={() => toggleSection(s.id)}
-                >
-                  {open ? 'свернуть' : `показать все ${s.items.length}`}
-                </button>
-              ) : null}
-            </>
-          ) : (
-            <div className="cards">
-              {s.items.map((item, i) => (
-                <button
-                  className="card"
-                  key={`${item.id}-${i}`}
-                  onClick={() => {
-                    const album = item.id.match(/^ym-album:(\d+)$/)
-                    const artist = item.id.match(/^ym-artist:(\d+)$/)
-                    if (album && onOpenPage) onOpenPage('album', { id: album[1], title: item.title })
-                    else if (artist && onOpenPage) onOpenPage('artist', { id: artist[1], title: item.title })
-                    else if (onOpenPage && item.kind === 'artist') {
-                      // YouTube-карточка: id канала нам не поможет, но имя открывается
-                      const name = item.title.replace(/\s*-\s*Topic$/i, '')
-                      onOpenPage('artist', { name, title: name })
-                    } else if (onOpenPage && item.kind === 'album') {
-                      // у YouTube Music есть настоящий id альбома — открываем его
-                      const ytm = item.id.match(/^yt:(MPREb[\w-]+)$/)
-                      onOpenPage('album', ytm ? { id: `yt-album:${ytm[1]}`, title: item.title } : { title: item.title })
-                    } else onLocked(item)
-                  }}
-                >
-                  <div className="card-img">
-                    {item.coverUrl ? <img src={item.coverUrl} alt="" loading="lazy" /> : null}
-                    <span className="card-fade">
-                      {item.kind === 'album'
-                        ? 'альбом'
-                        : item.kind === 'artist'
-                          ? 'артист'
-                          : item.kind === 'playlist'
-                            ? 'плейлист'
-                            : item.kind === 'video'
-                              ? 'видео'
-                              : 'трек'}
-                    </span>
-                  </div>
-                  <div className="card-title">{item.title}</div>
-                  <div className="card-sub">{item.artist}</div>
-                </button>
-              ))}
-            </div>
-          )}
-        </section>
-        )
-      })}
-
-      {!sections.length && !error && (
-        <div className="empty">
-          <b>Пока пусто</b>Лента не вернула ни одной секции.
+      {!loading && !sections.length && !error && (
+        <div className="empty ui-empty">
+          <b>Выберите музыку для первых рекомендаций</b><button className="ui-action ui-action--secondary" onClick={onSearch}>Найти музыку</button>
         </div>
       )}
     </div>

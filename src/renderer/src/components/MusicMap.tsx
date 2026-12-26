@@ -20,7 +20,6 @@ import type { MusicMap, MusicMapNode } from '../../../shared/types'
 import { layoutGraph } from '../lib/mapLayout'
 import type { MapPoint } from '../lib/mapLayout'
 import { IconMap, IconSearch, IconX } from './Icons'
-import '../styles/map.css'
 
 export interface MusicMapProps {
   data: MusicMap | null
@@ -666,7 +665,7 @@ export default function MusicMap({
           <p className="music-map-sub">{summary}</p>
         </div>
         <div className="music-map-tools">
-          <label className="music-map-search">
+          <label className="music-map-search ui-field ui-field--box">
             <IconSearch width={13} height={13} aria-hidden="true" />
             <input
               type="search"
@@ -777,7 +776,7 @@ export default function MusicMap({
         ) : null}
 
         {selectedNode ? (
-          <aside className="music-map-panel" aria-label={`Артист ${selectedNode.name}`}>
+          <aside className="music-map-panel ui-surface ui-surface--raised" aria-label={`Артист ${selectedNode.name}`}>
             <button
               type="button"
               className="music-map-panel-close"
@@ -812,12 +811,12 @@ export default function MusicMap({
             {selectedNode.genres.length > 0 ? (
               <div className="music-map-chips">
                 {selectedNode.genres.slice(0, 8).map((genre) => (
-                  <span key={genre} className="music-map-chip">
+                  <span key={genre} className="music-map-chip ui-chip">
                     {genre}
                   </span>
                 ))}
                 {selectedNode.genres.length > 8 ? (
-                  <span className="music-map-chip is-more">+{selectedNode.genres.length - 8}</span>
+                  <span className="music-map-chip ui-chip is-more">+{selectedNode.genres.length - 8}</span>
                 ) : null}
               </div>
             ) : (
@@ -832,12 +831,12 @@ export default function MusicMap({
             <div className="music-map-panel-actions">
               <button
                 type="button"
-                className="music-map-btn is-primary"
+                className="music-map-btn is-primary ui-action ui-action--primary"
                 onClick={() => onOpenArtist(selectedNode)}
               >
                 Открыть артиста
               </button>
-              <button type="button" className="music-map-btn" onClick={() => onStartFlow(selectedNode)}>
+              <button type="button" className="music-map-btn ui-action ui-action--secondary ui-action--compact" onClick={() => onStartFlow(selectedNode)}>
                 Течение от артиста
               </button>
             </div>

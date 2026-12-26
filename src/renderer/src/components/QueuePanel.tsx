@@ -1,8 +1,9 @@
+import CoverImage from './CoverImage'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Track } from '../../../shared/types'
 import { coverAt } from '../covers'
 import type { RepeatMode } from '../audio/engine'
-import { fmtTime, tracksCount } from '../format'
+import { fmtTime } from '../format'
 import { IconClose, IconRepeat, IconShuffle, IconTrash, IconWave } from './Icons'
 import { usePanelOrigin } from './usePanelOrigin'
 
@@ -12,6 +13,7 @@ const FALLBACK_ROW_H = 48
 const OVERSCAN = 6
 
 interface Props {
+  actual: Track | null
   queue: Track[]
   index: number
   shuffled: boolean
@@ -39,7 +41,7 @@ interface Props {
  * бесконечно, и рисовать сотни невидимых строк на каждый тик — дорого.
  */
 export default function QueuePanel({
-  queue,
+  actual, queue,
   index,
   shuffled,
   repeat,
@@ -76,14 +78,22 @@ export default function QueuePanel({
   // Esc закрывает панель, как и остальные поповеры плеера
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape' && !document.querySelector('[aria-modal=true],.song-card,.palette')) onClose()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  const total = queue.length
-  // текущий трек всегда в окне: при переключении автопрокрутка не нужна
+  const [previous,setPrevious]=useState(false)
+  const start = previous ? 0 : index+1
+  const total = previous ? Math.max(index,0) : queue.length-start
+  useLayoutEffect(()=>{
+    if (listRef.current) listRef.current.scrollTop=0
+  },[start,index])
+  useLayoutEffect(()=>{
+    panelRef.current?.querySelector<HTMLButtonElement>('[aria-label="Закрыть очередь"]')?.focus()
+    return ()=>document.querySelector<HTMLButtonElement>('.queue-btn')?.focus()
+  },[])
   useEffect(() => {
     const el = listRef.current
     if (!el || !total) return
@@ -103,48 +113,19 @@ export default function QueuePanel({
     }
   }, [total, rowH])
 
-  useEffect(() => {
-    // держим играющий трек в окне при смене
-    const el = listRef.current
-    if (!el || index < 0) return
-    const top = index * rowH
-    if (top < el.scrollTop) el.scrollTop = top
-    else if (top + rowH > el.scrollTop + el.clientHeight) el.scrollTop = top + rowH - el.clientHeight
-  }, [index, rowH])
-
   const remaining = Math.max(0, queue.length - index - 1)
-  const current = index >= 0 ? queue[index] : null
+  const current = actual ?? queue[index]
 
   return (
     <div
-      className="queue-panel"
+      className="queue-panel queue-page"
       ref={panelRef}
       role="dialog"
       aria-modal="false"
       aria-label="Очередь воспроизведения"
     >
       <div className="queue-head">
-        <span className={`panel-art${current?.coverUrl ? '' : ' empty'}`}>
-          {current?.coverUrl ? (
-            <img src={coverAt(current.coverUrl, 160)} alt="" />
-          ) : (
-            <IconWave width={18} height={18} />
-          )}
-        </span>
-        <div className="panel-head-text queue-head-text">
-          <span className="panel-kicker">
-            Очередь
-            <span className="panel-bars" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-            </span>
-          </span>
-          <b>{current ? current.title : 'Пока пусто'}</b>
-          <span className="queue-count">
-            {index >= 0 ? `${remaining} дальше · ${queue.length} всего` : tracksCount(queue.length)}
-          </span>
-        </div>
+        <div><span className="eyebrow">Сейчас играет</span><h1>Очередь</h1></div>
         <div className="queue-actions">
           <button
             className={`queue-repeat${repeat !== 'off' ? ' on' : ''}`}
@@ -172,7 +153,7 @@ export default function QueuePanel({
             <span>перемешать</span>
           </button>
           <button
-            className="icon-btn queue-clear"
+            className="icon-btn ui-action ui-action--icon queue-clear"
             onClick={onClear}
             disabled={!queue.length}
             title="Очистить очередь"
@@ -180,25 +161,34 @@ export default function QueuePanel({
           >
             <IconTrash width={14} height={14} />
           </button>
-          <button className="icon-btn" onClick={onClose} title="Закрыть очередь" aria-label="Закрыть очередь">
+          <button className="icon-btn ui-action ui-action--icon" onClick={onClose} title="Закрыть очередь" aria-label="Закрыть очередь">
             <IconClose width={15} height={15} />
           </button>
         </div>
       </div>
 
+      {current && <button className="current-song" onClick={()=>globalThis.dispatchEvent(new CustomEvent('undertow:open-song-card',{detail:current}))}>
+        <CoverImage src={current.coverUrl} seed={current.id} className="queue-cover"/>
+        <span className="queue-text"><b>{current.title}</b><span>{current.artist}</span></span>
+        <span>{current.durationSec?fmtTime(current.durationSec):'—:—'}</span>
+      </button>}
+      <div className="queue-order">
+        <h2>{previous?'Уже звучали':'Дальше'} · {previous?index:remaining}</h2>
+        {(index>0||previous)&&<button className="ui-chip" onClick={()=>setPrevious(!previous)}>{previous?'Дальше':'Уже звучали'}</button>}
+      </div>
       {queue.length === 0 ? (
         <div className="queue-empty">Очередь пуста — запусти трек из библиотеки или поиска</div>
       ) : (
         <div className="queue-list" ref={listRef} role="list" aria-label="Треки в очереди">
           <div className="queue-spacer" style={{ height: window.start * rowH }} aria-hidden="true" />
-          {queue.slice(window.start, window.end).map((t, offset) => {
-            const i = window.start + offset
+          {queue.slice(start+window.start, start+Math.min(total,window.end)).map((t, offset) => {
+            const i = start+window.start + offset
             const isCurrent = i === index
             const played = index >= 0 && i < index
             return (
               <div
                 key={`${t.id}-${i}`}
-                className={`queue-row${isCurrent ? ' current' : ''}${played ? ' played' : ''}${
+                className={`queue-row ui-row${isCurrent ? ' current' : ''}${played ? ' played' : ''}${
                   overAt === i && dragFrom !== null && dragFrom !== i ? ' drop' : ''
                 }`}
                 role="listitem"
@@ -240,21 +230,11 @@ export default function QueuePanel({
                       e.preventDefault()
                       e.stopPropagation()
                       const to = e.key === 'ArrowUp' ? i - 1 : i + 1
-                      if (to >= 0 && to < total) onMove(i, to)
+                      if (to >= 0 && to < queue.length) onMove(i, to)
                     }
                   }}
                 >
-                  {t.coverUrl ? (
-                    <img
-                      className="queue-cover"
-                      src={coverAt(t.coverUrl, 80)}
-                      alt=""
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  ) : (
-                    <span className="queue-cover" />
-                  )}
+                  <CoverImage className="queue-cover" src={t.coverUrl ? coverAt(t.coverUrl, 80) : undefined} seed={t.id || t.title} />
                   <span className="queue-text">
                     <span className="queue-name">
                       {isCurrent ? (

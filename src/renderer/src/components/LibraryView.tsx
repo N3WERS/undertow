@@ -1,6 +1,8 @@
+import ConfirmDialog from './ConfirmDialog'
+import CoverImage from './CoverImage'
 import { useEffect, useMemo, useState } from 'react'
 import type { KeyboardEvent, ReactNode } from 'react'
-import type { SavedAlbum, Track } from '../../../shared/types'
+import type { SavedAlbum, Track, YoutubeImportProgress } from '../../../shared/types'
 import TrackList from './TrackList'
 import { enqueueDownloads } from '../downloads'
 import { plural, tracksCount } from '../format'
@@ -9,6 +11,7 @@ import { IconPlay, IconSearch, IconX } from './Icons'
 interface Props {
   /** Вкладка библиотеки: треки, «Река» или «Карта» (экраны переехали сюда). */
   viewTab?: 'tracks' | 'river' | 'map'
+  onSaved: () => void
   onViewTab?: (tab: 'tracks' | 'river' | 'map') => void
   riverContent?: ReactNode
   mapContent?: ReactNode
@@ -21,8 +24,11 @@ interface Props {
   canImport: boolean
   importing: boolean
   importingYoutube: boolean
+  /** живой прогресс переноса Яндекса в YouTube */
+  importProgress?: YoutubeImportProgress | null
+  onCancelImportYoutube?: () => void
   yandexActive: boolean
-  onPlay: (track: Track, list: Track[]) => void
+  onPlay: (track: Track, list: Track[], source?: 'collection') => void
   onToggle: () => void
   onLike: (track: Track) => void
   onLocked: (track: Track) => void
@@ -97,17 +103,19 @@ function readState(): Partial<LibraryState> {
   }
 }
 
-const RESTORED = readState()
+
 
 export default function LibraryView(p: Props) {
+  const [restored] = useState(readState)
   const yandexLikes = p.likes.filter((t) => t.provider === 'yandex').length
   const hasYandexLikes = yandexLikes > 0
-  const [tab, setTab] = useState<Tab>(RESTORED.tab ?? 'likes')
-  const [query, setQuery] = useState(RESTORED.query ?? '')
-  const [sort, setSort] = useState<Sort>(RESTORED.sort ?? 'default')
+  const [tab, setTab] = useState<Tab>(restored.tab ?? 'likes')
+  const [query, setQuery] = useState(restored.query ?? '')
+  const [sort, setSort] = useState<Sort>(restored.sort ?? 'default')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [selecting, setSelecting] = useState(false)
   const [anchor, setAnchor] = useState<string | null>(null)
+  const [clearAsk,setClearAsk] = useState(false)
   const [confirmDupes, setConfirmDupes] = useState(false)
   const [confirmUnlike, setConfirmUnlike] = useState(false)
 
@@ -219,9 +227,11 @@ export default function LibraryView(p: Props) {
   }
 
   return (
-    <div className="scroll">
+    <div className="scroll library-page">
+      {clearAsk && <ConfirmDialog danger title="Очистить историю?" text="Будут удалены история прослушиваний и музыкальная память. Это действие нельзя отменить." confirmLabel="Очистить" cancelLabel="Отмена" onCancel={()=>setClearAsk(false)} onConfirm={()=>{setClearAsk(false);p.onClearHistory()}}/>}
       <div className="page-head">
         <div>
+          <span className="eyebrow">Коллекция</span>
           <h1>Библиотека</h1>
           <p>
             {tracksTab ? (
@@ -236,10 +246,44 @@ export default function LibraryView(p: Props) {
             )}
           </p>
         </div>
-        <div className="head-actions">
-          {tracksTab && tab === 'likes' && (
+        <div className="head-actions ui-action-row">
+          {(p.importing || p.importingYoutube) && p.importProgress && p.importProgress.total > 0 && (
+            <div className="import-progress" role="status" aria-live="polite">
+              <div className="import-progress-head">
+                <span>
+                  <b>{p.importProgress.done}</b> / <b>{p.importProgress.total}</b>
+                  {p.importProgress.remaining > 0 ? ` · осталось ${p.importProgress.remaining}` : ' · готово'}
+                </span>
+                {p.importProgress.cancelled ? (
+                  <span className="import-progress-state">Останавливаю…</span>
+                ) : p.onCancelImportYoutube ? (
+                  <button className="link-btn" onClick={p.onCancelImportYoutube}>
+                    Остановить
+                  </button>
+                ) : null}
+              </div>
+              <div
+                className="import-progress-bar"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={p.importProgress.total}
+                aria-valuenow={p.importProgress.done}
+              >
+                <i
+                  style={{
+                    width: `${Math.min(100, Math.round((p.importProgress.done / p.importProgress.total) * 100))}%`
+                  }}
+                />
+              </div>
+            </div>
+          )}
+          {tracksTab && tab==='likes' && <details className="imports"
+            onKeyDown={e=>{if(e.key==='Escape'){e.currentTarget.open=false;e.currentTarget.querySelector('summary')?.focus()}}}
+            onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))e.currentTarget.open=false}}>
+            <summary className="ui-action ui-action--secondary">{p.importing||p.importingYoutube?'Импортирую…':'Импорт ＋'}</summary>
+            <div>
             <button
-              className="play-btn ghost"
+              className="play-btn ui-action ui-action--secondary ghost"
               onClick={p.canImport ? p.onImport : () => p.onToast('Яндекс не подключён — сначала подключите его в настройках', 'error')}
               disabled={p.importing}
               title={p.canImport ? 'Найти все лайки Яндекса на YouTube и добавить только YouTube-копии' : 'Яндекс не подключён'}
@@ -247,10 +291,8 @@ export default function LibraryView(p: Props) {
               {p.importing ? <span className="spinner" /> : null}
               {p.importing ? 'Импортирую…' : 'Импортировать лайки из Яндекса'}
             </button>
-          )}
-          {tracksTab && tab === 'likes' && (
             <button
-              className="play-btn ghost"
+              className="play-btn ui-action ui-action--secondary ghost"
               onClick={
                 hasYandexLikes
                   ? p.onImportYoutube
@@ -259,7 +301,7 @@ export default function LibraryView(p: Props) {
               disabled={p.importingYoutube}
               title={
                 hasYandexLikes
-                  ? `Найти ${Math.min(20, yandexLikes)} из ${yandexLikes} Яндекс-треков на YouTube и добавить копии в лайки`
+                  ? `Найти все ${yandexLikes} Яндекс-треков на YouTube и добавить копии в лайки`
                   : 'В библиотеке нет Яндекс-треков: сначала импортируйте лайки из Яндекса'
               }
             >
@@ -268,15 +310,16 @@ export default function LibraryView(p: Props) {
                 ? 'Ищу на YouTube…'
                 : `Импорт из Яндекса → YouTube${hasYandexLikes ? ` · ${yandexLikes}` : ''}`}
             </button>
-          )}
+            </div>
+          </details>}
           {tracksTab && tab === 'likes' && p.likes.length > 0 && (
-            <button className="play-btn" onClick={() => filtered[0] && p.onPlay(filtered[0], filtered)}>
+            <button className="play-btn ui-action ui-action--primary" onClick={() => filtered[0] && p.onPlay(filtered[0], filtered, 'collection')}>
               Слушать всё
             </button>
           )}
-          {tracksTab && tab === 'history' && p.history.length > 0 && (
-            <button className="link-btn" onClick={p.onClearHistory}>
-              Очистить историю
+          {tracksTab && tab === 'history' && (
+            <button className="link-btn" onClick={()=>setClearAsk(true)}>
+              Очистить историю и музыкальную память
             </button>
           )}
         </div>
@@ -290,7 +333,7 @@ export default function LibraryView(p: Props) {
       )}
 
       <div
-        className="tabs"
+        className="tabs ui-tabs"
         role="tablist"
         aria-label="Разделы библиотеки"
         onKeyDown={onTabsKey}
@@ -299,7 +342,7 @@ export default function LibraryView(p: Props) {
           role="tab"
           aria-selected={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'likes'}
           tabIndex={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'likes' ? 0 : -1}
-          className={`tab${p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'likes' ? ' on' : ''}`}
+          className={`tab ui-chip${p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'likes' ? ' on' : ''}`}
           onClick={() => {
             p.onViewTab?.('tracks')
             setTab('likes')
@@ -312,7 +355,7 @@ export default function LibraryView(p: Props) {
           role="tab"
           aria-selected={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'albums'}
           tabIndex={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'albums' ? 0 : -1}
-          className={`tab${p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'albums' ? ' on' : ''}`}
+          className={`tab ui-chip${p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'albums' ? ' on' : ''}`}
           onClick={() => {
             p.onViewTab?.('tracks')
             setTab('albums')
@@ -325,7 +368,7 @@ export default function LibraryView(p: Props) {
           role="tab"
           aria-selected={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'history'}
           tabIndex={p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'history' ? 0 : -1}
-          className={`tab${p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'history' ? ' on' : ''}`}
+          className={`tab ui-chip${p.viewTab !== 'river' && p.viewTab !== 'map' && tab === 'history' ? ' on' : ''}`}
           onClick={() => {
             p.onViewTab?.('tracks')
             setTab('history')
@@ -338,7 +381,7 @@ export default function LibraryView(p: Props) {
           role="tab"
           aria-selected={p.viewTab === 'river'}
           tabIndex={p.viewTab === 'river' ? 0 : -1}
-          className={`tab lib-tab-extra${p.viewTab === 'river' ? ' on' : ''}`}
+          className={`tab ui-chip lib-tab-extra${p.viewTab === 'river' ? ' on' : ''}`}
           onClick={() => p.onViewTab?.('river')}
         >
           Река
@@ -347,11 +390,12 @@ export default function LibraryView(p: Props) {
           role="tab"
           aria-selected={p.viewTab === 'map'}
           tabIndex={p.viewTab === 'map' ? 0 : -1}
-          className={`tab lib-tab-extra${p.viewTab === 'map' ? ' on' : ''}`}
+          className={`tab ui-chip lib-tab-extra${p.viewTab === 'map' ? ' on' : ''}`}
           onClick={() => p.onViewTab?.('map')}
         >
           Карта
         </button>
+        <button className="tab ui-chip" data-route="saved" onClick={p.onSaved}>Сохранённые</button>
       </div>
 
       {p.viewTab === 'river' || p.viewTab === 'map' ? (
@@ -360,8 +404,8 @@ export default function LibraryView(p: Props) {
         </div>
       ) : (
         <>
-      <div className="library-tools">
-        <label className="library-search">
+      <div className="library-tools ui-form-row">
+        <label className="library-search ui-field ui-field--box">
           <IconSearch width={14} height={14} />
           <input
             value={query}
@@ -378,7 +422,7 @@ export default function LibraryView(p: Props) {
 
         {tab !== 'albums' ? (
           <select
-            className="library-sort"
+            className="library-sort ui-field ui-field--select"
             value={sort}
             onChange={(event) => setSort(event.target.value as Sort)}
             aria-label="Сортировка"
@@ -393,7 +437,7 @@ export default function LibraryView(p: Props) {
 
         {tab !== 'albums' ? (
           <button
-            className={`library-select${selecting ? ' on' : ''}`}
+            className={`library-select ui-action ui-action--secondary ui-action--compact${selecting ? ' on' : ''}`}
             onClick={() => setSelecting((value) => !value)}
             aria-pressed={selecting}
           >
@@ -402,14 +446,14 @@ export default function LibraryView(p: Props) {
         ) : null}
 
         {selecting && tab !== 'albums' && filtered.length > 0 ? (
-          <button className="library-select-all" onClick={toggleAll}>
+          <button className="library-select-all ui-action ui-action--secondary ui-action--compact" onClick={toggleAll}>
             {allSelected ? 'Снять все' : 'Выбрать все'}
           </button>
         ) : null}
 
         {tab === 'likes' && duplicates.length > 0 ? (
           <button
-            className={`library-dupes${confirmDupes ? ' confirm' : ''}`}
+            className={`library-dupes ui-action ui-action--secondary ui-action--compact${confirmDupes ? ' confirm' : ''}`}
             onClick={() => {
               if (!confirmDupes) {
                 setConfirmDupes(true)
@@ -430,7 +474,7 @@ export default function LibraryView(p: Props) {
           <div className="library-selection">
             <b>{selected.size} выбрано</b>
             <button
-              className={confirmUnlike ? 'library-selection-danger' : undefined}
+              className={`ui-action ui-action--secondary ui-action--compact${confirmUnlike ? ' library-selection-danger' : ''}`}
               onClick={() => {
                 const allLiked = selectedTracks.every((track) => p.likedIds.has(track.id))
                 if (allLiked && selectedTracks.length > 1 && !confirmUnlike) {
@@ -451,6 +495,7 @@ export default function LibraryView(p: Props) {
                 : 'В лайки'}
             </button>
             <button
+              className="ui-action ui-action--secondary ui-action--compact"
               onClick={() => {
                 for (const track of selectedTracks) p.onAddToQueue?.(track)
                 p.onToast(`В очередь: ${selectedTracks.length}`)
@@ -459,6 +504,7 @@ export default function LibraryView(p: Props) {
               В очередь
             </button>
             <button
+              className="ui-action ui-action--secondary ui-action--compact"
               onClick={() => {
                 void enqueueDownloads(selectedTracks.filter((track) => track.playable))
                 p.onToast(`Сохраняю локально: ${selectedTracks.length}`)
@@ -466,7 +512,7 @@ export default function LibraryView(p: Props) {
             >
               Скачать
             </button>
-            <button className="library-selection-clear" onClick={() => setSelected(new Set())}>
+            <button className="library-selection-clear ui-action ui-action--secondary ui-action--compact" onClick={() => setSelected(new Set())}>
               Снять
             </button>
           </div>
@@ -479,7 +525,7 @@ export default function LibraryView(p: Props) {
 
       {tab === 'albums' ? (
         albums.length === 0 ? (
-          <div className="empty">
+          <div className="empty ui-empty">
             <b>Пока нет сохранённых альбомов</b>
             Открой страницу альбома и нажми «Сохранить альбом» — он появится здесь для быстрого доступа.
           </div>
@@ -492,8 +538,8 @@ export default function LibraryView(p: Props) {
                   onClick={() => p.onOpenAlbum?.({ id: a.id, title: a.title, artist: a.artist })}
                   title={`Открыть альбом: ${a.title}`}
                 >
-                  <span className="saved-album-cover">
-                    {a.coverUrl ? <img src={a.coverUrl} alt="" loading="lazy" /> : null}
+                  <span className="saved-album-cover ui-cover ui-cover--tile">
+                    <CoverImage src={a.coverUrl} seed={a.id || a.title} />
                   </span>
                   <span className="saved-album-title">{a.title}</span>
                   <span className="saved-album-sub">
@@ -522,7 +568,7 @@ export default function LibraryView(p: Props) {
           </div>
         )
       ) : filtered.length === 0 ? (
-        <div className="empty">
+        <div className="empty ui-empty">
           <b>{tab === 'likes' ? 'Пока пусто' : 'Ещё ничего не слушал'}</b>
           {tab === 'likes'
             ? p.canImport

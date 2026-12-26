@@ -79,7 +79,8 @@ function sanitizeArtists(list: unknown): { id?: string; name: string }[] | undef
 export function sanitizeTrack(t: Track): Track {
   return {
     id: String(t.id),
-    provider: t.provider === 'yandex' ? 'yandex' : 'youtube',
+    provider: t.id?.startsWith('sc:') || t.provider === 'soundcloud' ? 'soundcloud'
+      : t.provider === 'yandex' ? 'yandex' : 'youtube',
     title: String(t.title ?? '').slice(0, 300),
     artist: String(t.artist ?? '').slice(0, 300),
     artistId: t.artistId ? String(t.artistId) : undefined,
@@ -111,8 +112,8 @@ export function parseLibraryFile(text: string): LibraryFile | null {
   if (!Array.isArray(data.likes) && !Array.isArray(data.history)) return null
   return {
     version: FILE_VERSION,
-    likes: Array.isArray(data.likes) ? (data.likes as LikedEntry[]).filter((e) => e?.track?.id) : [],
-    history: Array.isArray(data.history) ? (data.history as HistoryEntry[]).filter((e) => e?.track?.id) : []
+    likes: Array.isArray(data.likes) ? (data.likes as LikedEntry[]).filter((e) => typeof e?.track?.id === 'string' && e.track.id.trim()) : [],
+    history: Array.isArray(data.history) ? (data.history as HistoryEntry[]).filter((e) => typeof e?.track?.id === 'string' && e.track.id.trim()) : []
   }
 }
 
@@ -127,17 +128,23 @@ export interface LibraryState {
  * можно было проверить тестами и не потерять данные при битом файле.
  */
 export function loadLibrary(file: string): LibraryState {
+  const validEntry = (entry: LikedEntry | HistoryEntry) =>
+    typeof entry?.track?.id === 'string' && Boolean(entry.track.id.trim())
   const result = readJson<LibraryFile>(file, {
     fallback: empty(),
     validate: (value) => {
       const v = value as Partial<LibraryFile> | null
-      return Boolean(v && typeof v === 'object' && (Array.isArray(v.likes) || Array.isArray(v.history)))
+      return Boolean(v && Array.isArray(v.likes) && Array.isArray(v.history) &&
+        v.likes.every(validEntry) && v.history.every(validEntry))
     },
-    // Данные не теряем: сырой файл уезжает в `.corrupt` для ручного спасения.
-    // Работаем на пустом кэше, но сохранение блокируем (см. `blocked`) — иначе
-    // следующий flush затрёт файл пустым состоянием и живой `.bak` тоже.
-    onCorrupt: () => empty()
+    // При отсутствии исправной копии сохраняем уцелевшие записи.
+    onCorrupt: (_error, raw) => parseLibraryFile(raw) ?? empty()
   })
+  for (const entries of [result.value.likes, result.value.history]) {
+    for (const entry of entries) {
+      if (typeof entry.track.id === 'string' && entry.track.id.startsWith('sc:')) entry.track.provider = 'soundcloud'
+    }
+  }
   if (result.corruptRaw) quarantineCorrupt(file, result.corruptRaw)
   // файл восстановлен из `.bak` — сохранять можно, иначе первая же правка потеряется
   return { data: result.value, blocked: result.corrupt }
@@ -258,6 +265,10 @@ export function addHistory(track: Track): void {
   if (data.history.length > MAX_HISTORY) data.history.length = MAX_HISTORY
   blocked = false
   scheduleSave()
+}
+
+export function historyEntries(): HistoryEntry[] {
+  return load().history.map((e) => ({ track: e.track, playedAt: e.playedAt }))
 }
 
 export function clearHistory(): void {

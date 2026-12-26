@@ -1,3 +1,4 @@
+import { notify } from './notify'
 import { useSyncExternalStore } from 'react'
 import type { DownloadsSnapshot, Track } from '../../shared/types'
 
@@ -30,10 +31,15 @@ let initialized = false
  * Вызывается из `initStores()` в main.tsx, а не на импорте модуля: иначе
  * подписку нельзя снять (dev/HMR давал дубли слушателей и лишний IPC).
  */
-export function initDownloads(): () => void {
+export function initDownloads(onCompleted?: () => void): () => void {
   if (initialized) return () => undefined
   initialized = true
-  const off = window.undertow.onDownloadsState((next) => emit(next))
+  const off = window.undertow.onDownloadsState((next) => {
+    const done = new Set(state.items.filter((item) => item.status === 'done').map((item) => item.id))
+    const completed = next.items.some((item) => item.status === 'done' && !done.has(item.id))
+    emit(next)
+    if (completed) onCompleted?.()
+  })
   void refreshDownloads()
   return () => {
     initialized = false
@@ -53,11 +59,21 @@ export function refreshDownloads(): Promise<void> {
   return loading
 }
 
-export function enqueueDownloads(tracks: Track[]): Promise<DownloadsSnapshot> {
-  return window.undertow.downloadsEnqueue(tracks).then((snapshot) => {
-    emit(snapshot)
-    return snapshot
-  })
+export async function enqueueDownloads(tracks: Track[]): Promise<DownloadsSnapshot> {
+  let added = 0
+  let errors = 0
+  for (let i = 0; i < tracks.length; i += 200) {
+    const batch = tracks.slice(i, i + 200)
+    try {
+      const result = await window.undertow.downloadsEnqueue(batch)
+      added += result.added ?? 0
+      emit(result)
+    } catch {
+      errors += batch.length
+    }
+  }
+  notify(`В очереди новых треков: ${added}. Пропущено: ${tracks.length - added - errors}. Ошибок: ${errors}`, errors ? 'error' : 'info')
+  return state
 }
 
 export function pauseDownloads(): Promise<DownloadsSnapshot> {

@@ -3,7 +3,7 @@ import type { Track } from '../../../shared/types'
 import { IconCheck, IconDisc, IconDownload, IconHeart, IconListPlus, IconNote, IconPlay, IconPlus, IconWave, IconX } from './Icons'
 import { removeOffline, saveTrack, useOffline } from '../offline'
 import ArtistLine from './ArtistLine'
-import { coverAt } from '../covers'
+import CoverImage from './CoverImage'
 import { fmtTime } from '../format'
 
 interface Props {
@@ -45,7 +45,7 @@ interface Props {
   onSelect?: (track: Track, shiftKey: boolean) => void
 }
 
-const ROW_HEIGHT = 54
+const ROW_HEIGHT = 60
 const ROW_GAP = 2
 const VIRTUAL_MIN = 80
 const OVERSCAN = 6
@@ -150,6 +150,10 @@ export default function TrackList({
   const { listRef, start, end } = useVirtualRange(list.length, virtual)
   const visible = virtual ? list.slice(start, end) : list
   const step = ROW_HEIGHT + ROW_GAP
+  // Каскад появления — только у первых строк (индексы 0..13) и только пока список
+  // стоит наверху. В виртуальном списке окно сдвигается при скролле, и если
+  // вешать анимацию на «первые 14 в DOM», она срабатывала у строк посреди экрана.
+  const enterFromTop = !virtual || start === 0
   return (
     <div
       ref={listRef}
@@ -176,10 +180,19 @@ export default function TrackList({
             // (лайк/скачать/в плейлист). Клик мышью работает по всей строке,
             // клавиатура — через кнопку-индекс и колонку действий.
             role="listitem"
-            className={`track${ranked ? ' ranked' : ''}${isCurrent ? ' playing' : ''}${
-              t.playable ? '' : ' locked'
-            }${dragging === i ? ' dragging' : ''}${selection?.has(t.id) ? ' selected' : ''}`}
-            style={virtual ? { top: i * step, height: ROW_HEIGHT } : undefined}
+            className={`track ui-row${enterFromTop && i < 14 ? ' row-enter' : ''}${ranked ? ' ranked' : ''}${
+              isCurrent ? ' playing' : ''
+            }${t.playable ? '' : ' locked'}${dragging === i ? ' dragging' : ''}${
+              selection?.has(t.id) ? ' selected' : ''
+            }`}
+            style={
+              virtual || (enterFromTop && i < 14)
+                ? {
+                    ...(virtual ? { top: i * step, height: ROW_HEIGHT } : null),
+                    ...(enterFromTop && i < 14 ? ({ '--row-i': i } as CSSProperties) : null)
+                  }
+                : undefined
+            }
             aria-posinset={virtual ? i + 1 : undefined}
             aria-setsize={virtual ? list.length : undefined}
             onClick={(e) => {
@@ -262,11 +275,7 @@ export default function TrackList({
               )}
             </button>
 
-            {t.coverUrl ? (
-              <img className="track-cover" src={coverAt(t.coverUrl, 80)} alt="" loading="lazy" decoding="async" />
-            ) : (
-              <span className="track-cover" />
-            )}
+            <CoverImage className="track-cover ui-cover ui-cover--small" src={t.coverUrl} seed={t.id || t.title} />
 
             <span className="track-text">
               <span className="track-title-row">
@@ -277,7 +286,7 @@ export default function TrackList({
                   </span>
                 ) : null}
                 {showSource && (
-                  <span className={`src-pill ${source.cls}`} title={source.title}>
+                  <span className={`src-pill ui-badge ${source.cls}`} title={source.title}>
                     {source.label}
                   </span>
                 )}
@@ -292,7 +301,7 @@ export default function TrackList({
             <span className="track-actions">
               {onSimilar ? (
                 <button
-                  className="row-action similar-track"
+                  className="row-action ui-action ui-action--icon ui-action--compact similar-track"
                   title="Похожее: радио от этого трека"
                   onClick={(e) => {
                     e.stopPropagation()
@@ -304,7 +313,7 @@ export default function TrackList({
               ) : null}
               {onAddToPlaylist ? (
                 <button
-                  className="row-action add-playlist"
+                  className="row-action ui-action ui-action--icon ui-action--compact add-playlist"
                   title="Добавить в плейлист"
                   onClick={(e) => {
                     e.stopPropagation()
@@ -316,7 +325,7 @@ export default function TrackList({
               ) : null}
               {onAddToQueue && t.playable ? (
                 <button
-                  className="row-action add-queue"
+                  className="row-action ui-action ui-action--icon ui-action--compact add-queue"
                   title="Добавить в очередь"
                   onClick={(e) => {
                     e.stopPropagation()
@@ -329,7 +338,7 @@ export default function TrackList({
               {onOpenAlbum ? (
                 t.album ? (
                   <button
-                    className="row-action open-album"
+                    className="row-action ui-action ui-action--icon ui-action--compact open-album"
                     title={`Открыть альбом: ${t.album}`}
                     onClick={(e) => {
                       e.stopPropagation()
@@ -345,12 +354,12 @@ export default function TrackList({
                   </button>
                 ) : (
                   // пустой слот: без него у треков без альбома уезжают колонки
-                  <span className="row-action placeholder" aria-hidden="true" />
+                  <span className="row-action ui-action ui-action--icon ui-action--compact placeholder" aria-hidden="true" />
                 )
               ) : null}
               {t.playable ? (
                 <button
-                  className={`row-action save-track${offline.ids.has(t.id) ? ' on' : ''}${
+                  className={`row-action ui-action ui-action--icon ui-action--compact save-track${offline.ids.has(t.id) ? ' on' : ''}${
                     offline.progress[t.id] ? ' saving' : ''
                   }`}
                   title={
@@ -378,7 +387,7 @@ export default function TrackList({
               ) : null}
               {onLike ? (
                 <button
-                  className={`like-btn${liked ? ' on' : ''}`}
+                  className={`like-btn ui-action ui-action--icon ui-action--compact${liked ? ' on' : ''}`}
                   title={liked ? 'Убрать из «Мне нравится»' : 'Мне нравится'}
                   aria-pressed={liked}
                   onClick={(e) => {
@@ -391,7 +400,7 @@ export default function TrackList({
               ) : null}
               {onRemoveTrack ? (
                 <button
-                  className="row-action remove-track"
+                  className="row-action ui-action ui-action--icon ui-action--compact remove-track"
                   title="Убрать из плейлиста"
                   onClick={(e) => {
                     e.stopPropagation()

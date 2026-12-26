@@ -28,13 +28,13 @@ export default function CloseDialog({ onTray, onQuit, onCancel }: Props): JSX.El
 
   return (
     <div
-      className="close-layer"
+      className="close-layer ui-backdrop"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onCancel()
       }}
     >
       <div
-        className="close-card"
+        className="close-card ui-surface ui-surface--raised"
         ref={card}
         role="dialog"
         aria-modal="true"
@@ -48,7 +48,7 @@ export default function CloseDialog({ onTray, onQuit, onCancel }: Props): JSX.El
             <span className="close-dot" />
             Undertow
           </span>
-          <button className="close-x" onClick={onCancel} title="Остаться" aria-label="Остаться">
+          <button className="close-x ui-action ui-action--icon ui-action--compact" onClick={onCancel} title="Остаться" aria-label="Остаться">
             <IconClose width={14} height={14} />
           </button>
         </div>
@@ -63,17 +63,17 @@ export default function CloseDialog({ onTray, onQuit, onCancel }: Props): JSX.El
           Музыка продолжит играть, если свернуть в трей. Полный выход остановит воспроизведение.
         </p>
 
-        <div className="close-actions">
-          <button ref={primary} className="close-primary" onClick={onTray}>
+        <div className="close-actions ui-action-row">
+          <button ref={primary} className="close-primary ui-action ui-action--primary" onClick={onTray}>
             <IconShrink width={15} height={15} />
             Свернуть в трей
           </button>
-          <button className="close-danger" onClick={onQuit}>
+          <button className="close-danger ui-action ui-action--secondary ui-action--danger" onClick={onQuit}>
             <IconX width={14} height={14} />
             Закрыть приложение
           </button>
         </div>
-        <button className="close-cancel" onClick={onCancel}>
+        <button className="close-cancel ui-action ui-action--secondary" onClick={onCancel}>
           Остаться
         </button>
 

@@ -423,17 +423,17 @@ export default function CommandPalette({
   let flatIndex = -1
 
   return (
-    <div className="palette-backdrop" onMouseDown={onClose}>
+    <div className="palette-backdrop ui-backdrop" onMouseDown={onClose}>
       <div
         ref={dialogRef}
-        className="palette"
+        className="palette ui-surface ui-surface--raised"
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={onKeyDown}
         role="dialog"
         aria-modal="true"
         aria-label={mode === 'library' ? 'Поиск по библиотеке' : 'Командная палитра'}
       >
-        <div className="palette-search">
+        <div className="palette-search ui-field ui-field--box">
           <IconSearch width={17} height={17} />
           <input
             ref={inputRef}
@@ -447,7 +447,7 @@ export default function CommandPalette({
 
         <div className="palette-list" ref={listRef}>
           {items.length === 0 && (
-            <div className="palette-empty">
+            <div className="palette-empty ui-empty">
               {loaded ? 'Ничего не нашлось. Попробуйте другое название.' : 'Загружаю библиотеку…'}
             </div>
           )}
@@ -465,7 +465,7 @@ export default function CommandPalette({
                     <button
                       key={item.id}
                       data-index={index}
-                      className={`palette-item${index === active ? ' active' : ''}`}
+                      className={`palette-item ui-row${index === active ? ' active' : ''}`}
                       onMouseEnter={() => setActive(index)}
                       onClick={() => run(item)}
                     >

@@ -78,6 +78,7 @@ function deleteClientFile(): void {
 const streamCache = new LruCache<ResolvedStream>({ max: 300 })
 
 interface ScUser {
+  verified?: boolean
   username?: string
   permalink_url?: string
   avatar_url?: string
@@ -90,6 +91,7 @@ interface ScTranscoding {
 }
 
 interface ScTrack {
+  playback_count?: number
   id?: number
   title?: string
   permalink_url?: string
@@ -99,7 +101,7 @@ interface ScTrack {
   streamable?: boolean
   policy?: string
   user?: ScUser
-  publisher_metadata?: { artist?: string }
+  publisher_metadata?: { artist?: string; album_title?: string }
   media?: { transcodings?: ScTranscoding[] }
 }
 
@@ -324,10 +326,12 @@ function toTrack(t: ScTrack): Track | null {
     : t.user?.avatar_url?.replace('-large', '-t500x500')
   return {
     id: `sc:${id}`,
+    plays: t.playback_count,
+    verified: t.user?.verified === true,
     provider: 'soundcloud',
     title,
     artist,
-    album: undefined,
+    album: typeof t.publisher_metadata?.album_title === 'string' ? t.publisher_metadata.album_title : undefined,
     durationSec,
     coverUrl: cover,
     kind: 'song',
@@ -349,6 +353,13 @@ export async function search(query: string, limit = 20, offset = 0, signal?: Abo
     signal
   )
   return (data.collection ?? []).map(toTrack).filter((t): t is Track => Boolean(t))
+}
+
+export async function relatedTracks(trackId: string, signal?: AbortSignal): Promise<Track[]> {
+  if (!/^sc:\d+$/.test(trackId)) return []
+  const data = await api<{ collection?: ScTrack[] } | ScTrack[]>(
+    '/tracks/' + trackId.slice(3) + '/related', { limit: 30 }, signal)
+  return (Array.isArray(data) ? data : data.collection ?? []).map(toTrack).filter((t): t is Track => Boolean(t))
 }
 
 const resolving = new Map<string, Promise<ResolvedStream>>()
@@ -396,12 +407,13 @@ async function resolveInner(id: string, fresh: boolean, signal?: AbortSignal): P
   const bitrateKbps = chosen.preset?.includes('160') ? 160 : chosen.preset?.includes('96') ? 96 : undefined
   // S6: TTL из ссылки, если сервер его указал; иначе консервативный HLS_TTL_MS.
   const ttlMs = Math.max(60_000, Math.min(ttlFromExpire(data.url, HLS_TTL_MS) ?? HLS_TTL_MS, HLS_TTL_MS))
+  const rawMime = chosen.format?.mime_type ?? 'audio/mpeg'
+  const codecMatch = /codecs?\s*=\s*"?([^";]+)/i.exec(rawMime)
   const stream: ResolvedStream = {
     url: data.url,
-    mime: hls
-      ? 'application/vnd.apple.mpegurl'
-      : (chosen.format?.mime_type ?? 'audio/mpeg').split(';')[0],
+    mime: hls ? 'application/vnd.apple.mpegurl' : rawMime.split(';')[0],
     bitrateKbps,
+    codec: codecMatch ? codecMatch[1] : undefined,
     hls,
     ttlMs,
     source: 'soundcloud'

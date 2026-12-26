@@ -81,6 +81,9 @@ export function parseYoutubeLink(raw: string): YoutubeLink | null {
   if (videoId) return VIDEO_RE.test(videoId) ? { kind: 'video', id: videoId } : null
 
   if (head === 'playlist' || list) {
+    // Радио-миксы YouTube (`list=RD…`) не являются плейлистом: по ним
+    // нельзя однозначно понять, что включить.
+    if (list.startsWith('RD')) return null
     if (ALBUM_PLAYLIST_RE.test(list)) return { kind: 'albumPlaylist', id: list }
     if (PLAYLIST_RE.test(list)) return { kind: 'playlist', id: list }
     return null

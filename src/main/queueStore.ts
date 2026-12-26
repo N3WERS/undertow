@@ -12,6 +12,7 @@
  * перезапуска «воскресала» бы из старого файла. Старше двух недель очередь
  * не восстанавливаем: за это время она уже неактуальна.
  */
+import { queueWindow } from '../shared/queueWindow'
 import { app } from 'electron'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -72,7 +73,8 @@ function cleanTrack(t: Track): Track | null {
   if (!id || !title) return null
   return {
     id,
-    provider: t.provider === 'yandex' ? 'yandex' : 'youtube',
+    provider:
+      id.startsWith('sc:') || t.provider === 'soundcloud' ? 'soundcloud' : t.provider === 'yandex' ? 'yandex' : 'youtube',
     title,
     artist: String(t.artist ?? '').slice(0, 300),
     artistId: t.artistId ? String(t.artistId) : undefined,
@@ -99,14 +101,18 @@ export function parseQueueFile(input: unknown, now = Date.now()): QueueFile | nu
   if (json.v !== FILE_VERSION || !Array.isArray(json.tracks)) return null
   const at = Number(json.at)
   if (!Number.isFinite(at) || at <= 0 || now - at > MAX_AGE_MS) return null
-  const tracks = json.tracks
-    .map((t) => cleanTrack(t as Track))
-    .filter((t): t is Track => t !== null)
-    .slice(0, MAX_TRACKS)
+  const window = queueWindow(json.tracks, Number(json.index), MAX_TRACKS)
+  const tracks: Track[] = []
+  let index = 0
+  for (const [i, raw] of window.tracks.entries()) {
+    if (i === window.index) index = tracks.length
+    const track = cleanTrack(raw)
+    if (track) tracks.push(track)
+  }
   return {
     v: FILE_VERSION,
     at,
-    index: tracks.length ? Math.max(0, Math.min(Math.floor(Number(json.index) || 0), tracks.length - 1)) : 0,
+    index: Math.max(0, Math.min(index, tracks.length - 1)),
     shuffled: Boolean(json.shuffled),
     tracks
   }
@@ -156,21 +162,7 @@ export function flush(): void {
 
 /** Полная замена сохранённой очереди (при изменении состава). */
 export function save(input: { tracks: Track[]; index: number; shuffled: boolean }): void {
-  const tracks = Array.isArray(input?.tracks)
-    ? input.tracks
-        .map((t) => cleanTrack(t))
-        .filter((t): t is Track => t !== null)
-        .slice(0, MAX_TRACKS)
-    : []
-  // Пустая очередь — тоже состояние: сохраняем её явно, чтобы очистка
-  // пережила перезапуск (раньше `save([])` просто ничего не делал).
-  state = {
-    v: FILE_VERSION,
-    at: Date.now(),
-    index: tracks.length ? Math.max(0, Math.min(Math.floor(Number(input.index) || 0), tracks.length - 1)) : 0,
-    shuffled: Boolean(input.shuffled),
-    tracks
-  }
+  state = parseQueueFile({ ...input, v: FILE_VERSION, at: Date.now() })
   loaded = true
   scheduleSave()
 }

@@ -11,7 +11,8 @@
 import { app } from 'electron'
 import path from 'node:path'
 import type { Track } from './providers/types'
-import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
+import { sanitizeTrack as libraryTrack } from './library'
+import { quarantineCorrupt, readJson, jsonTransactions } from './jsonStore'
 
 export interface PlaylistSummary {
   id: string
@@ -41,7 +42,6 @@ interface Store {
 }
 
 const FILE_VERSION = 1
-const MAX_PLAYLISTS = 200
 const MAX_TRACKS = 3000
 const MAX_TITLE = 80
 
@@ -53,28 +53,7 @@ function file(): string {
 
 function sanitizeTrack(raw: Track): Track | null {
   if (!raw || typeof raw.id !== 'string' || !raw.title) return null
-  return {
-    id: raw.id,
-    provider: raw.provider === 'yandex' ? 'yandex' : 'youtube',
-    title: String(raw.title).slice(0, 300),
-    artist: String(raw.artist ?? '').slice(0, 300),
-    artistId: raw.artistId ? String(raw.artistId) : undefined,
-    artists: Array.isArray(raw.artists)
-      ? raw.artists
-          .filter((a) => a && typeof a.name === 'string')
-          .slice(0, 12)
-          .map((a) => ({ id: a.id ? String(a.id) : undefined, name: String(a.name).slice(0, 200) }))
-      : undefined,
-    album: raw.album ? String(raw.album).slice(0, 300) : undefined,
-    year: raw.year ? String(raw.year).slice(0, 4) : undefined,
-    albumId: raw.albumId ? String(raw.albumId) : undefined,
-    durationSec:
-      typeof raw.durationSec === 'number' && Number.isFinite(raw.durationSec) ? raw.durationSec : null,
-    coverUrl: typeof raw.coverUrl === 'string' ? raw.coverUrl : undefined,
-    kind: raw.kind ?? 'song',
-    subtitle: raw.subtitle ? String(raw.subtitle).slice(0, 300) : undefined,
-    playable: raw.playable !== false
-  }
+  return libraryTrack(raw)
 }
 
 function load(): Store {
@@ -103,11 +82,7 @@ function load(): Store {
   return cache
 }
 
-function save(): void {
-  if (!cache) return
-  // jsonStore: очередь записей по файлу, уникальный tmp, fsync и `.bak`
-  void writeJson(file(), cache)
-}
+const change = jsonTransactions(file, load, (next) => { cache = next })
 
 function summary(p: Stored): PlaylistSummary {
   return {
@@ -131,43 +106,45 @@ export function get(id: string): Playlist | null {
   return p ? { ...summary(p), tracks: [...p.tracks], createdAt: p.createdAt } : null
 }
 
-export function create(title: string, tracks: Track[] = []): Playlist {
-  const store = load()
+export function create(title: string, tracks: Track[] = []): Promise<Playlist> {
   const clean = tracks.map(sanitizeTrack).filter((t): t is Track => Boolean(t))
-  const playlist: Stored = {
-    id: `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
-    title: (title.trim() || 'Новый плейлист').slice(0, MAX_TITLE),
-    tracks: dedupe(clean),
-    createdAt: Date.now(),
-    updatedAt: Date.now()
-  }
-  store.items.unshift(playlist)
-  if (store.items.length > MAX_PLAYLISTS) store.items.length = MAX_PLAYLISTS
-  save()
-  return { ...summary(playlist), tracks: playlist.tracks, createdAt: playlist.createdAt }
+  return change((store) => {
+    const playlist: Stored = {
+      id: `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      title: (title.trim() || 'Новый плейлист').slice(0, MAX_TITLE),
+      tracks: dedupe(clean),
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    }
+    store.items.unshift(playlist)
+    return { ...summary(playlist), tracks: [...playlist.tracks], createdAt: playlist.createdAt }
+  })
 }
 
-export function rename(id: string, title: string): Playlist | null {
-  const p = load().items.find((x) => x.id === id)
-  if (!p) return null
-  const next = title.trim().slice(0, MAX_TITLE)
-  if (next) {
+function update(id: string, edit: (p: Stored) => boolean): Promise<Playlist | null> {
+  return change((store) => {
+    const p = store.items.find((x) => x.id === id)
+    if (!p) return null
+    if (edit(p)) p.updatedAt = Date.now()
+    return { ...summary(p), tracks: [...p.tracks], createdAt: p.createdAt }
+  })
+}
+
+export function rename(id: string, title: string): Promise<Playlist | null> {
+  return update(id, (p) => {
+    const next = title.trim().slice(0, MAX_TITLE)
+    if (!next) return false
     p.title = next
-    p.updatedAt = Date.now()
-    save()
-  }
-  return get(id)
+    return true
+  })
 }
 
-export function remove(id: string): boolean {
-  const store = load()
-  const before = store.items.length
-  store.items = store.items.filter((p) => p.id !== id)
-  if (store.items.length !== before) {
-    save()
-    return true
-  }
-  return false
+export function remove(id: string): Promise<boolean> {
+  return change((store) => {
+    const before = store.items.length
+    store.items = store.items.filter((p) => p.id !== id)
+    return store.items.length !== before
+  })
 }
 
 function dedupe(tracks: Track[]): Track[] {
@@ -177,53 +154,44 @@ function dedupe(tracks: Track[]): Track[] {
     if (seen.has(t.id)) continue
     seen.add(t.id)
     out.push(t)
-    if (out.length >= MAX_TRACKS) break
+    if (out.length > MAX_TRACKS) throw new Error(`В одном плейлисте может быть до ${MAX_TRACKS} треков`)
   }
   return out
 }
 
-/** Добавляет треки в конец, пропуская уже имеющиеся. Возвращает сколько новых. */
-export function addTracks(id: string, tracks: Track[]): number {
-  const p = load().items.find((x) => x.id === id)
-  if (!p) return 0
-  const have = new Set(p.tracks.map((t) => t.id))
-  let added = 0
-  for (const raw of tracks) {
-    const t = sanitizeTrack(raw)
-    if (!t || have.has(t.id) || p.tracks.length >= MAX_TRACKS) continue
-    have.add(t.id)
-    p.tracks.push(t)
-    added++
-  }
-  if (added) {
-    p.updatedAt = Date.now()
-    save()
-  }
+/** Возвращаем именно добавленные треки для сигналов рекомендаций. */
+export async function addTracks(id: string, tracks: Track[]): Promise<Track[]> {
+  const added: Track[] = []
+  await update(id, (p) => {
+    const have = new Set(p.tracks.map((t) => t.id))
+    for (const raw of tracks) {
+      const t = sanitizeTrack(raw)
+      if (!t || have.has(t.id)) continue
+      if (p.tracks.length >= MAX_TRACKS) throw new Error(`В одном плейлисте может быть до ${MAX_TRACKS} треков`)
+      have.add(t.id)
+      p.tracks.push(t)
+      added.push(t)
+    }
+    return added.length > 0
+  })
   return added
 }
 
-export function removeTrack(id: string, trackId: string): Playlist | null {
-  const p = load().items.find((x) => x.id === id)
-  if (!p) return null
-  const before = p.tracks.length
-  p.tracks = p.tracks.filter((t) => t.id !== trackId)
-  if (p.tracks.length !== before) {
-    p.updatedAt = Date.now()
-    save()
-  }
-  return get(id)
+export function removeTrack(id: string, trackId: string): Promise<Playlist | null> {
+  return update(id, (p) => {
+    const before = p.tracks.length
+    p.tracks = p.tracks.filter((t) => t.id !== trackId)
+    return p.tracks.length !== before
+  })
 }
 
-/** Перемещение внутри плейлиста (`to` — индекс в списке после удаления). */
-export function reorder(id: string, from: number, to: number): Playlist | null {
-  const p = load().items.find((x) => x.id === id)
-  if (!p) return null
-  if (from < 0 || from >= p.tracks.length || to < 0 || to >= p.tracks.length || from === to) return get(id)
-  const [row] = p.tracks.splice(from, 1)
-  p.tracks.splice(to, 0, row)
-  p.updatedAt = Date.now()
-  save()
-  return get(id)
+export function reorder(id: string, from: number, to: number): Promise<Playlist | null> {
+  return update(id, (p) => {
+    if (from < 0 || from >= p.tracks.length || to < 0 || to >= p.tracks.length || from === to) return false
+    const [row] = p.tracks.splice(from, 1)
+    p.tracks.splice(to, 0, row)
+    return true
+  })
 }
 
 /** JSON для экспорта: и плейлисты, и их треки, с версией формата. */

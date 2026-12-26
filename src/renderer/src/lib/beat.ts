@@ -177,25 +177,25 @@ function schedule<T>(task: () => Promise<T>): Promise<T> {
 async function download(url: string): Promise<ArrayBuffer | null> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
-  let response: Response
   try {
-    response = await fetch(url, { signal: controller.signal })
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timer)
-  }
-  if (!response.ok) return null
+    const response = await fetch(url, { signal: controller.signal })
+    if (!response.ok) return null
 
-  const declared = Number(response.headers.get('content-length'))
-  if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) return null
+    const declared = Number(response.headers.get('content-length'))
+    if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) {
+      controller.abort()
+      return null
+    }
 
-  try {
     const buffer = await response.arrayBuffer()
     if (buffer.byteLength === 0 || buffer.byteLength > MAX_DOWNLOAD_BYTES) return null
     return buffer
   } catch {
     return null
+  } finally {
+    // Таймер должен покрывать и чтение тела: иначе зависший поток
+    // навсегда занимает слот MAX_PARALLEL и не даёт посчитать сетку.
+    clearTimeout(timer)
   }
 }
 

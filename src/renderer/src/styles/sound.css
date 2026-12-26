@@ -1,6 +1,16 @@
-/* ============================ Звук: EQ и переход ========================= */
+/* ============================ Звук: профили и переход ==================== */
+
+.crossfade-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(260px, 34vw, 360px);
+  align-items: center;
+  gap: 4px 24px;
+  padding-block: 10px;
+}
 
 .range-label {
+  font-size: 14px;
+  font-weight: 600;
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -9,7 +19,7 @@
 
 .range-label b {
   color: var(--accent);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -22,305 +32,13 @@
 }
 
 .range-scale {
+  grid-column: 2;
   display: flex;
   justify-content: space-between;
   margin-top: -3px;
   color: var(--text-mute);
-  font-size: 9.5px;
+  font-size: 12px;
   letter-spacing: 0.02em;
-}
-
-.eq-block {
-  margin-top: 20px;
-  padding-top: 18px;
-  border-top: 1px solid var(--line);
-}
-
-.eq-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.eq-switch {
-  flex: 1;
-}
-
-.eq-reset {
-  flex: none;
-  padding: 3px 0;
-  border: 0;
-  background: none;
-  color: var(--text-mute);
-  font: inherit;
-  font-size: 10.5px;
-  cursor: pointer;
-}
-
-.eq-reset:hover {
-  color: var(--text);
-}
-
-.eq-presets {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin: 12px 0 14px;
-}
-
-.eq-preset {
-  padding: 5px 10px;
-  border: 1px solid var(--line);
-  border-radius: 99px;
-  background: rgba(255, 255, 255, 0.025);
-  color: var(--text-mute);
-  font: inherit;
-  font-size: 10.5px;
-  cursor: pointer;
-  transition:
-    color 0.15s ease,
-    border-color 0.15s ease,
-    background 0.15s ease;
-}
-
-.eq-preset:hover {
-  color: var(--text);
-  border-color: var(--line-strong);
-}
-
-.eq-preset.on {
-  color: var(--accent);
-  border-color: rgba(55, 214, 207, 0.4);
-  background: rgba(55, 214, 207, 0.08);
-}
-
-.eq-bands {
-  display: grid;
-  grid-template-columns: repeat(10, minmax(30px, 1fr));
-  gap: 4px;
-  padding: 12px 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: rgba(3, 7, 11, 0.32);
-}
-
-.eq-band {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-
-.eq-band input[type='range'] {
-  writing-mode: vertical-lr;
-  direction: rtl;
-  width: 18px;
-  height: 104px;
-  margin: 0;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-
-.eq-gain {
-  color: var(--text);
-  font-size: 9.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-.eq-hz {
-  color: var(--text-mute);
-  font-size: 9px;
-  letter-spacing: -0.02em;
-  white-space: nowrap;
-}
-
-.eq-preamp {
-  display: grid;
-  grid-template-columns: 62px 1fr 50px;
-  align-items: center;
-  gap: 12px;
-  margin-top: 12px;
-}
-
-.eq-preamp label {
-  color: var(--text-mute);
-  font-size: 10.5px;
-}
-
-.eq-preamp input[type='range'] {
-  width: 100%;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-
-.eq-preamp b {
-  color: var(--text);
-  font-size: 10.5px;
-  font-weight: 500;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.eq-note {
-  margin: 8px 0 0;
-  color: var(--text-mute);
-  font-size: 10px;
-  line-height: 1.45;
-}
-
-.eq-block.off .eq-presets,
-.eq-block.off .eq-bands,
-.eq-block.off .eq-preamp,
-.eq-block.off .eq-note {
-  opacity: 0.42;
-}
-
-/* --------- эквалайзер из нижней панели: компактное окно у кнопки ---------- */
-.eq-wrap {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-
-.eq-on-dot {
-  position: absolute;
-  right: 3px;
-  bottom: 3px;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 6px rgba(55, 214, 207, 0.7);
-}
-
-.eq-pop {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 52px);
-  z-index: 46;
-  width: 392px;
-  max-width: calc(100vw - 36px);
-  padding: 0;
-  overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  border-radius: 16px;
-  background: linear-gradient(180deg, #101923 0%, #0a1017 100%);
-  box-shadow:
-    0 24px 60px rgba(0, 0, 0, 0.6),
-    0 0 0 1px rgba(55, 214, 207, 0.04);
-}
-
-.eq-pop-head {
-  padding: 11px 12px 10px 13px;
-}
-
-.eq-pop-head .panel-art.eq-art {
-  background: linear-gradient(135deg, rgba(55, 214, 207, 0.2), rgba(111, 140, 255, 0.12));
-  color: rgba(230, 252, 250, 0.82);
-}
-
-.eq-pop-actions {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-}
-
-.eq-pop-actions .eq-close {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-}
-
-.eq-pop-body {
-  padding: 10px 12px 12px;
-}
-
-.eq-power {
-  flex: none;
-  min-width: 46px;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid var(--line-strong);
-  border-radius: 99px;
-  background: transparent;
-  color: var(--text-mute);
-  font: inherit;
-  font-size: 9.5px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  cursor: pointer;
-  transition:
-    color 0.15s ease,
-    border-color 0.15s ease,
-    background 0.15s ease;
-}
-
-.eq-power.on {
-  color: var(--accent);
-  border-color: rgba(55, 214, 207, 0.36);
-  background: rgba(55, 214, 207, 0.08);
-}
-
-.eq-pop-presets {
-  margin: 0 0 10px;
-  padding: 0 1px 9px;
-  border-bottom: 1px solid var(--line);
-}
-
-.eq-pop-preset {
-  font-size: 10px;
-  padding: 3px 8px;
-}
-
-.eq-pop-bands {
-  padding: 9px 6px 8px;
-  transition: opacity 0.18s ease;
-}
-
-.eq-pop-bands.is-off {
-  opacity: 0.48;
-}
-
-.eq-pop-bands .eq-band input[type='range'] {
-  height: 76px;
-}
-
-.eq-pop-bands .eq-gain {
-  font-size: 9px;
-}
-
-.eq-pop-bands .eq-hz {
-  font-size: 8.5px;
-}
-
-.eq-pop-foot {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  margin-top: 9px;
-}
-
-.eq-pop-preamp {
-  flex: 1;
-  display: grid;
-  grid-template-columns: 50px 1fr 44px;
-  gap: 9px;
-  margin: 0;
-}
-
-.eq-pop-preamp label {
-  font-size: 9.5px;
-}
-
-.eq-pop-preamp b {
-  font-size: 9.5px;
-}
-
-.eq-pop-foot .eq-reset {
-  font-size: 10px;
 }
 
 /* ---------------- Течение: жанры, новизна, семена, обратная связь ---------- */
@@ -343,7 +61,7 @@
   gap: 6px;
   margin-top: 9px;
   max-width: 100%;
-  color: rgba(55, 214, 207, 0.78);
+  color: rgba(134, 225, 215, 0.78);
   font-size: 10px;
   white-space: nowrap;
   overflow: hidden;
@@ -375,7 +93,7 @@
   background: transparent;
   color: var(--text-mute);
   font: inherit;
-  font-size: 9.5px;
+  font-size: 12px;
   cursor: pointer;
   transition:
     color 0.15s ease,
@@ -391,7 +109,7 @@
 
 .flow-feedback button:first-child:hover:not(:disabled) {
   color: var(--accent);
-  border-color: rgba(55, 214, 207, 0.35);
+  border-color: rgba(134, 225, 215, 0.35);
 }
 
 .flow-feedback button:last-child:hover:not(:disabled) {
@@ -407,20 +125,327 @@
 /* Идея 12: бейдж последнего DJ-стыка рядом с качеством потока. */
 .dj-chip {
   flex: none;
-  padding: 1px 6px;
-  border: 1px solid rgba(55, 214, 207, 0.22);
-  border-radius: 99px;
-  background: rgba(55, 214, 207, 0.06);
-  color: #7fd9d4;
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
-.dj-chip.synced {
-  border-color: rgba(55, 214, 207, 0.42);
-  background: rgba(55, 214, 207, 0.11);
-  color: #9df2ed;
+/* Идеальный звук: параметрический профиль, устройства и метаданные. */
+.sound-panel {
+  margin-top: 16px;
+  padding: 18px;
+}
+
+.sound-panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.sound-panel-head h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+
+.sound-panel-head p {
+  margin: 0;
+  color: var(--text-mute);
+  font-size: 12px;
+  max-width: 620px;
+  line-height: 1.45;
+}
+
+.sound-profile-tabs {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.sound-tab,
+.sound-mini,
+.sound-reset {
+  cursor: pointer;
+}
+
+.sound-device-row {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  margin-top: 14px;
+}
+
+.sound-device-select {
+  flex: 0 1 clamp(260px, 32vw, 400px);
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 220px;
+  font-size: 12px;
+  color: var(--text-mute);
+}
+
+.sound-device-select select { width: 100%; }
+
+.sound-device-info {
+  overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-mute);
+  flex: 1;
+  min-width: 220px;
+}
+
+.sound-device-info b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.sound-profile-box {
+  container: sound-profile / inline-size;
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 13px;
+  background: rgba(0, 0, 0, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.sound-profile-head .sound-switch { flex: 1; }
+
+.sound-profile-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* Пресеты «Идеального звука» (перенесены из эквалайзера). */
+.sound-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+}
+.sound-presets-label {
+  margin-right: 2px;
+  color: var(--ut-soft);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.sound-preset {
+  min-width: 0;
+}
+
+.sound-graph-wrap {
+  margin: 12px 0;
+}
+
+.sound-graph {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.sound-graph-bg {
+  fill: rgba(255, 255, 255, 0.025);
+  stroke: rgba(255, 255, 255, 0.08);
+}
+
+.sound-grid {
+  stroke: rgba(255, 255, 255, 0.07);
+  stroke-width: 1;
+}
+
+.sound-grid.zero {
+  stroke: rgba(255, 255, 255, 0.2);
+}
+
+.sound-axis {
+  fill: var(--text-mute);
+  font-size: 9px;
+}
+
+.sound-curve {
+  stroke: var(--accent);
+  stroke-width: 2.2;
+  stroke-linejoin: round;
+}
+
+.sound-graph-note,
+.sound-hint {
+  color: var(--text-mute);
+  font-size: 12px;
+  line-height: 1.45;
+  margin-top: 6px;
+}
+
+.sound-bands {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sound-bands.off input:disabled {
+  opacity: .6;
+  cursor: default;
+}
+
+.sound-band {
+  padding: 9px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sound-band-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12px;
+  color: var(--text-mute);
+}
+
+.sound-band-head b {
+  color: var(--text);
+  font-size: 12px;
+  width: 100%;
+}
+
+.sound-band label,
+.sound-extra label {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-mute);
+}
+
+.sound-band input[type='range'],
+.sound-extra input[type='range'] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.sound-extra {
+  border-color: rgba(134, 225, 215, 0.16);
+  background: rgba(134, 225, 215, 0.035);
+}
+
+.sound-extra label {
+  grid-template-columns: 146px minmax(0, 1fr);
+}
+
+.sound-band input[type='range'] {
+  margin: 0;
+  min-width: 0;
+}
+
+.sound-extra label span {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.sound-extra b {
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.sound-info-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.sound-info {
+  overflow-wrap: anywhere;
+  padding: 11px 12px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 12px;
+  color: var(--text-mute);
+}
+
+.sound-info b {
+  color: var(--text);
+  font-size: 12px;
+}
+
+.sound-info ul {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  line-height: 1.5;
+}
+
+@media (max-width: 680px) {
+  .sound-panel {
+    padding: 12px;
+  }
+  .sound-band label,
+  .sound-extra label {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}
+
+
+/* ---- настройки и звук (перенесено из бывшего redesign.css) ---- */
+/* ------------------------------- настройки ---------------------------------- */
+.settings-page, .settings { padding: 24px 30px 36px; }
+.settings-nav button { border-radius: 10px; }
+.settings-nav button.active { background: rgba(134,225,215,.12); color: var(--ut-ink); }
+.switch, .toggle { border-radius: 99px; }
+.sound-graph { border-radius: 13px; background: #0b1620; }
+
+
+/* ---- слайдеры, тумблеры, звуковые панели (перенесено из бывшего redesign.css) ---- */
+/* Единые слайдеры/тумблеры настроек и звука */
+.panel input[type="range"], .sound-panel input[type="range"], .modal input[type="range"] {
+  appearance: none; -webkit-appearance: none; height: 20px; background: transparent; accent-color: var(--ut-aqua); cursor: pointer;
+}
+.panel input[type="range"]::-webkit-slider-runnable-track, .sound-panel input[type="range"]::-webkit-slider-runnable-track, .modal input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px; border-radius: 99px; background: rgba(220,242,255,.16);
+}
+.panel input[type="range"]::-webkit-slider-thumb, .sound-panel input[type="range"]::-webkit-slider-thumb, .modal input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 14px; height: 14px; margin-top: -5px; border-radius: 50%; background: #eafdfb; border: 2px solid var(--ut-aqua); box-shadow: 0 0 0 3px rgba(134,225,215,.14);
+}
+.panel input[type="range"]:focus-visible, .sound-panel input[type="range"]:focus-visible { outline: 2px solid var(--ut-aqua); outline-offset: 3px; }
+.panel input[type="checkbox"], .settings input[type="checkbox"] { accent-color: var(--ut-aqua); width: 16px; height: 16px; }
+.sound-panel { padding: 20px 22px; }
+.sound-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+.sound-panel-head h3 { margin: 0 0 4px; font-size: 24px; letter-spacing: -.03em; }
+.sound-panel-head p { color: var(--ut-soft); font-size: 14px; line-height: 1.45; max-width: 68ch; }
+.sound-band { border: 1px solid var(--ut-line); border-radius: 12px; padding: 11px 12px; background: rgba(255,255,255,.028); }
+.sound-band-head { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; margin-bottom: 8px; }
+.sound-band-head b { font-size: 13px; color: var(--ut-ink); }
+.sound-band-head span { font-size: 12px; color: var(--ut-soft); white-space: nowrap; }
+.sound-graph { width: 100%; height: auto; min-height: 220px; border-radius: 13px; background: #0b1620; border: 1px solid var(--ut-line); }
+.sound-slider-row { display: grid; grid-template-columns: 74px minmax(0, 1fr) 56px; align-items: center; gap: 8px; font-size: 12px; color: var(--ut-soft); margin: 4px 0; }
+.sound-slider-row input { width: 100%; }
+.sound-value { text-align: right; font-variant-numeric: tabular-nums; color: var(--ut-ink); font-size: 12px; }
+.sound-actions, .sound-profiles { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.sound-profiles button, .sound-actions button { min-height: 32px; padding: 5px 12px; border-radius: 99px; border: 1px solid var(--ut-line); background: rgba(255,255,255,.035); color: var(--ut-soft); font-size: 12px; }
+.sound-profiles button[aria-pressed="true"], .sound-profiles button.active, .sound-actions button[aria-pressed="true"] { background: var(--ut-aqua); color: #06222b; border-color: transparent; font-weight: 640; }
+@container sound-profile (max-width: 1080px) { .sound-bands { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container sound-profile (max-width: 680px) { .sound-bands { grid-template-columns: 1fr; } }
+@container sound-profile (max-width: 320px) {
+  .sound-extra label, .sound-band label { grid-template-columns: 1fr; gap: 2px; }
+  .sound-profile-head .sound-switch { flex-basis: 100%; }
 }

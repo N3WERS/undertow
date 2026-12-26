@@ -20,6 +20,7 @@ import path from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ResolvedStream, Track } from './providers/types'
+import { checkOfflineSize, MAX_OFFLINE_BYTES, OfflineLimitError } from './offlineLimit'
 import { ytDownload } from './ytdlp'
 import { quarantineCorrupt, readJson, writeJson } from './jsonStore'
 import { log } from './log'
@@ -41,6 +42,9 @@ export interface OfflineEntry {
   mime: string
   bytes: number
   bitrateKbps?: number
+  codec?: string
+  sampleRate?: number
+  channels?: number
   savedAt: number
   source: 'yandex' | 'youtube' | 'soundcloud'
 }
@@ -63,12 +67,6 @@ export interface OfflineProgress {
 
 /** Потолок на скачивание одного файла по прямой ссылке (4.11). */
 const FETCH_TIMEOUT_MS = 10 * 60_000
-
-/**
- * MC-11: максимальный размер одной локальной копии. Аудиофайл такого размера
- * (512 МБ) заведомо аномален; всё, что больше, — ошибка CDN или подмена ответа.
- */
-const MAX_OFFLINE_BYTES = 512 * 1024 * 1024
 
 const INDEX_VERSION = 1
 let loaded = false
@@ -232,6 +230,9 @@ export async function localStream(id: string): Promise<(ResolvedStream & { fileP
     url: '',
     mime: entry.mime,
     bitrateKbps: entry.bitrateKbps,
+    codec: entry.codec,
+    sampleRate: entry.sampleRate,
+    channels: entry.channels,
     ttlMs: Number.MAX_SAFE_INTEGER,
     source: 'local',
     filePath: full
@@ -256,12 +257,16 @@ function mimeOf(ext: string): string {
   return 'audio/webm'
 }
 
-function runCurl(url: string, timeoutMs: number, range?: string): Promise<Buffer> {
+function runCurl(url: string, timeoutMs: number, range?: string, signal?: AbortSignal): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('сохранение отменено'))
+      return
+    }
     execFile(
       'curl.exe',
       [
-        '-sS',
+        '-fsS',
         '-L',
         '--compressed',
         '--max-time',
@@ -272,9 +277,19 @@ function runCurl(url: string, timeoutMs: number, range?: string): Promise<Buffer
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Undertow/1.0',
         url
       ],
-      { encoding: 'buffer', maxBuffer: 24 * 1024 * 1024, windowsHide: true, timeout: timeoutMs + 2_000 },
+      {
+        encoding: 'buffer',
+        maxBuffer: 24 * 1024 * 1024,
+        windowsHide: true,
+        timeout: timeoutMs + 2_000,
+        signal
+      },
       (error, stdout, stderr) => {
         if (error) {
+          if (signal?.aborted) {
+            reject(new Error('сохранение отменено'))
+            return
+          }
           reject(new Error(`сегмент не скачался: ${String(stderr || error.message).trim().slice(0, 100)}`))
           return
         }
@@ -301,7 +316,7 @@ async function downloadHls(
   report: (received: number, total: number, status: OfflineProgress['status']) => void,
   signal?: AbortSignal
 ): Promise<{ bytes: number; total: number }> {
-  const first = (await runCurl(url, 30_000)).toString('utf8')
+  const first = (await runCurl(url, 30_000, undefined, signal)).toString('utf8')
   if (!first.includes('#EXTM3U')) throw new Error('SoundCloud вернул не HLS-плейлист')
 
   // master → выбираем вариант по битрейту, с которым трек пришёл из резолва
@@ -312,7 +327,7 @@ async function downloadHls(
   if (isMasterPlaylist(first)) {
     const variant = selectVariant(parseMasterPlaylist(first, url), bitrateKbps ? bitrateKbps * 1000 : null)
     if (!variant) throw new Error('В HLS master-плейлисте нет вариантов')
-    playlist = (await runCurl(variant.url, 30_000)).toString('utf8')
+    playlist = (await runCurl(variant.url, 30_000, undefined, signal)).toString('utf8')
     playlistUrl = variant.url
   }
   const media = parseMediaPlaylist(playlist, playlistUrl)
@@ -341,13 +356,14 @@ async function downloadHls(
       if (signal?.aborted) throw new Error('сохранение отменено')
       try {
         const data = part.range
-          ? await runCurl(part.url, timeout, rangeHeader(offset, part.range.length))
-          : await runCurl(part.url, timeout)
+          ? await runCurl(part.url, timeout, rangeHeader(offset, part.range.length), signal)
+          : await runCurl(part.url, timeout, undefined, signal)
         // цепочку смещений двигаем только после успешной попытки
         if (part.range) prevRange = { length: part.range.length, offset }
         return data
       } catch (e) {
         lastError = e
+        if (signal?.aborted) throw new Error('сохранение отменено')
         if (attempt < 2) {
           await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)))
         }
@@ -359,6 +375,7 @@ async function downloadHls(
   prevRange = null
   if (media.init) {
     const head = await fetchPart(media.init, 30_000)
+    checkOfflineSize(head.length)
     await fsp.writeFile(target, head)
     received += head.length
     report(received, expected, 'downloading')
@@ -369,6 +386,7 @@ async function downloadHls(
   // prevRange уже отражает init-сегмент: fetchPart двигает цепочку на успехе
   for (const segment of media.segments) {
     const chunk = await fetchPart(segment)
+    checkOfflineSize(received + chunk.length)
     await fsp.appendFile(target, chunk)
     received += chunk.length
     report(received, expected, 'downloading')
@@ -381,8 +399,13 @@ async function downloadHls(
 async function removeFile(file: string): Promise<boolean> {
   const full = resolveOfflineFile(rootDir(), file)
   if (!full) return false
-  await fsp.rm(full, { force: true }).catch(() => undefined)
-  return true
+  try {
+    await fsp.rm(full, { force: true })
+    return true
+  } catch (e) {
+    log('offline: ошибка удаления файла', file, String(e))
+    return false
+  }
 }
 
 /** Удаляет локальную копию трека. */
@@ -393,6 +416,7 @@ export async function remove(id: string): Promise<boolean> {
   // Сначала файл, потом индекс: если запись индекса упадёт, `entryFor` всё
   // равно не найдёт файл и не отдаст плееру несуществующую копию.
   const removed = await removeFile(entry.file)
+  if (!removed || entries.get(id) !== entry) return false
   entries.delete(id)
   await writeIndex()
   return removed
@@ -401,11 +425,18 @@ export async function remove(id: string): Promise<boolean> {
 /** Удаляет все сохранённые копии. */
 export async function clearAll(): Promise<number> {
   await init()
-  const items = [...entries.values()]
-  entries = new Map()
+  let removed = 0
+  // Не включаем копии, добавившиеся во время асинхронного удаления.
+  const snapshot = [...entries]
+  for (const [id, entry] of snapshot) {
+    if (entries.get(id) !== entry || !await removeFile(entry.file)) continue
+    if (entries.get(id) === entry) {
+      entries.delete(id)
+      removed++
+    }
+  }
   await writeIndex()
-  await Promise.all(items.map((e) => removeFile(e.file)))
-  return items.length
+  return removed
 }
 
 /**
@@ -484,7 +515,8 @@ async function saveOnce(
     // MC-11: потолок на одну локальную копию. Без него подменённый/сбойный CDN
     // мог забить диск за время до таймаута (10 минут).
     if (size > MAX_OFFLINE_BYTES) {
-      throw new Error(`Файл слишком большой для локальной копии: ${Math.round(size / 1048576)} МБ`)
+      await res.body.cancel().catch(() => undefined)
+      throw new OfflineLimitError()
     }
     report(0, size, 'downloading')
 
@@ -525,6 +557,7 @@ async function saveOnce(
       try {
         const base = `${hash}.dl`
         const got = await ytDownload(stream.videoId, rootDir(), base, (pct) => report(pct, 100, 'downloading'), undefined, undefined, undefined, signal)
+        checkOfflineSize(got.bytes)
         const gotExt = path.extname(got.file).slice(1).toLowerCase() || ext
         file = `${hash}.${gotExt}`
         target = path.join(rootDir(), file)
@@ -532,10 +565,10 @@ async function saveOnce(
         received = got.bytes
         total = got.bytes
       } catch (e) {
-        // не консоль: main пишет в один лог с редакцией секретов (log.ts)
-        log('[offline] yt-dlp не скачал, пробую прямую ссылку:', e instanceof Error ? e.message : String(e))
         const leftovers = (await fsp.readdir(rootDir())).filter((f) => f.startsWith(`${hash}.dl`))
         await Promise.all(leftovers.map((f) => fsp.rm(path.join(rootDir(), f), { force: true }).catch(() => undefined)))
+        if (e instanceof OfflineLimitError || signal?.aborted) throw e
+        log('[offline] yt-dlp не скачал, пробую прямую ссылку:', e instanceof Error ? e.message : String(e))
         const got = await fetchToFile()
         received = got.bytes
         total = got.total
@@ -554,6 +587,9 @@ async function saveOnce(
       mime: mimeOf(path.extname(file).slice(1)) || stream.mime,
       bytes: received,
       bitrateKbps: stream.bitrateKbps,
+      codec: stream.codec,
+      sampleRate: stream.sampleRate,
+      channels: stream.channels,
       savedAt: Date.now(),
       source:
         stream.source === 'yandex'
@@ -563,7 +599,15 @@ async function saveOnce(
             : 'youtube'
     }
     entries.set(track.id, entry)
-    await writeIndex()
+    try {
+      await writeIndex()
+    } catch (e) {
+      if (entries.get(track.id) === entry) {
+        entries.delete(track.id)
+        await removeFile(entry.file)
+      }
+      throw e
+    }
     report(received, total || received, 'done')
     return entry
   } catch (e) {

@@ -1,0 +1,118 @@
+.player {
+  position:relative; z-index:40; margin:0 var(--gutter) var(--foot); padding:0 clamp(14px,1.5vw,20px);
+  display:grid;grid-template-columns:minmax(0,1fr) 37% minmax(0,1fr);align-items:center;gap:12px;
+  border-radius:18px;border:1px solid #effaff26;
+  background:radial-gradient(ellipse 42% 210% at 0% 50%,color-mix(in srgb,var(--light) 21%,transparent),transparent),
+    linear-gradient(110deg,#ffffff12,#ffffff03),#081624d9;
+  box-shadow:inset 0 1px #ffffff06,0 16px 40px #0002;
+}
+.player::before { content:'';position:absolute;inset:0;pointer-events:none;z-index:-1;backdrop-filter:blur(20px);border-radius:inherit }
+.player :is(.now,.transport-row,.player-right,.player-tools,.volume,.empty-player) {display:flex;align-items:center}
+.now {gap:12px;min-width:0}
+.now-media {position:relative;flex:none;border-radius:12px}
+.now-cover {display:block;width:clamp(48px,6.2vh,56px);aspect-ratio:1;object-fit:cover}
+.now-eq {display:none}
+.now-expand {position:absolute;inset:0;display:grid;place-items:center;opacity:0;background:#030e1999;border-radius:inherit;transition:opacity .15s}
+.now-media:is(:hover,:focus-visible) .now-expand {opacity:1}
+.now-text {min-width:0}
+.now-title,.now-artist {display:block;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:left}
+.now-title {font-size:14px;font-weight:650;color:var(--ut-ink)}
+.now-title:hover,.now-artist button:hover {color:var(--ut-aqua)}
+.now-artist {margin-top:3px;font-size:12px;color:#d7e8f4}
+.now-artist .artist-link:not(:hover) {color:inherit}
+.transport { display:grid;gap:5px }
+.transport-row { justify-content:center;gap:8px }
+.player :is(.tool-btn,.tbtn,.volume button) {display:grid;place-items:center;position:relative;flex:none;width:36px;height:36px;padding:0;border:0;border-radius:50%;color:#c3d7e5;background:transparent;transition:background .14s,color .14s}
+.player :is(.tool-btn,.tbtn,.volume button) svg {width:18px;height:18px}
+.player :is(.tool-btn,.tbtn,.volume button):hover {background:var(--hover);color:white}
+.player :is(.tool-btn,.tbtn):is(.on,[aria-pressed=true],[aria-expanded=true]) {color:var(--ut-aqua)}
+.player .tbtn.main {width:clamp(44px,5.25vh,48px);height:clamp(44px,5.25vh,48px);background:var(--ut-aqua);color:#062032;box-shadow:0 0 24px #94f4ff24}
+.player .tbtn.main:hover { background:#bdffff;color:#062032 }
+.player .bar-track { height:4px;border-radius:99px;background:#c5eaff38;overflow:visible }
+.player .bar-fill {position:relative;height:100%;background:var(--ut-aqua);border-radius:99px}
+.vol-bar .mini-vol-knob {content:'';position:absolute;width:10px;height:10px;border-radius:50%;top:50%;background:var(--ut-aqua);box-shadow:0 0 12px #5af3ff99;transform:translate(-50%,-50%)}
+
+/* Прогресс заливает всю панель стеклом, а перемотка живёт на верхней кромке. */
+.player > .now,
+.player > .transport,
+.player > .player-right > .volume,
+.player > .player-right > .player-tools {position:relative;z-index:1}
+.player-progress-layer {
+  position:absolute;inset:0;z-index:0;pointer-events:none;border-radius:inherit;overflow:hidden;
+}
+.player-progress-fill {
+  position:absolute;left:0;top:0;bottom:0;pointer-events:none;transition:width .1s linear;
+  background:
+    linear-gradient(90deg,color-mix(in srgb,var(--light) 22%,transparent),color-mix(in srgb,var(--light) 29%,transparent)),
+    linear-gradient(180deg,#ffffff0d,#ffffff03 56%,#ffffff08);
+  box-shadow:inset -1px 0 color-mix(in srgb,var(--light) 42%,transparent),inset -16px 0 24px -22px color-mix(in srgb,var(--light) 55%,transparent);
+  backdrop-filter:blur(11px) saturate(1.1);
+}
+.player-seek {
+  position:absolute;left:0;right:0;top:-7px;height:20px;z-index:3;cursor:pointer;
+  touch-action:none;outline:none;
+}
+.player-seek[aria-disabled=true] {cursor:default}
+.player-seek:focus-visible {box-shadow:0 0 0 2px var(--ut-aqua)}
+.player-seek-track {
+  position:absolute;left:0;right:0;top:0;height:4px;background:#c5eaff2e;opacity:0;
+  transition:opacity .16s;pointer-events:none;
+}
+.player-progress-layer.dragging .player-seek-track,
+.player:hover .player-seek-track,
+.player:focus-within .player-seek-track {opacity:1}
+.player-seek-track.idle {opacity:0!important}
+.player-seek-progress {
+  position:absolute;left:0;top:0;height:100%;background:var(--ut-aqua);
+  box-shadow:0 0 14px #5af3ff80,0 0 4px #94f4ff;transition:width .1s linear;
+}
+.player-progress-layer.dragging .player-seek-progress,
+.player-progress-layer.dragging .player-progress-fill {transition:none}
+.player-seek-preview {
+  position:absolute;left:0;top:0;height:100%;background:#f2feffcc;
+  box-shadow:0 0 12px #c9f9ffb3;pointer-events:none;
+}
+.player-seek-knob {
+  position:absolute; top:9px; width:10px; height:10px; border-radius:50%;
+  background:var(--ut-aqua); box-shadow:0 0 12px #5af3ff99; transform:translate(-50%,-50%);
+  pointer-events:none; opacity:0; transition:opacity .16s,left .1s linear;
+}
+.player-seek:is(:hover,:focus-within,.dragging) .player-seek-knob {opacity:1}
+.player-seek.dragging .player-seek-knob {transition:none}
+.player-seek-times {
+  position:absolute;left:0;right:0;bottom:100%;display:flex;justify-content:space-between;
+  padding:0 10px;pointer-events:none;opacity:0;transition:opacity .16s;
+}
+.player-seek:hover .player-seek-times,
+.player-seek:focus-within .player-seek-times {opacity:1}
+.player-seek-now,.player-seek-total {
+  padding:3px 8px;border-radius:7px;background:#06121ceb;border:1px solid #ffffff18;
+  box-shadow:0 6px 18px #0006;color:var(--ut-ink);font-size:10.5px;line-height:1.2;
+  font-variant-numeric:tabular-nums;white-space:nowrap;
+}
+.player-seek-total {color:var(--ut-soft)}
+.player .player-progress-tip {bottom:calc(100% + 2px);z-index:5;font-size:12px;background:var(--ut-panel)}
+.player-right {justify-content:flex-end;gap:12px}
+.volume {gap:2px}
+.player .vol-bar {position:relative;width:clamp(54px,7vw,98px);flex:none;height:24px}
+.player-tools {gap:2px}
+.player .more-btn {font-size:11px;letter-spacing:1px}
+.extras {position:absolute;right:0;bottom:calc(100% + 10px);max-height:calc(100vh - var(--player) - 70px); background:var(--ut-panel);border:1px solid var(--ut-line-strong);box-shadow:var(--ut-card-shadow);border-radius:16px}
+.extras { width:288px;overflow:auto;padding:8px;animation:utViewIn .18s ease }
+.extras button {display:flex;align-items:center;gap:12px;padding:0 12px;min-height:36px;width:100%;border-radius:10px;font-size:14px;text-align:left}
+.extras svg {width:17px;height:17px;flex:none}
+.extras button:hover {background:var(--hover)}
+.extras button:disabled {opacity:.55}
+.extras button[aria-pressed=true] {color:var(--ut-aqua)}
+.stream-info:not(:empty) {padding:8px 12px 12px;font-size:12px;color:var(--ut-soft);border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.player-empty .empty-player {grid-column:1/-1;gap:14px}
+.empty-player-copy {display:grid;gap:3px;margin-right:auto}
+.empty-player-copy span {font-size:12px;color:var(--ut-soft)}
+.empty-player-find {display:flex;align-items:center;gap:8px;border-radius:32px;background:var(--hover);padding:10px 18px;font-weight:600}
+.empty-player-find:hover {background:var(--selected)}
+@media(max-height:700px){.transport{gap:1px}}
+
+
+.alt-main[aria-current] .alt-title {color:var(--ut-aqua)}
+.alt-main[aria-current] .alt-title::before {content:'✓ '}
+.extras .ui-error {max-width:100%;overflow-wrap:anywhere}

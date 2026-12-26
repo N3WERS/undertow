@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="ru">
   <head>
     <meta charset="UTF-8" />
@@ -13,13 +13,10 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: data: https: http://127.0.0.1:*; connect-src 'self' https: http://127.0.0.1:* ws:; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
     />
+    <link rel="icon" type="image/png" href="/src/assets/app-icon.png" />
     <title>Undertow</title>
   </head>
   <body>
-    <div id="boot">
-      <div class="boot-wave"><span></span><span></span><span></span><span></span><span></span></div>
-      <div class="boot-name">Undertow</div>
-    </div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

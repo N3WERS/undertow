@@ -18,3 +18,17 @@ resources/undertowdpi/*.old
 
 # рабочие заметки, планы и описания идей — живут только локально
 reports/
+# Локальная сборка для предпросмотра
+release-preview/
+
+# Дизайн-макеты, планы и локальные заметки
+DESIGN-ABYSS.md
+ROADMAP.md
+design/
+.freepi/
+eb-debugcfg.json
+start-freepi.cmd
+нечитатьэтонеиспользуем.md
+scripts/freepi.ps1
+scripts/opencode.ps1
+scripts/codex-usage.mjs

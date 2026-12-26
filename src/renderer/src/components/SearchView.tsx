@@ -1,3 +1,5 @@
+import { tabKeys } from './tabKeys'
+import CoverImage from './CoverImage'
 import { useEffect, useRef, useState } from 'react'
 import type { AlbumRef, ArtistRef, BrowsePage, PlaylistRef, Track } from '../../../shared/types'
 import { isYoutubeLink } from '../../../shared/links'
@@ -6,6 +8,7 @@ import { IconPause, IconPlay, IconQueue, IconSearch, IconX } from './Icons'
 import { fmtTime } from '../format'
 
 interface Props {
+  onBack: () => void
   currentId: string | null
   playing: boolean
   onPlay: (track: Track, list: Track[]) => void
@@ -165,6 +168,11 @@ const STATE_KEY = 'undertow.searchState'
 type Mode = 'all' | 'tracks' | 'albums' | 'playlists' | 'artists' | 'soundcloud'
 
 interface SearchState {
+  term: string
+  ytOffset: number
+  visibleCount: number
+  hasMore: boolean
+  scHasMore: boolean
   query: string
   mode: Mode
   asked: boolean
@@ -184,6 +192,11 @@ function readState(): Partial<SearchState> {
     const parsed = JSON.parse(raw) as Partial<SearchState>
     const list = <T,>(value: unknown): T[] | undefined => (Array.isArray(value) ? (value as T[]) : undefined)
     return {
+      term: typeof parsed.term === 'string' ? parsed.term : undefined,
+      ytOffset: typeof parsed.ytOffset === 'number' ? parsed.ytOffset : undefined,
+      visibleCount: typeof parsed.visibleCount === 'number' ? parsed.visibleCount : undefined,
+      hasMore: typeof parsed.hasMore === 'boolean' ? parsed.hasMore : undefined,
+      scHasMore: typeof parsed.scHasMore === 'boolean' ? parsed.scHasMore : undefined,
       query: typeof parsed.query === 'string' ? parsed.query : undefined,
       mode: parsed.mode && MODES.includes(parsed.mode) ? parsed.mode : undefined,
       asked: typeof parsed.asked === 'boolean' ? parsed.asked : undefined,
@@ -211,14 +224,8 @@ function readHistory(): string[] {
   }
 }
 
-/**
- * Восстановленное состояние поиска: экран размонтируется при переходе в другой
- * раздел, и без этого уже открытый запрос и результаты пропадали.
- */
-const RESTORED = readState()
-
 export default function SearchView({
-  currentId,
+  onBack, currentId,
   playing,
   onPlay,
   onToggle,
@@ -233,45 +240,57 @@ export default function SearchView({
   onSimilar,
   onOpenLinkPage
 }: Props) {
-  const [query, setQuery] = useState(RESTORED.query ?? '')
-  const [tracks, setTracks] = useState<Track[]>(RESTORED.tracks ?? [])
-  const [albums, setAlbums] = useState<AlbumRef[]>(RESTORED.albums ?? [])
-  const [artists, setArtists] = useState<ArtistRef[]>(RESTORED.artists ?? [])
-  const [playlists, setPlaylists] = useState<PlaylistRef[]>(RESTORED.playlists ?? [])
+  const [restored] = useState(readState)
+  const [query, setQuery] = useState(restored.query ?? '')
+  const [tracks, setTracks] = useState<Track[]>(restored.tracks ?? [])
+  const [albums, setAlbums] = useState<AlbumRef[]>(restored.albums ?? [])
+  const [artists, setArtists] = useState<ArtistRef[]>(restored.artists ?? [])
+  const [playlists, setPlaylists] = useState<PlaylistRef[]>(restored.playlists ?? [])
   const [history, setHistory] = useState<string[]>(readHistory)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [visibleCount, setVisibleCount] = useState(20)
-  const [hasMore, setHasMore] = useState(true)
+  const [visibleCount, setVisibleCount] = useState(restored.visibleCount ?? 20)
+  const [hasMore, setHasMore] = useState(restored.hasMore ?? true)
   const [loadingMore, setLoadingMore] = useState(false)
   const [youtubeBusy, setYoutubeBusy] = useState(false)
-  const [ytOffset, setYtOffset] = useState(0)
-  const [mode, setMode] = useState<Mode>(RESTORED.mode ?? 'all')
-  const [scTracks, setScTracks] = useState<Track[]>(RESTORED.scTracks ?? [])
+  const [ytOffset, setYtOffset] = useState(restored.ytOffset ?? 0)
+  const [mode, setMode] = useState<Mode>(restored.mode ?? 'all')
+  const [scTracks, setScTracks] = useState<Track[]>(restored.scTracks ?? [])
   const [scBusy, setScBusy] = useState(false)
-  const [scHasMore, setScHasMore] = useState(true)
+  const [scHasMore, setScHasMore] = useState(restored.scHasMore ?? true)
   const [scMoreBusy, setScMoreBusy] = useState(false)
   const searchSeq = useRef(0)
   const inputRef = useRef<HTMLInputElement>(null)
   // после восстановления экрана «показать ещё» должно продолжать прошлый запрос
-  const lastQuery = useRef(RESTORED.query ?? '')
-  const [asked, setAsked] = useState(RESTORED.asked ?? false)
+  const lastQuery = useRef(restored.term ?? restored.query ?? '')
+  const [asked, setAsked] = useState(restored.asked ?? false)
 
-  // кэшируем состояние экрана (с debounce: запрос пишется на каждый символ)
+  const pendingSave = useRef<(() => void) | null>(null)
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      const state: SearchState = { query, mode, asked, tracks, albums, artists, playlists, scTracks }
+    if (busy) return
+    const state: SearchState = {
+      query, term: lastQuery.current, mode, asked, tracks, albums, artists, playlists, scTracks,
+      ytOffset, visibleCount, hasMore, scHasMore
+    }
+    const save = () => {
+      pendingSave.current = null
       try {
         sessionStorage.setItem(STATE_KEY, JSON.stringify(state))
       } catch {
-        /* переполнение хранилища не должно ломать поиск */
+        /* хранилище недоступно */
       }
-    }, 250)
+    }
+    pendingSave.current = save
+    const timer = window.setTimeout(save, 250)
     return () => window.clearTimeout(timer)
-  }, [query, mode, asked, tracks, albums, artists, playlists, scTracks])
+  }, [busy, query, mode, asked, tracks, albums, artists, playlists, scTracks, ytOffset, visibleCount, hasMore, scHasMore])
 
   useEffect(() => {
     inputRef.current?.focus()
+    return () => {
+      searchSeq.current++
+      pendingSave.current?.()
+    }
   }, [])
 
   const remember = (term: string): void => {
@@ -296,12 +315,17 @@ export default function SearchView({
       return
     }
     const seq = ++searchSeq.current
+    setLoadingMore(false)
     setBusy(true)
     setError(null)
     setAsked(true)
     lastQuery.current = term
     setVisibleCount(20)
     setHasMore(true)
+    setTracks([])
+    setArtists([])
+    setPlaylists([])
+    setAlbums([])
     setYtOffset(0)
     setYoutubeBusy(false)
     setScTracks([])
@@ -350,6 +374,7 @@ export default function SearchView({
    */
   const runLink = async (term: string) => {
     const seq = ++searchSeq.current
+    setLoadingMore(false)
     setBusy(true)
     setError(null)
     setAsked(true)
@@ -485,12 +510,12 @@ export default function SearchView({
   const playlistCards = playlists.map((pl) => (
     <button
       key={pl.id}
-      className="search-album-card search-playlist-card"
+      className="search-album-card ui-surface ui-surface--flat search-playlist-card"
       onClick={() => onOpenPlaylist?.({ id: pl.id, title: pl.title })}
       title={`Открыть плейлист: ${pl.title}`}
     >
-      <span className="search-album-cover">
-        {pl.coverUrl ? <img src={pl.coverUrl} alt="" loading="lazy" /> : <i>♫</i>}
+      <span className="search-album-cover ui-cover ui-cover--tile">
+        <CoverImage src={pl.coverUrl} seed={pl.id || pl.title} />
         <span className="search-album-play">
           <IconQueue width={14} height={14} />
         </span>
@@ -502,11 +527,11 @@ export default function SearchView({
   const albumCards = albums.map((a) => (
     <button
       key={a.id}
-      className="search-album-card"
+      className="search-album-card ui-surface ui-surface--flat"
       onClick={() => onOpenAlbum?.({ id: `yt-album:${a.id}`, title: a.title, artist: undefined })}
     >
-      <span className="search-album-cover">
-        {a.coverUrl ? <img src={a.coverUrl} alt="" loading="lazy" /> : <i>♪</i>}
+      <span className="search-album-cover ui-cover ui-cover--tile">
+        <CoverImage src={a.coverUrl} seed={a.id || a.title} />
         <span className="search-album-play">
           <IconPlay width={14} height={14} />
         </span>
@@ -519,16 +544,19 @@ export default function SearchView({
   ))
 
   const loadMore = async () => {
-    if (loadingMore || youtubeBusy) return
+    if (loadingMore || busy || youtubeBusy) return
+    const seq = searchSeq.current
+    const term = lastQuery.current
     setLoadingMore(true)
     let all = tracks
     try {
       // Даже если локальная выдача уже длинная, следующая страница YouTube
       // может содержать ещё треки. Поэтому не пропускаем запрос молча.
       if (hasMore) {
-        const extra = await window.undertow.searchMore(lastQuery.current, ytOffset, 20)
+        const extra = await window.undertow.searchMore(term, ytOffset, 20)
+        if (seq !== searchSeq.current) return
         if (extra.length) {
-          all = mergeTracks(all, extra, lastQuery.current)
+          all = mergeTracks(all, extra, term)
           setTracks(all)
           setYtOffset(ytOffset + extra.length)
         }
@@ -537,19 +565,20 @@ export default function SearchView({
     } catch {
       /* сеть отвалилась — оставляем уже загруженные треки */
     } finally {
-      setLoadingMore(false)
+      if (seq === searchSeq.current) setLoadingMore(false)
     }
-    setVisibleCount((count) => count + 20)
+    if (seq === searchSeq.current) setVisibleCount((count) => count + 20)
   }
 
   return (
-    <div className="scroll search-page">
+    <div className="scroll search-page" onKeyDown={e=>{if(e.key==='Escape' && !document.querySelector('[aria-modal=true],.queue-panel,.lyrics-panel,.versions-menu')){e.stopPropagation();onBack()}}}>
       <div className="page-head">
         <div>
           <h1>Поиск</h1>
           <p>YouTube Music и SoundCloud: треки, альбомы, плейлисты и исполнители</p>
         </div>
         {busy && <span className="spinner" />}
+        <button className="ui-action ui-action--secondary" onClick={onBack}>Закрыть</button>
       </div>
 
       <form
@@ -559,10 +588,10 @@ export default function SearchView({
         }}
         style={{ marginBottom: 22 }}
       >
-        <label className="search-field">
+        <label className="search-field ui-field ui-field--box">
           <IconSearch />
           <input
-            ref={inputRef}
+            aria-label="Поиск музыки" ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Трек, исполнитель, альбом или ссылка YouTube…"
@@ -595,11 +624,11 @@ export default function SearchView({
               Очистить
             </button>
           </div>
-          <div className="search-history-row">
+          <div className="search-history-row ui-row">
             {history.map((h) => (
               <button
                 key={h}
-                className="search-history-chip"
+                className="search-history-chip ui-chip"
                 onClick={() => {
                   setQuery(h)
                   void run(h)
@@ -618,44 +647,45 @@ export default function SearchView({
         </div>
       )}
 
-      {error && !scTracks.length && (
-        <div className="empty">
+      {error && !scBusy && !scTracks.length && !relevantTracks.length &&
+        !albums.length && !artists.length && !playlists.length && (
+        <div className="empty ui-empty">
           <b>{isYoutubeLink(lastQuery.current) ? 'Не удалось открыть ссылку' : 'Нет результатов'}</b>
           {error}
         </div>
       )}
 
-      {!error && asked && (relevantTracks.length > 0 || albums.length > 0 || artists.length > 0 || playlists.length > 0 || scTracks.length > 0) && (
-        <div className="tabs search-tabs">
-          <button className={`tab${mode === 'all' ? ' on' : ''}`} onClick={() => setMode('all')}>
+      {asked && (relevantTracks.length > 0 || albums.length > 0 || artists.length > 0 || playlists.length > 0 || scTracks.length > 0) && (
+        <div className="tabs ui-tabs search-tabs" role="tablist" aria-label="Результаты" onKeyDown={tabKeys}>
+          <button role="tab" aria-selected={mode==='all'} tabIndex={mode==='all'?0:-1} className={`tab ui-chip${mode === 'all' ? ' on' : ''}`} onClick={() => setMode('all')}>
             Всё
           </button>
           {relevantTracks.length > 0 && (
-            <button className={`tab${mode === 'tracks' ? ' on' : ''}`} onClick={() => setMode('tracks')}>
+            <button role="tab" aria-selected={mode==='tracks'} tabIndex={mode==='tracks'?0:-1} className={`tab ui-chip${mode === 'tracks' ? ' on' : ''}`} onClick={() => setMode('tracks')}>
               Треки <span className="tab-count">{relevantTracks.length}</span>
             </button>
           )}
           {albums.length > 0 && (
-            <button className={`tab${mode === 'albums' ? ' on' : ''}`} onClick={() => setMode('albums')}>
+            <button role="tab" aria-selected={mode==='albums'} tabIndex={mode==='albums'?0:-1} className={`tab ui-chip${mode === 'albums' ? ' on' : ''}`} onClick={() => setMode('albums')}>
               Альбомы <span className="tab-count">{albums.length}</span>
             </button>
           )}
           {playlists.length > 0 && (
             <button
-              className={`tab${mode === 'playlists' ? ' on' : ''}`}
+              role="tab" aria-selected={mode==='playlists'} tabIndex={mode==='playlists'?0:-1} className={`tab ui-chip${mode === 'playlists' ? ' on' : ''}`}
               onClick={() => setMode('playlists')}
             >
               Плейлисты <span className="tab-count">{playlists.length}</span>
             </button>
           )}
           {artists.length > 0 && (
-            <button className={`tab${mode === 'artists' ? ' on' : ''}`} onClick={() => setMode('artists')}>
+            <button role="tab" aria-selected={mode==='artists'} tabIndex={mode==='artists'?0:-1} className={`tab ui-chip${mode === 'artists' ? ' on' : ''}`} onClick={() => setMode('artists')}>
               Исполнители <span className="tab-count">{artists.length}</span>
             </button>
           )}
           {scTracks.length > 0 && (
             <button
-              className={`tab${mode === 'soundcloud' ? ' on' : ''}`}
+              role="tab" aria-selected={mode==='soundcloud'} tabIndex={mode==='soundcloud'?0:-1} className={`tab ui-chip${mode === 'soundcloud' ? ' on' : ''}`}
               onClick={() => setMode('soundcloud')}
             >
               SoundCloud <span className="tab-count">{scTracks.length}</span>
@@ -674,12 +704,12 @@ export default function SearchView({
             {artists.map((a) => (
               <button
                 key={a.id}
-                className="search-artist-card"
+                className="search-artist-card ui-surface ui-surface--flat"
                 onClick={() => onOpenArtist?.({ id: a.id, name: a.name })}
                 title={`Открыть ${a.name}`}
               >
                 <span className="search-artist-avatar">
-                  {a.coverUrl ? <img src={a.coverUrl} alt="" loading="lazy" /> : <i>{a.name.slice(0, 1)}</i>}
+                  {a.coverUrl ? <CoverImage src={a.coverUrl} seed={a.name} /> : <i>{a.name.slice(0, 1)}</i>}
                 </span>
                 <span className="search-artist-name">{a.name}</span>
               </button>
@@ -770,7 +800,7 @@ export default function SearchView({
         </>
       )}
 
-      {!error && (mode === 'all' || mode === 'soundcloud') && scTracks.length > 0 && (
+      {(mode === 'all' || mode === 'soundcloud') && scTracks.length > 0 && (
         <section className="section fade-up sc-section">
           <div className="section-head">
             <h2>SoundCloud</h2>
@@ -792,16 +822,12 @@ export default function SearchView({
               return (
                 <button
                   key={t.id}
-                  className={`sc-row${on ? ' on' : ''}`}
+                  className={`sc-row ui-row${on ? ' on' : ''}`}
                   onClick={() => (on ? onToggle() : onPlay(t, scTracks))}
                   onMouseEnter={() => onHover?.(t)}
                   title={`${t.artist} — ${t.title}`}
                 >
-                  {t.coverUrl ? (
-                    <img className="sc-cover" src={t.coverUrl} alt="" loading="lazy" />
-                  ) : (
-                    <span className="sc-cover sc-cover-empty">SC</span>
-                  )}
+                  <CoverImage className="sc-cover" src={t.coverUrl} seed={t.id || t.title} />
                   <span className="sc-names">
                     <b>{t.title}</b>
                     <i>{t.artist}</i>

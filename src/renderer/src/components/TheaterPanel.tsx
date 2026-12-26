@@ -1,7 +1,7 @@
 import type { Track, TrackVersion } from '../../../shared/types'
 import { IconClose, IconShuffle, IconTrash } from './Icons'
-import TheaterLyrics from './TheaterLyrics'
-import TheaterVersions from './TheaterVersions'
+import TrackLyrics from './TrackLyrics'
+import TrackVersions from './TrackVersions'
 import TheaterQueue from './TheaterQueue'
 
 export type TheaterTab = 'lyrics' | 'versions' | 'queue'
@@ -51,7 +51,7 @@ export default function TheaterPanel(p: Props) {
           : `${p.queue.length} треков`
 
   return (
-    <aside className="theater-panel" aria-label={KICKER[p.mode]}>
+    <aside className="theater-panel ui-surface ui-surface--raised" aria-label={KICKER[p.mode]}>
       <header className="tp-head">
         <div className="tp-head-text">
           <span className="tp-kicker">{KICKER[p.mode]}</span>
@@ -61,7 +61,7 @@ export default function TheaterPanel(p: Props) {
           {p.mode === 'queue' ? (
             <>
               <button
-                className={`tp-icon${p.queueShuffled ? ' on' : ''}`}
+                className={`ui-action ui-action--icon ui-action--compact tp-icon${p.queueShuffled ? ' on' : ''}`}
                 onClick={() => p.onQueueShuffle(!p.queueShuffled)}
                 title={p.queueShuffled ? 'Перемешивание включено' : 'Перемешать очередь'}
                 aria-pressed={p.queueShuffled}
@@ -69,7 +69,7 @@ export default function TheaterPanel(p: Props) {
                 <IconShuffle width={14} height={14} />
               </button>
               <button
-                className="tp-icon"
+                className="ui-action ui-action--icon ui-action--compact tp-icon"
                 onClick={p.onQueueClear}
                 disabled={!p.queue.length}
                 title="Очистить очередь"
@@ -78,16 +78,16 @@ export default function TheaterPanel(p: Props) {
               </button>
             </>
           ) : null}
-          <button className="tp-icon tp-close" onClick={p.onClose} title="Закрыть панель">
+          <button className="ui-action ui-action--icon ui-action--compact tp-icon tp-close" onClick={p.onClose} title="Закрыть панель">
             <IconClose width={15} height={15} />
           </button>
         </div>
       </header>
 
       <div className={`tp-body tp-body-${p.mode}`}>
-        {p.mode === 'lyrics' ? <TheaterLyrics track={p.track} onSeek={p.onSeek} /> : null}
+        {p.mode === 'lyrics' ? <TrackLyrics key={p.track.id} track={p.track} onSeek={p.onSeek} /> : null}
         {p.mode === 'versions' ? (
-          <TheaterVersions
+          <TrackVersions
             track={p.track}
             versions={p.versions}
             copyLabel={p.copyLabel}

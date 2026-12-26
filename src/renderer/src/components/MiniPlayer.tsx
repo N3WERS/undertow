@@ -1,3 +1,4 @@
+import { BrandMark } from './Brand'
 import { useState } from 'react'
 import type { JSX } from 'react'
 import {
@@ -20,7 +21,7 @@ import {
 import { fmtTime } from '../format'
 import Slider from './Slider'
 import { useProgressSlow } from '../audio/progress'
-import { coverAt } from '../covers'
+import CoverImage from './CoverImage'
 import { removeOffline, saveTrack, useOffline } from '../offline'
 import type { RepeatMode } from '../audio/engine'
 import type { FlowRoute, Track } from '../../../shared/types'
@@ -116,10 +117,10 @@ export default function MiniPlayer({
     : ''
 
   return (
-    <div className="mini-player">
+    <div className="mini-player ui-surface ui-surface--raised">
       <div className="mini-drag">
         <span className="mini-brand">
-          <span className={`mini-dot${playing ? ' live' : ''}`} />
+          <BrandMark size={18} />
           Undertow
         </span>
         <button className="mini-drag-open" onClick={onRestore} title="Открыть полный вид">
@@ -129,7 +130,7 @@ export default function MiniPlayer({
       </div>
 
       {queueOpen ? (
-        <div className="mini-queue-panel">
+        <div className="mini-queue-panel ui-surface ui-surface--raised">
           <div className="mini-queue-top">
             <div className="mini-queue-title">
               <b>Очередь</b>
@@ -148,16 +149,12 @@ export default function MiniPlayer({
                 return (
                   <button
                     key={`${item.id}-${at}`}
-                    className={`mini-queue-row${current ? ' on' : ''}`}
+                    className={`mini-queue-row ui-row${current ? ' on' : ''}`}
                     onClick={() => onPlayAt(at)}
                     title={`${item.title} — ${item.artist}`}
                   >
                     <span className="mini-queue-num">{current && playing ? '›' : String(at + 1).padStart(2, '0')}</span>
-                    {item.coverUrl ? (
-                      <img src={item.coverUrl} alt="" loading="lazy" />
-                    ) : (
-                      <span className="mini-queue-art" />
-                    )}
+                    <CoverImage src={item.coverUrl} seed={item.id || item.title} className="mini-queue-art" />
                     <span className="mini-queue-text">
                       <b>{item.title}</b>
                       <i>{item.artist}</i>
@@ -175,18 +172,12 @@ export default function MiniPlayer({
         <>
           <div className="mini-main">
             <button
-              className="mini-cover"
+              className="mini-cover ui-cover"
               onClick={onRestore}
               title="Открыть полный вид"
               aria-label="Открыть полный вид"
             >
-              {track?.coverUrl ? (
-                <img src={coverAt(track.coverUrl, 240)} alt="" draggable={false} />
-              ) : (
-                <span className="mini-cover-empty">
-                  <IconWave width={24} height={24} />
-                </span>
-              )}
+              <CoverImage className="mini-cover-img" src={track?.coverUrl} seed={track?.id || track?.title || 'undertow'} />
             </button>
 
             <div className="mini-info">
@@ -344,7 +335,7 @@ export default function MiniPlayer({
                     onClick={() => onPlayAt(queueStart + i)}
                     title={`${item.title} — ${item.artist}`}
                   >
-                    {item.coverUrl ? <img src={item.coverUrl} alt="" loading="lazy" /> : <span className="mini-next-art" />}
+                    <CoverImage src={item.coverUrl} seed={item.id || item.title} />
                     <span className="mini-next-text">
                       <b>{item.title}</b>
                       <i>{item.artist}</i>

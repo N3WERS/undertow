@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import type { TasteArtist } from '../../../shared/types'
 import { IconSearch } from './Icons'
-import '../styles/taste.css'
 
 /**
  * Идея 10: «Вкусы» — то, что «Течение» запомнило об артистах, и ручная
@@ -19,6 +18,9 @@ type TasteAction = number | 'block' | 'reset'
 
 /** Больше 200 строк в настройках не нужно: сервер и так отдаёт не больше. */
 const MAX_ROWS = 200
+
+/** Свёрнутый список показывает только верхушку вкусов, чтобы настройки не растягивались. */
+const TOP_ROWS = 10
 
 /** Пять позиций «реже ↔ чаще». 0 — вернуть артиста авто-обучению. */
 const VALUES: TasteValue[] = [-2, -1, 0, 1, 2]
@@ -66,6 +68,9 @@ export default function TastePanel({ onToast }: TastePanelProps): JSX.Element {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
+  const [expanded, setExpanded] = useState(false)
+  const [resetting, setResetting] = useState(false)
+  const [confirmReset, setConfirmReset] = useState(false)
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set())
   const alive = useRef(true)
 
@@ -97,7 +102,7 @@ export default function TastePanel({ onToast }: TastePanelProps): JSX.Element {
    * список берём из ответа сервера — повторного `flowTasteList` нет.
    */
   const change = async (artist: TasteArtist, value: TasteAction, message: string) => {
-    if (busy.has(artist.key)) return
+    if (loading || resetting || busy.size > 0) return
     setBusy((prev) => new Set(prev).add(artist.key))
     try {
       const list = await window.undertow.flowTasteSet(artist.name, value)
@@ -124,19 +129,46 @@ export default function TastePanel({ onToast }: TastePanelProps): JSX.Element {
     return artists.filter((artist) => artist.name.toLowerCase().includes(needle))
   }, [artists, query])
 
+  /** Свернуто: только топ-10 (или первые 10 найденных), развёрнуто — весь список. */
+  const shown = expanded ? visible : visible.slice(0, TOP_ROWS)
+  const hiddenCount = visible.length - shown.length
+
+  /** Полный сброс вкусов потока (тот же, что в настройках Течения): оценки, ручные правки, запреты. */
+  const resetAll = async () => {
+    if (resetting || loading || busy.size > 0) return
+    if (!confirmReset) {
+      setConfirmReset(true)
+      return
+    }
+    setResetting(true)
+    try {
+      await window.undertow.flowResetTaste()
+      if (!alive.current) return
+      setConfirmReset(false)
+      setQuery('')
+      setExpanded(false)
+      onToast('Вкусы потока сброшены: артисты и пропущенные треки снова доступны')
+      await load()
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      if (alive.current) setResetting(false)
+    }
+  }
+
   const hasArtists = artists.length > 0
   const countLabel = hasArtists
     ? `${artists.length} ${plural(artists.length, 'артист', 'артиста', 'артистов')}`
     : 'пусто'
 
   return (
-    <section className="panel surface-hero surface-deep taste-panel">
+    <section className="panel ui-surface ui-surface--panel taste-panel">
       <div className="panel-head">
         <div>
           <h2>Вкусы</h2>
           <p>Что Течение запомнило и чему вы можете научить его вручную</p>
         </div>
-        <span className={`pill${hasArtists ? ' ok' : ' off'}`}>{countLabel}</span>
+        <span className={`pill ui-badge${hasArtists ? ' ok' : ' off'}`}>{countLabel}</span>
       </div>
 
       <p className="taste-hint">Изменения применяются к следующему запуску Течения</p>
@@ -144,7 +176,7 @@ export default function TastePanel({ onToast }: TastePanelProps): JSX.Element {
       {error ? (
         <div className="taste-error" role="alert">
           <span>Не удалось загрузить вкусы: {error}</span>
-          <button type="button" onClick={() => void load()} disabled={loading}>
+          <button type="button" onClick={() => void load()} disabled={loading || resetting || busy.size > 0}>
             Повторить
           </button>
         </div>
@@ -152,7 +184,7 @@ export default function TastePanel({ onToast }: TastePanelProps): JSX.Element {
 
       {hasArtists ? (
         <div className="taste-toolbar">
-          <div className="taste-search">
+          <div className="taste-search ui-field ui-field--box">
             <IconSearch aria-hidden="true" />
             <input
               type="search"
@@ -203,8 +235,9 @@ export default function TastePanel({ onToast }: TastePanelProps): JSX.Element {
         </div>
       ) : hasArtists ? (
         <ul className={`taste-list${loading ? ' is-loading' : ''}`} role="list" aria-busy={loading}>
-          {visible.map((artist) => {
+          {shown.map((artist) => {
             const rowBusy = busy.has(artist.key)
+            const actionsDisabled = loading || resetting || busy.size > 0
             const current = manualValue(artist)
             const scoreTone = artist.score > 0 ? ' plus' : artist.score < 0 ? ' minus' : ' zero'
             return (
@@ -229,11 +262,11 @@ export default function TastePanel({ onToast }: TastePanelProps): JSX.Element {
                         <button
                           key={value}
                           type="button"
-                          className={`taste-seg-btn ${tone}${active ? ' on' : ''}`}
+                          className={`taste-seg-btn ui-chip ${tone}${active ? ' on' : ''}`}
                           aria-pressed={active}
                           aria-label={`${artist.name}: ${VALUE_ARIA[value]}`}
                           title={VALUE_ARIA[value]}
-                          disabled={rowBusy}
+                          disabled={actionsDisabled}
                           onClick={() => void change(artist, value, toastForValue(artist.name, value))}
                         >
                           {fmtScore(value)}
@@ -248,7 +281,7 @@ export default function TastePanel({ onToast }: TastePanelProps): JSX.Element {
                       className={`taste-action${artist.blocked ? ' on' : ''}`}
                       aria-pressed={artist.blocked}
                       aria-label={`${artist.blocked ? 'Разрешить' : 'Не ставить'} ${artist.name}`}
-                      disabled={rowBusy}
+                      disabled={actionsDisabled}
                       onClick={() =>
                         void change(
                           artist,
@@ -264,7 +297,7 @@ export default function TastePanel({ onToast }: TastePanelProps): JSX.Element {
                         type="button"
                         className="taste-action ghost"
                         aria-label={`Сбросить настройку для ${artist.name}`}
-                        disabled={rowBusy}
+                        disabled={actionsDisabled}
                         onClick={() =>
                           void change(
                             artist,
@@ -286,9 +319,33 @@ export default function TastePanel({ onToast }: TastePanelProps): JSX.Element {
         </ul>
       ) : null}
 
+      {hasArtists && visible.length > TOP_ROWS ? (
+        <div className="taste-more">
+          <button
+            type="button"
+            className="ui-action ui-action--secondary ui-action--compact taste-more-btn"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            {expanded ? 'Свернуть до 10' : `Показать все (${visible.length})`}
+            {!expanded && hiddenCount > 0 ? <span className="taste-more-hint">ещё {hiddenCount}</span> : null}
+          </button>
+        </div>
+      ) : null}
+
       <div className="panel-foot">
-        <button className="link-btn" type="button" disabled={loading} onClick={() => void load()}>
+        <button className="link-btn" type="button" disabled={loading || resetting || busy.size > 0} onClick={() => void load()}>
           {loading ? 'Обновляю…' : 'Обновить'}
+        </button>
+        <button
+          type="button"
+          className={`ui-action ui-action--danger ui-action--compact${confirmReset ? ' confirm' : ''}`}
+          disabled={loading || resetting || busy.size > 0 || !hasArtists}
+          title="Сбросить все вкусы Течения: оценки артистов, ручные правки, запреты и пропуски"
+          onClick={() => void resetAll()}
+          onBlur={() => setConfirmReset(false)}
+        >
+          {resetting ? 'Сбрасываю…' : confirmReset ? 'Точно сбросить?' : 'Сбросить вкусы'}
         </button>
         <span className="taste-foot-hint">Правки хранятся на этом устройстве</span>
       </div>

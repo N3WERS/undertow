@@ -24,7 +24,6 @@ import { LruCache } from '../shared/lru'
  * googlevideo подписывает ссылку под конкретный набор параметров и IP; спустя
  * время (или после смены сети) она начинает отвечать 403/410. Хуже того,
  * протухшая ссылка кэшируется, и повторный resolve отдаёт её же, поэтому
-esolve отдаёт её же, поэтому
  * ретрай в UI упирался в ту же стену.
  *
  * Здесь main сам замечает «ссылка протухла»: удаляет её из кэша, один раз
@@ -33,6 +32,7 @@ esolve отдаёт её же, поэтому
  * получает живой URL с первой попытки.
  */
 const STALE_CODES = new Set([403, 410, 404])
+const replacements = new LruCache<string>({ max: 500, ttlMs: 2 * 60_000 })
 const pendingReresolve = new Map<string, Promise<ResolvedStream | null>>()
 /** Не долбим один и тот же трек бесконечно, если у источника протухли все ссылки. */
 const reResolveBudget = new LruCache<number>({ max: 500, ttlMs: 2 * 60_000 })
@@ -45,7 +45,7 @@ let holder: StaleStreamHooks | null = null
 /** Подключается из ipc.ts: у прокси не должно быть циклического импорта провайдеров. */
 export interface StaleStreamHooks {
   /** Чистый ре-резолв из живых источников (мимо кэша протухшей ссылки). */
-  reResolve: (trackId: string, meta?: Track) => Promise<ResolvedStream>
+  reResolve: (trackId: string, meta?: Track, exact?: boolean) => Promise<ResolvedStream>
 }
 
 export function setStaleStreamHooks(hooks: StaleStreamHooks | null): void {
@@ -61,7 +61,7 @@ const deadUrls = new LruCache<true>({ max: 500, ttlMs: 10 * 60_000 })
 export function rememberStreamOwner(track: Track, stream: ResolvedStream): void {
   if (stream.source === 'local' || !/^https?:/i.test(stream.url)) return
   if (stream.url.startsWith('http://127.0.0.1:')) return
-  ownerOf.set(stream.url, { track, stream })
+  ownerOf.set(keyOf(stream.url), { track, stream })
 }
 
 /**
@@ -69,24 +69,28 @@ export function rememberStreamOwner(track: Track, stream: ResolvedStream): void 
  * Возвращает свежий прямой URL или null, если пере-резолв не удался/не положен.
  */
 export async function reResolveStale(url: string): Promise<string | null> {
+  url = keyOf(url)
+  const cached = replacements.get(url)
+  if (cached && !deadUrls.peek(cached)) return cached
   const own = ownerOf.get(url)
   if (!own || !holder) return null
   const track = own.track
-  // Не чаще раза в две минуты на трек: иначе битая пара «трек ↔ источник»
-  // превратится в бесконечный цикл resolve → 403 → resolve.
-  if ((reResolveBudget.get(track.id) ?? 0) > 0) return null
-  reResolveBudget.set(track.id, 1)
-
   const pending = pendingReresolve.get(track.id)
   if (pending) {
     const st = await pending
-    return st && st.url !== url ? st.url : null
+    if (!st || st.url === url) return null
+    replacements.set(url, st.url)
+    return st.url
   }
+  if ((reResolveBudget.get(track.id) ?? 0) > 0) return null
+  reResolveBudget.set(track.id, 1)
   const job = holder
-    .reResolve(track.id, track)
+    .reResolve(track.id, track, Boolean(own.stream.actualTrack))
     .then((st) => {
-      ownerOf.set(st.url, { track, stream: st })
-      return st
+      const fresh = keyOf(st.url)
+      if (deadUrls.peek(fresh)) return null
+      ownerOf.set(fresh, { track, stream: { ...st, actualTrack: own.stream.actualTrack } })
+      return { ...st, url: fresh }
     })
     .catch((e) => {
       log('reresolve err', track.id, e instanceof Error ? e.message.slice(0, 120) : String(e))
@@ -99,6 +103,7 @@ export async function reResolveStale(url: string): Promise<string | null> {
   // Старую ссылку больше не отдаём: иначе следующий resolve из UI-ретрая
   // снова возьмёт её из кэша.
   if (st.url === url) return null
+  replacements.set(url, st.url)
   return st.url
 }
 
@@ -243,6 +248,55 @@ let secret = ''
 let port = 0
 /** папка, из которой разрешено отдавать локальные файлы (сохранённые треки) */
 let localRoot = ''
+// Диалог выбора в main выдаёт доступ ровно к одному файлу вне каталога offline.
+// В URL нет пути. Подмена параметра не расширяет доступ к файловой системе.
+const selectedFiles = new LruCache<string>({ max: 256 })
+
+/**
+ * Канонический путь для выданных файлов.
+ *
+ * Нативный realpath, потому что JS-версия (`fs.realpathSync`) не разворачивает
+ * короткие 8.3-имена Windows (RUNNER~1), а `fs.promises.realpath` — разворачивает.
+ * Раньше ссылка выдавалась через один, а проверялась через другой, и на машинах
+ * с такими путями локальный трек получал 403.
+ */
+function canonicalPath(file: string): string {
+  return fs.realpathSync.native(file)
+}
+
+/** Windows сравнивает пути без учёта регистра, поэтому и мы так же. */
+function samePath(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+export function proxifySelected(file: string, mime: string): string {
+  if (!port) throw new Error('Локальный плеер ещё не готов')
+  const key = randomBytes(24).toString('hex')
+  selectedFiles.set(key, canonicalPath(file))
+  return 'http://127.0.0.1:' + port + '/f?s=' + secret + '&selected=' + key + '&ct=' + encodeURIComponent(mime)
+}
+
+/**
+ * Диагностика выданного ключа `selected`: что лежит в кэше выбранных файлов,
+ * существует ли путь и что даёт повторный `realpath`. Нужна в сообщениях об
+ * ошибке, когда прокси по неизвестной причине отвечает 403.
+ */
+export async function inspectSelection(key: string): Promise<{
+  allowed: string | null
+  realpath: string | null
+  exists: boolean
+  secretLen: number
+}> {
+  const allowed = selectedFiles.get(key) ?? null
+  if (!allowed) return { allowed: null, realpath: null, exists: false, secretLen: secret.length }
+  let realpath: string | null = null
+  try {
+    realpath = canonicalPath(allowed)
+  } catch {
+    realpath = null
+  }
+  return { allowed, realpath, exists: fs.existsSync(allowed), secretLen: secret.length }
+}
 
 function hostAllowed(hostname: string): boolean {
   const h = hostname.toLowerCase()
@@ -302,31 +356,67 @@ function isTrustedOrigin(origin: string | undefined): boolean {
   return originToken(origin) !== null
 }
 
+/**
+ * Разбирает один Range для локального файла.
+ * Возвращает null для невалидного/неудовлетворимого диапазона (→ 416).
+ */
+export function parseByteRange(header: string, size: number): { start: number; end: number } | null {
+  if (!Number.isFinite(size) || size <= 0) return null
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim())
+  if (!m || (!m[1] && !m[2])) return null
+  let start: number
+  let end: number
+  if (!m[1]) {
+    // suffix-range `bytes=-N`: последние N байт файла
+    const suffix = Number(m[2])
+    if (!Number.isFinite(suffix) || suffix <= 0) return null
+    start = Math.max(0, size - suffix)
+    end = size - 1
+  } else {
+    start = Number(m[1])
+    end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null
+  if (start < 0 || start > end || start >= size) return null
+  return { start, end }
+}
+
 async function serveLocal(req: IncomingMessage, res: ServerResponse, parsed: URL): Promise<void> {
   if (!secretMatches(parsed.searchParams.get('s'))) {
     res.writeHead(403).end()
     return
   }
   let file: string
-  try {
-    file = path.resolve(Buffer.from(parsed.searchParams.get('p') ?? '', 'base64url').toString('utf8'))
-  } catch {
-    res.writeHead(400).end()
-    return
+  const key = parsed.searchParams.get('selected')
+  if (key !== null) {
+    const allowed = selectedFiles.get(key)
+    let current: string | null = null
+    if (allowed) {
+      try {
+        current = canonicalPath(allowed)
+      } catch {
+        current = null
+      }
+    }
+    if (!allowed || current === null || !samePath(current, allowed)) {
+      res.writeHead(403).end()
+      return
+    }
+    file = allowed
+  } else {
+    if (!localRoot) {
+      res.writeHead(403).end()
+      return
+    }
+    const requested = Buffer.from(parsed.searchParams.get('p') ?? '', 'base64url').toString('utf8')
+    const root = await fs.promises.realpath(localRoot).catch(() => null)
+    const resolved = await fs.promises.realpath(requested).catch(() => null)
+    if (!root || !resolved || !resolved.startsWith(root + path.sep)) {
+      res.writeHead(403).end()
+      return
+    }
+    file = resolved
   }
-  if (!localRoot) {
-    res.writeHead(403).end()
-    return
-  }
-  // никаких выходов из папки сохранённых треков, в том числе через симлинки:
-  // сравниваем уже развёрнутые пути (`realpath`), а не строки как есть.
-  const root = await fs.promises.realpath(localRoot).catch(() => path.resolve(localRoot))
-  const resolved = await fs.promises.realpath(file).catch(() => file)
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-    res.writeHead(403).end()
-    return
-  }
-  file = resolved
 
   let stat: fs.Stats
   try {
@@ -345,22 +435,23 @@ async function serveLocal(req: IncomingMessage, res: ServerResponse, parsed: URL
   res.setHeader('Accept-Ranges', 'bytes')
   const range = req.headers.range
   if (range) {
-    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim())
-    if (m) {
-      const start = m[1] ? Number(m[1]) : 0
-      const end = m[2] ? Math.min(Number(m[2]), stat.size - 1) : stat.size - 1
-      if (start <= end && start < stat.size) {
-        res.statusCode = 206
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`)
-        res.setHeader('Content-Length', end - start + 1)
-        if (req.method === 'HEAD') {
-          res.end()
-          return
-        }
-        streamFile(file, { start, end }, res)
-        return
-      }
+    const parsedRange = parseByteRange(range, stat.size)
+    if (!parsedRange) {
+      res.statusCode = 416
+      res.setHeader('Content-Range', `bytes */${stat.size}`)
+      res.end()
+      return
     }
+    const { start, end } = parsedRange
+    res.statusCode = 206
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`)
+    res.setHeader('Content-Length', end - start + 1)
+    if (req.method === 'HEAD') {
+      res.end()
+      return
+    }
+    streamFile(file, { start, end }, res)
+    return
   }
   res.setHeader('Content-Length', stat.size)
   res.statusCode = 200
@@ -530,7 +621,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   // 4.5: ссылка уже признана мёртвой — не ходим по ней ещё раз, сразу
   // достаём свежую. Так UI-ретрай после 403 получает живой URL с первого шага.
   if (deadUrls.peek(upstream.href)) {
-    const freshUrl = await reResolveStale(upstream.href)
+    const oldKey = upstream.href
+    const freshUrl = await reResolveStale(oldKey)
     if (freshUrl) {
       try {
         upstream = new URL(freshUrl)
@@ -538,7 +630,11 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
         res.writeHead(502).end()
         return
       }
-      deadUrls.delete(upstream.href)
+      if (upstream.protocol !== 'https:' || !hostAllowed(upstream.hostname)) {
+        res.writeHead(403).end()
+        return
+      }
+      // Следующие Range-запросы плеера всё ещё используют старый URL.
     }
   }
 
@@ -589,8 +685,12 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
             }
             return
           }
+          const owner = ownerOf.get(upstream.href)
+          if (owner) ownerOf.set(fullUrl.href, owner)
           upstream = fullUrl
-          range = rangeHeader
+          // У полного URL другой clen: открытый хвост снова ограничиваем,
+          // иначе googlevideo может ответить 403 или обрезать поток.
+          range = boundOpenRange(rangeHeader, upstream)
           fastPart = fallback.fast
         } catch (e) {
           log('proxy fallback miss', upstream.hostname, e instanceof Error ? e.message : String(e))
@@ -624,20 +724,6 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
     let source = up
     if (!source) throw new Error('upstream не открылся')
-    // A-03: даже если URL yt-dlp не содержал clen, сверяем фактический размер
-    // полного файла из Content-Range с размером быстрой части.
-    if (fastPart && fastPart.clen !== null) {
-      const total = responseTotalBytes(source)
-      if (total !== null && total !== fastPart.clen) {
-        source.resume()
-        log('proxy fallback size mismatch', upstream.hostname, total, fastPart.clen)
-        if (!res.headersSent) {
-          res.writeHead(502, { 'X-Undertow-Stream-Mismatch': '1', 'Content-Type': 'text/plain' })
-          res.end('fast/slow stream size mismatch')
-        }
-        return
-      }
-    }
     // 4.5: 403/410/404 от CDN — почти всегда протухшая подпись, а не битый
     // трек. Запоминаем URL мёртвым и один раз пере-резолвим, отдавая клиенту
     // свежую ссылку. Если не вышло — честно возвращаем код апстрима, чтобы
@@ -646,14 +732,17 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       source.resume()
       const code = source.statusCode ?? 0
       log('proxy stale', upstream.hostname, 'status=' + code)
+      markDead(upstream.href)
       const freshUrl = await reResolveStale(upstream.href)
       if (!freshUrl) {
         if (!res.headersSent) res.writeHead(code).end()
         return
       }
-      markDead(upstream.href)
       try {
-        upstream = new URL(freshUrl)
+        const fresh = new URL(freshUrl)
+        if (fresh.protocol !== 'https:' || !hostAllowed(fresh.hostname)) throw new Error('Недопустимый адрес потока')
+        if (fastPart && streamMismatchReason(fastPart, identityOfUrl(fresh))) throw new Error('Формат потока изменился')
+        upstream = fresh
         // A-20: range считался от СТАРОЙ ссылки (её clen). У свежего URL
         // размер/формат могут быть другими — пересчитываем диапазон от него,
         // иначе просим хвост за концом файла и получаем 416/обрезку.
@@ -668,6 +757,20 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       } catch (e) {
         log('proxy fresh open err', e instanceof Error ? e.message.slice(0, 120) : String(e))
         if (!res.headersSent) res.writeHead(502).end()
+        return
+      }
+    }
+    // A-03: даже если URL yt-dlp не содержал clen, сверяем фактический размер
+    // полного файла из Content-Range с размером быстрой части.
+    if ((source.statusCode === 200 || source.statusCode === 206) && fastPart && fastPart.clen !== null) {
+      const total = responseTotalBytes(source)
+      if (total !== null && total !== fastPart.clen) {
+        source.resume()
+        log('proxy fallback size mismatch', upstream.hostname, total, fastPart.clen)
+        if (!res.headersSent) {
+          res.writeHead(502, { 'X-Undertow-Stream-Mismatch': '1', 'Content-Type': 'text/plain' })
+          res.end('fast/slow stream size mismatch')
+        }
         return
       }
     }
@@ -892,6 +995,8 @@ export async function startAudioProxy(): Promise<number> {
     server!.listen(0, '127.0.0.1', () => resolve())
   })
 
+  // Окна Electron управляют сроком жизни приложения.
+  server.unref()
   port = (server.address() as AddressInfo).port
   return port
 }

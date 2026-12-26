@@ -77,6 +77,22 @@ describe('parseQueueFile', () => {
     assert.equal(parsed.tracks[0]?.id, 'ok')
   })
 
+  it('сохраняет провайдера soundcloud', () => {
+    const parsed = parseQueueFile({
+      v: 1,
+      at: Date.now(),
+      index: 0,
+      shuffled: false,
+      tracks: [
+        { id: 'sc:123', title: 'SC трек', provider: 'soundcloud' },
+        { id: 'ym:456', title: 'YM трек', provider: 'yandex' }
+      ]
+    })
+    assert.ok(parsed)
+    assert.equal(parsed.tracks[0]?.provider, 'soundcloud')
+    assert.equal(parsed.tracks[1]?.provider, 'yandex')
+  })
+
   it('чинит индекс за пределами списка', () => {
     const parsed = parseQueueFile(queueFile([track('a'), track('b')], 9))
     assert.ok(parsed)

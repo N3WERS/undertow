@@ -1,3 +1,4 @@
+import CoverImage from './CoverImage'
 import type { ReleaseItem } from '../../../shared/types'
 import { fmtDateTime } from '../format'
 import { IconPlay, IconRefresh, IconSpark } from './Icons'
@@ -109,7 +110,7 @@ export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, o
   }
 
   return (
-    <div className="releases-page">
+    <div className="scroll releases-page">
       <div className="page-head">
         <div>
           <h1>Новинки</h1>
@@ -121,7 +122,7 @@ export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, o
                 : 'Здесь появятся свежие релизы артистов, которых вы слушаете'}
           </p>
         </div>
-        <button className="ghost-btn" onClick={onRefresh} disabled={loading} title="Проверить новинки заново">
+        <button className="ghost-btn ui-action ui-action--secondary" onClick={onRefresh} disabled={loading} title="Проверить новинки заново">
           <IconRefresh width={14} height={14} />
           {loading ? 'обновляю…' : 'обновить'}
         </button>
@@ -138,7 +139,7 @@ export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, o
           ))}
         </div>
       ) : !items.length ? (
-        <div className="empty rel-empty">
+        <div className="empty ui-empty rel-empty">
           <IconSpark width={26} height={26} />
           <b>Пока тихо</b>
           <span>
@@ -162,12 +163,8 @@ export default function ReleasesView({ data, onRefresh, onOpenAlbum, onArtist, o
                   const fresh = (ageDays(rel.date) ?? 999) <= 30
                   return (
                     <article key={rel.id} className={`rel-card${fresh ? ' fresh' : ''}`}>
-                      <div className="rel-cover" onClick={() => onOpenAlbum(rel)}>
-                        {rel.coverUrl ? (
-                          <img src={rel.coverUrl} alt="" loading="lazy" />
-                        ) : (
-                          <div className="rel-cover-fallback">{rel.title.slice(0, 1)}</div>
-                        )}
+                      <div className="rel-cover ui-cover ui-cover--tile" onClick={() => onOpenAlbum(rel)}>
+                        <CoverImage src={rel.coverUrl} seed={rel.id || rel.title} />
                         <span className={`rel-type ${rel.type}`}>{TYPE_LABEL[rel.type]}</span>
                         {fresh ? <span className="rel-new">new</span> : null}
                         <button

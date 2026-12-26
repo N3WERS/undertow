@@ -45,6 +45,8 @@ let retryTimer: ReturnType<typeof setTimeout> | null = null
 let lastKey = ''
 let lastSentAt = 0
 let failures = 0
+let readySince = 0
+const STABLE_MS = 60_000
 
 function helperPath(): string {
   return app.isPackaged
@@ -113,6 +115,10 @@ async function launch(): Promise<void> {
     })
     proc.on('error', (e) => log('smtc: spawn failed:', e.message))
     const ok = await waitReady(nextPort, proc)
+    if (stopping || !enabled) {
+      proc.kill()
+      return
+    }
     if (ok) {
       child = proc
       port = nextPort
@@ -120,7 +126,7 @@ async function launch(): Promise<void> {
       ready = true
       lastKey = ''
       proc.on('exit', onExit)
-      failures = 0
+      readySince = Date.now()
       log('smtc: helper started on port', nextPort)
       return
     }
@@ -151,6 +157,7 @@ function onExit(code: number | null): void {
   ready = false
   child = null
   if (stopping || !enabled) return
+  if (Date.now() - readySince >= STABLE_MS) failures = 0
   failures += 1
   log('smtc: helper exited with code', code)
   if (failures >= 3) {
@@ -201,10 +208,48 @@ function send(track: SmtcTrack): void {
   req.end(body)
 }
 
-/**
- * Обновление «сейчас играет». Позиция обновляется не чаще раза в
- * POSITION_REFRESH_MS, а смена трека/статуса уходит сразу.
- */
+type DefaultRenderEndpoint = import('../shared/types').DefaultOutputInfo
+
+/** Текущий системный выход Windows по данным helper (только id и имя, без URL). */
+export function defaultRenderEndpoint(): Promise<DefaultRenderEndpoint | null> {
+  if (!ready || !port) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: '/audio-default',
+        method: 'GET',
+        agent: false,
+        headers: { 'X-Undertow-Token': token }
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume()
+          resolve(null)
+          return
+        }
+        res.on('error', () => resolve(null))
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', (chunk: string) => {
+          if (body.length < 2048) body += chunk
+        })
+        res.on('end', () => {
+          const [idPart, namePart] = body.split('\t')
+          const id = String(idPart ?? '').trim().slice(0, 500)
+          if (!id) return resolve({ id: '', name: '' })
+          resolve({ id, name: String(namePart ?? '').trim().slice(0, 200) })
+        })
+      }
+    )
+    req.setTimeout(600, () => req.destroy())
+    req.on('error', () => resolve(null))
+    req.end()
+  })
+}
+
+/** Позиция обновляется не чаще раза в POSITION_REFRESH_MS, смена трека и статуса — сразу. */
 export function update(track: SmtcTrack): void {
   if (!enabled) return
   const key = [

@@ -30,6 +30,7 @@ export interface DownloadItem {
 }
 
 export interface DownloadsSnapshot {
+  added?: number
   items: DownloadItem[]
   paused: boolean
   active: number
@@ -164,9 +165,14 @@ export async function init(): Promise<void> {
   if (result.corrupt && result.corruptRaw) quarantineCorrupt(indexFile(), result.corruptRaw)
   const json = result.value
   paused = Boolean(json.paused)
+  const unique = new Map<string, DownloadItem>()
+  for (const item of Array.isArray(json.items) ? json.items : []) {
+    if (!item?.track?.id || item.id !== item.track.id) continue
+    const previous = unique.get(item.id)
+    if (!previous || item.status === 'downloading' || item.status === 'queued') unique.set(item.id, item)
+  }
   items = pruneHistory(
-    (Array.isArray(json.items) ? json.items : [])
-      .filter((item) => item?.track?.id)
+    [...unique.values()]
       .map((item) => ({
         ...item,
         status:
@@ -188,11 +194,21 @@ export async function list(): Promise<DownloadsSnapshot> {
 /** Добавляет треки в очередь; уже сохранённые и дубли пропускает. */
 export async function enqueue(tracks: Track[]): Promise<DownloadsSnapshot> {
   await init()
-  const known = new Set(items.map((item) => item.id))
+  const candidates = new Map<string, Track>()
   for (const track of tracks) {
-    if (!track?.id || known.has(track.id)) continue
-    if (await offline.entryFor(track.id)) continue
-    known.add(track.id)
+    if (track?.id && track.playable && !track.id.startsWith('local:')) candidates.set(track.id, track)
+  }
+  await Promise.all([...candidates.keys()].map(async id => {
+    if (await offline.entryFor(id)) candidates.delete(id)
+  }))
+  // После ожидания сверяем очередь заново. До конца вставки больше нет await.
+  for (const item of items) {
+    if (item.status === 'queued' || item.status === 'downloading') candidates.delete(item.id)
+  }
+  for (const id of running) candidates.delete(id)
+  const added = candidates.size
+  if (added) items = items.filter(item => !candidates.has(item.id))
+  for (const track of candidates.values()) {
     items.push({
       id: track.id,
       track: JSON.parse(JSON.stringify(track)) as Track,
@@ -205,7 +221,7 @@ export async function enqueue(tracks: Track[]): Promise<DownloadsSnapshot> {
   }
   emit()
   pump()
-  return snapshot()
+  return { ...snapshot(), added }
 }
 
 export async function pause(): Promise<DownloadsSnapshot> {
@@ -226,7 +242,7 @@ export async function resume(): Promise<DownloadsSnapshot> {
 export async function retry(id: string): Promise<DownloadsSnapshot> {
   await init()
   const item = items.find((entry) => entry.id === id)
-  if (item && (item.status === 'error' || item.status === 'canceled')) {
+  if (item && !running.has(id) && (item.status === 'error' || item.status === 'canceled')) {
     item.status = 'queued'
     item.received = 0
     item.total = 0
@@ -266,7 +282,7 @@ export async function clearFinished(): Promise<DownloadsSnapshot> {
 function pump(): void {
   if (paused) return
   while (running.size < CONCURRENCY) {
-    const next = items.find((item) => item.status === 'queued')
+    const next = items.find((item) => item.status === 'queued' && !running.has(item.id))
     if (!next) return
     next.status = 'downloading'
     next.received = 0
@@ -290,7 +306,7 @@ async function run(item: DownloadItem): Promise<void> {
     }
     // 4.11: 403/410 от подписанной ссылки — не ошибка, а протухшая подпись.
     // Один честный пере-резолв и повторное скачивание.
-    let stream = await providers.resolveStream(item.track.id, false, item.track)
+    let stream = await providers.resolveStream(item.track.id, false, item.track, 1)
     if (stream.source === 'local') {
       const local = await offline.entryFor(item.id)
       if (local) {
@@ -326,7 +342,7 @@ async function run(item: DownloadItem): Promise<void> {
         delete current.error
         emit()
       }
-      stream = await providers.resolveStream(item.track.id, true, item.track)
+      stream = await providers.resolveStream(item.track.id, true, item.track, 1)
       entry = await download(stream)
     }
     finish(item, entry.bytes)

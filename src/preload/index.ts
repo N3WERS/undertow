@@ -9,7 +9,7 @@
  * (скомпрометированный XSS-ом) их вызовет, main ответит «нет обработчика».
  */
 import { contextBridge, ipcRenderer } from 'electron'
-import type { DownloadsSnapshot, OfflineProgress, PlayerCommand, UpdateState } from '../shared/types'
+import type { DownloadsSnapshot, OfflineProgress, PlayerCommand, UpdateState, YoutubeImportProgress } from '../shared/types'
 import type { UndertowApi } from '../shared/types'
 
 // Раньше здесь был `process.env['ELECTRON_RENDERER_URL']`, но с `sandbox: true`
@@ -93,8 +93,8 @@ const api = {
   queueSave: (state: unknown) => ipcRenderer.invoke('queue:save', state),
   queueClear: () => ipcRenderer.invoke('queue:clear'),
   flowStart: (options?: unknown) => ipcRenderer.invoke('flow:start', options),
-  flowFeedback: (action: string, track: unknown) =>
-    ipcRenderer.invoke('flow:feedback', action, track),
+  flowFeedback: (action: string, track: unknown, playedSeconds?: number, reason?: string) =>
+    ipcRenderer.invoke('flow:feedback', action, track, playedSeconds, reason),
   flowNovelty: (value: number) => ipcRenderer.invoke('flow:novelty', value),
   flowResetTaste: () => ipcRenderer.invoke('flow:reset-taste'),
   flowSeed: (action: 'include' | 'exclude', name: string) =>
@@ -124,6 +124,10 @@ const api = {
     ipcRenderer.invoke('playlists:reorder', id, from, to),
   playlistsImport: () => ipcRenderer.invoke('playlists:import'),
   playlistsExport: () => ipcRenderer.invoke('playlists:export'),
+  flowSound: (id:string,sound:unknown) => ipcRenderer.invoke('flow:sound',id,sound),
+  flowTune: (value: unknown, reset: boolean, mode?: string) => ipcRenderer.invoke('flow:tune', value, reset, mode),
+  flowRecover: (ids:string[]) => ipcRenderer.invoke('flow:recover',ids),
+  flowOrder: (ids:string[]) => ipcRenderer.invoke('flow:order',ids),
   flowMore: () => ipcRenderer.invoke('flow:more'),
   flowInfo: () => ipcRenderer.invoke('flow:info'),
   flowRoute: (trackId: string) => ipcRenderer.invoke('flow:route', trackId),
@@ -134,6 +138,11 @@ const api = {
   flowTasteList: () => ipcRenderer.invoke('flow:taste-list'),
   flowTasteSet: (name: string, value: number | 'block' | 'reset') =>
     ipcRenderer.invoke('flow:taste-set', name, value),
+  flowStations: () => ipcRenderer.invoke('flow:stations'),
+  flowStationSave: (name: string, options: unknown) =>
+    ipcRenderer.invoke('flow:station-save', name, options),
+  flowStationRemove: (id: string) => ipcRenderer.invoke('flow:station-remove', id),
+  flowSignal: (kind: string, track: unknown) => ipcRenderer.invoke('flow:signal', kind, track),
   flowTimeline: (limit?: number) => ipcRenderer.invoke('flow:timeline', limit),
   musicMap: () => ipcRenderer.invoke('map:data'),
   imageProxy: (url: string) => ipcRenderer.invoke('image:proxy', url),
@@ -157,13 +166,39 @@ const api = {
   searchMore: (query: string, offset: number, limit = 20) =>
     ipcRenderer.invoke('search:more', query, offset, limit),
   resolveLink: (url: string) => ipcRenderer.invoke('link:resolve', url),
-  resolve: (trackId: string, fresh = false, meta?: unknown) => ipcRenderer.invoke('resolve', trackId, fresh, meta),
+  resolve: (trackId: string, fresh = false, meta?: unknown, manual = false) => ipcRenderer.invoke('resolve', trackId, fresh, meta, manual),
   library: () => ipcRenderer.invoke('library'),
   like: (track: unknown, liked: boolean) => ipcRenderer.invoke('like', track, liked),
   addHistory: (track: unknown) => ipcRenderer.invoke('history:add', track),
   clearHistory: () => ipcRenderer.invoke('history:clear'),
+  memorySummary: (period: unknown) => ipcRenderer.invoke('memory:summary', period),
+  memorySearch: (query: string) => ipcRenderer.invoke('memory:search', query),
+  memoryTrack: (trackId: string) => ipcRenderer.invoke('memory:track', trackId),
+  memoryArtist: (name: string) => ipcRenderer.invoke('memory:artist', name),
+  defaultOutput: () => ipcRenderer.invoke('audio:default-output'),
+  songUnavailable: (id: string) => ipcRenderer.invoke('song:unavailable', id),
+  songCard: (track: unknown) => ipcRenderer.invoke('song:card', track),
+  songCardFind: (track: unknown) => ipcRenderer.invoke('song:find', track),
+  songCardPreferred: (track: unknown, preferred: unknown) => ipcRenderer.invoke('song:preferred', track, preferred),
+  songCardShared: (track: unknown, shared: boolean) => ipcRenderer.invoke('song:shared', track, shared),
+  songCardAttachLocal: (track: unknown) => ipcRenderer.invoke('song:attach-local', track),
+  onDefaultOutput: (cb: (info: { id: string; name: string }) => void) => {
+    const handler = (_e: unknown, info: { id: string; name: string }) => cb(info)
+    ipcRenderer.on('audio:default-output', handler)
+    return () => ipcRenderer.removeListener('audio:default-output', handler)
+  },
+  memoryStart: (event: unknown) => ipcRenderer.invoke('memory:start', event),
+  memoryProgress: (event: unknown) => ipcRenderer.invoke('memory:progress', event),
+  memoryEnd: (event: unknown) => ipcRenderer.invoke('memory:end', event),
   importYandexLikes: () => ipcRenderer.invoke('likes:import'),
   importYandexToYoutube: (limit?: number) => ipcRenderer.invoke('likes:import-youtube', limit),
+  cancelImportYoutube: () => ipcRenderer.invoke('likes:import-youtube-cancel'),
+  /** живой прогресс импорта Яндекса в YouTube */
+  onImportProgress: (cb: (progress: YoutubeImportProgress) => void) => {
+    const handler = (_e: unknown, progress: YoutubeImportProgress) => cb(progress)
+    ipcRenderer.on('import:progress', handler)
+    return () => ipcRenderer.removeListener('import:progress', handler)
+  },
   fallbackList: (track: unknown) => ipcRenderer.invoke('fallback:list', track),
   fallbackPick: (track: unknown, candidate: unknown) => ipcRenderer.invoke('fallback:pick', track, candidate),
   fallbackUnpin: (track: unknown) => ipcRenderer.invoke('fallback:unpin', track),
@@ -183,6 +218,12 @@ const api = {
   updateCheck: () => ipcRenderer.invoke('update:check'),
   updateDownload: () => ipcRenderer.invoke('update:download'),
   updateInstall: () => ipcRenderer.invoke('update:install'),
+  onMemoryFlush: (cb: () => void) => {
+    const handler = () => cb()
+    ipcRenderer.on('memory:flush', handler)
+    return () => ipcRenderer.removeListener('memory:flush', handler)
+  },
+  memoryFlushed: () => ipcRenderer.send('memory:flushed'),
   onUpdateState: (cb: (state: UpdateState) => void) => {
     const handler = (_e: unknown, state: UpdateState) => cb(state)
     ipcRenderer.on('update:state', handler)

@@ -1,6 +1,5 @@
 import { useEffect, useRef } from 'react'
 import type { JSX } from 'react'
-import '../styles/spectrum.css'
 
 export interface SpectrumProps {
   /** нарисовать кадр частот; false — нет данных (пауза/движок не готов) */

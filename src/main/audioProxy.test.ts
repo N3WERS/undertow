@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseStreamIdentity, streamMismatchReason } from './audioProxy.ts'
+import { parseByteRange, parseStreamIdentity, streamMismatchReason } from './audioProxy.ts'
 
 describe('parseStreamIdentity (A-03)', () => {
   it('читает itag и clen из googlevideo-ссылки', () => {
@@ -34,5 +34,27 @@ describe('streamMismatchReason (A-03)', () => {
   it('если данных нет хотя бы с одной стороны — не хуже прежнего поведения', () => {
     assert.equal(streamMismatchReason({ itag: null, clen: null }, { itag: 140, clen: 1000 }), null)
     assert.equal(streamMismatchReason({ itag: 140, clen: 1000 }, { itag: null, clen: null }), null)
+  })
+})
+
+describe('parseByteRange (B14)', () => {
+  it('обычный диапазон и открытый хвост', () => {
+    assert.deepEqual(parseByteRange('bytes=0-99', 1000), { start: 0, end: 99 })
+    assert.deepEqual(parseByteRange('bytes=250-', 1000), { start: 250, end: 999 })
+    assert.deepEqual(parseByteRange('bytes=900-5000', 1000), { start: 900, end: 999 })
+  })
+
+  it('suffix-range возвращает последние N байт', () => {
+    assert.deepEqual(parseByteRange('bytes=-500', 1000), { start: 500, end: 999 })
+    assert.deepEqual(parseByteRange('bytes=-5000', 1000), { start: 0, end: 999 })
+  })
+
+  it('невалидный или неудовлетворимый диапазон — null (416)', () => {
+    assert.equal(parseByteRange('bytes=500-100', 1000), null)
+    assert.equal(parseByteRange('bytes=1000-', 1000), null)
+    assert.equal(parseByteRange('bytes=-0', 1000), null)
+    assert.equal(parseByteRange('bytes=-', 1000), null)
+    assert.equal(parseByteRange('items=0-10', 1000), null)
+    assert.equal(parseByteRange('bytes=0-10', 0), null)
   })
 })

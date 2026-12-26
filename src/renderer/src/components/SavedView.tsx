@@ -1,3 +1,4 @@
+import CoverImage from './CoverImage'
 import { useEffect, useState } from 'react'
 import type { DownloadItem, Track } from '../../../shared/types'
 import TrackList from './TrackList'
@@ -14,10 +15,11 @@ import {
 import { IconFolder, IconX } from './Icons'
 
 interface Props {
+  onBack?: () => void
   currentId: string | null
   playing: boolean
   likedIds: Set<string>
-  onPlay: (track: Track, list: Track[]) => void
+  onPlay: (track: Track, list: Track[], source?: 'collection') => void
   onToggle: () => void
   onLike: (track: Track) => void
   onHover?: (track: Track) => void
@@ -55,7 +57,8 @@ export default function SavedView(p: Props) {
   const tracks = offline.items.map((e) => e.track)
 
   return (
-    <div className="scroll">
+    <div className="scroll saved-page">
+      {p.onBack && <button className="back-link" onClick={p.onBack}>← Библиотека</button>}
       <div className="page-head">
         <div>
           <h1>Сохранённые</h1>
@@ -64,14 +67,14 @@ export default function SavedView(p: Props) {
             {fmtBytes(offline.bytes)}
           </p>
         </div>
-        <div className="head-actions">
-          <button className="link-btn" onClick={() => void window.undertow.offlineReveal()}>
+        <div className="head-actions ui-action-row">
+          <button className="ui-action ui-action--secondary" onClick={() => void window.undertow.offlineReveal()}>
             <IconFolder width={15} height={15} />
             Папка
           </button>
           {offline.items.length > 0 && (
             <button
-              className={`link-btn${confirmClear ? ' danger' : ''}`}
+              className={`ui-action ui-action--secondary${confirmClear ? ' ui-action--danger' : ''}`}
               onClick={() => {
                 if (confirmClear) {
                   setConfirmClear(false)
@@ -85,7 +88,7 @@ export default function SavedView(p: Props) {
             </button>
           )}
           {tracks.length > 0 && (
-            <button className="play-btn" onClick={() => tracks[0] && p.onPlay(tracks[0], tracks)}>
+            <button className="play-btn ui-action ui-action--primary" onClick={() => tracks[0] && p.onPlay(tracks[0], tracks, 'collection')}>
               Слушать всё
             </button>
           )}
@@ -120,11 +123,7 @@ export default function SavedView(p: Props) {
           <div className="download-list">
             {downloads.items.map((item) => (
               <div className={`download-row ${item.status}`} key={item.id}>
-                {item.track.coverUrl ? (
-                  <img src={item.track.coverUrl} alt="" loading="lazy" />
-                ) : (
-                  <span className="download-cover" />
-                )}
+                <CoverImage src={item.track.coverUrl} seed={item.track.id || item.track.title} />
                 <span className="download-copy">
                   <b>{item.track.title}</b>
                   <em>{item.track.artist}{downloadSub(item)}</em>
@@ -155,14 +154,15 @@ export default function SavedView(p: Props) {
       ) : null}
 
       {!offline.ready ? (
-        <div className="empty">
+        <div className="empty ui-empty">
           <span className="spinner" /> Читаю сохранённые треки…
         </div>
       ) : tracks.length === 0 ? (
-        <div className="empty">
+        <div className="empty ui-empty">
           <b>Пока ничего не сохранено</b>
           Нажми стрелку вниз в строке любого трека — файл скачается в папку Undertow и появится здесь. Локальная копия
           всегда играет вместо стрима.
+          {p.onBack && <button className="ui-action ui-action--secondary" onClick={p.onBack}>Выбрать треки</button>}
         </div>
       ) : (
         <TrackList

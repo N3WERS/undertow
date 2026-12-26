@@ -16,8 +16,8 @@
  */
 
 :root {
-  --ambient-a: 55, 214, 207;
-  --ambient-b: 141, 124, 246;
+  --ambient-a: 134, 225, 215;
+  --ambient-b: 179, 161, 237;
   --ambient-c: 37, 84, 178;
   /* смена палитры при переключении трека: 1.2–1.8 s */
   --ambient-fade: 1.5s;
@@ -26,25 +26,11 @@
 /* ------------------------- нижняя панель плеера --------------------------- */
 /* Свечение снизу по краям: обложка светит «в пол», центральная зона, где
    текст и транспорт, остаётся почти чистой. */
-.ambient-on .player::before,
-.ambient-on .player-bar::before {
-  content: '';
-  position: absolute;
-  inset: -1px 0 0;
-  z-index: -1;
-  pointer-events: none;
-  background:
-    radial-gradient(42% 180% at 7% 124%, rgba(var(--ambient-a), 0.16), transparent 70%),
-    radial-gradient(36% 150% at 93% 118%, rgba(var(--ambient-b), 0.13), transparent 72%),
-    radial-gradient(58% 130% at 50% 140%, rgba(var(--ambient-c), 0.1), transparent 74%);
-  transition: background-image var(--ambient-fade) var(--ease, ease);
-}
 
 /* ------------------------------ театр ------------------------------------ */
 /* Обложка уже размыта в .theater-bg, поэтому слой кладём поверх затемнения
    (.theater-wash) и под контент (.theater-inner, z-index: 1). */
-.ambient-on .theater::after,
-.ambient-on .now-playing::before {
+.ambient-on .theater::after {
   content: '';
   position: absolute;
   inset: 0;
@@ -73,21 +59,12 @@
 }
 
 /* --------------------------- шапка «Течения» ------------------------------- */
-/* У .flow-hero уже заняты и ::before (виньетка под текст), и ::after (зерно),
-   поэтому цветное свечение добавляем в box-shadow: фон и читаемость не
-   затрагиваются. Список теней повторяет базовый .flow-hero плюс ambient-слой. */
+/* Шапка Течения сходит в фон страницы: без рамки и без inset-свечения.
+   Раньше ambient добавлял сюда box-shadow, и он читался как почти прозрачная
+   карточка вокруг всего верхнего блока. */
 .ambient-on .flow-hero {
-  border-color: rgba(var(--ambient-a), 0.16);
-  box-shadow:
-    0 26px 64px rgba(0, 0, 0, 0.44),
-    inset 0 1px 0 rgba(255, 255, 255, 0.07),
-    inset 0 0 0 1px rgba(var(--ambient-a), 0.1),
-    inset 0 -64px 120px rgba(0, 0, 0, 0.3),
-    inset 0 0 120px rgba(var(--ambient-a), 0.06),
-    inset 0 -40px 90px rgba(var(--ambient-b), 0.05);
-  transition:
-    box-shadow var(--ambient-fade) var(--ease, ease),
-    border-color var(--ambient-fade) var(--ease, ease);
+  border-color: transparent;
+  box-shadow: none;
 }
 
 /* ------------------------------ анимации ---------------------------------- */
@@ -102,10 +79,7 @@
 
 /* ------------------------------ отключение -------------------------------- */
 /* Переменные и класс ставит ambient.ts; без него слоёв быть не должно. */
-html:not(.ambient-on) .player::before,
-html:not(.ambient-on) .player-bar::before,
 html:not(.ambient-on) .theater::after,
-html:not(.ambient-on) .now-playing::before,
 html:not(.ambient-on) .mini-player::after {
   content: none;
   display: none;
@@ -113,10 +87,7 @@ html:not(.ambient-on) .mini-player::after {
 
 /* ------------------------- беречь чувствительных -------------------------- */
 @media (prefers-reduced-motion: reduce) {
-  .ambient-on .player::before,
-  .ambient-on .player-bar::before,
   .ambient-on .theater::after,
-  .ambient-on .now-playing::before,
   .ambient-on .mini-player::after,
   .ambient-on .flow-hero {
     transition: none;

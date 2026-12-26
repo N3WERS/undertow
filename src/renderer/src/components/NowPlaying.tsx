@@ -1,12 +1,15 @@
-import { useEffect, useRef } from 'react'
-import type { Track, TrackVersion } from '../../../shared/types'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { Lyrics, Track, TrackVersion } from '../../../shared/types'
 import { fmtTime } from '../format'
 import { useProgress } from '../audio/progress'
 import { useFocusTrap } from '../useFocusTrap'
 import Slider from './Slider'
-import WaterLine from './WaterLine'
 import ArtistLine from './ArtistLine'
 import TheaterPanel, { type TheaterTab } from './TheaterPanel'
+import ImmersionBackdrop from './ImmersionBackdrop'
+import { IMMERSION_MODES, loadImmersionMode, saveImmersionMode, type ImmersionMode } from '../audio/immersion'
+import { proceduralCover } from '../art'
+import { animateCoverIn, animateCoverOut, cancelCoverTransition, animateFallbackOut } from './coverTransition'
 import { removeOffline, saveTrack, useOffline } from '../offline'
 import {
   IconCheck,
@@ -32,7 +35,7 @@ interface Props {
   playing: boolean
   resolving: boolean
   duration: number
-  /** Идея 1: данные спектра из аудио-движка для визуализатора. */
+  /** Спектр текущего аудиопотока. */
   getSpectrum: (out: Uint8Array) => boolean
   volume: number
   quality: string | null
@@ -92,12 +95,14 @@ function sourceShort(source: Props['source']): string {
  */
 function Scrubbar(props: {
   resolving?: boolean
+  trackId?: string | null
   fallbackDuration: number
   onSeek: (sec: number) => void
 }): React.JSX.Element {
   const live = useProgress()
-  const progress = live.time
-  const duration = live.duration || props.fallbackDuration
+  const sameTrack = Boolean(props.trackId) && live.trackId === props.trackId
+  const progress = sameTrack ? live.time : 0
+  const duration = (sameTrack && live.duration > 0 ? live.duration : 0) || props.fallbackDuration
   return (
     <div className="theater-scrub">
       <span>{fmtTime(progress)}</span>
@@ -118,12 +123,48 @@ function Scrubbar(props: {
   )
 }
 
+/** Отдельная подписка, чтобы при смене строки не обновлять весь Театр. */
+function CinemaLyric({ track }: { track: Track }) {
+  const [lyrics, setLyrics] = useState<Lyrics | null>(null)
+  useEffect(() => {
+    let alive = true
+    void window.undertow.lyrics(track)
+      .then((result) => { if (alive) setLyrics(result) })
+      .catch(() => { if (alive) setLyrics(null) })
+    return () => { alive = false }
+  }, [track])
+
+  if (lyrics && !lyrics.instrumental && !lyrics.synced && lyrics.lines.some((line) => line.text.trim())) {
+    return (
+      <div className="cinema-lyric plain" tabIndex={0} role="region" aria-label="Текст песни">
+        {lyrics.lines.map((line) => line.text).join('\n')}
+      </div>
+    )
+  }
+  return <SyncedLine lyrics={lyrics} track={track} />
+}
+
+function SyncedLine({ lyrics, track }: { lyrics: Lyrics | null; track: Track }) {
+  const progress = useProgress()
+  let text = ''
+  if (lyrics?.synced && !lyrics.instrumental && progress.trackId === track.id) {
+    for (const line of lyrics.lines) {
+      if (line.t > progress.time + 0.25) break
+      text = line.text.trim()
+    }
+  }
+  return <h1 className="cinema-lyric" title={text || track.title}>{text || track.title}</h1>
+}
+
 /** Полноэкранный «сейчас играет»: крупный трек, нижняя панель и док действий. */
 export default function NowPlaying(p: Props) {
   const offline = useOffline()
   const saveProgress = offline.progress[p.track.id]
   const savedLocal = offline.ids.has(p.track.id)
   const rootRef = useRef<HTMLElement>(null)
+  const [immersion, setImmersion] = useState<ImmersionMode>(() => loadImmersionMode())
+  useEffect(() => saveImmersionMode(immersion), [immersion])
+  const [failedCover, setFailedCover] = useState<string>()
   const playRef = useRef<HTMLButtonElement>(null)
   // театр — модальный оверлей: Tab не должен уходить в скрытый PlayerBar/список.
   // Пока открыт выбор плейлиста, ловушка уступает фокус модалке поверх.
@@ -144,13 +185,31 @@ export default function NowPlaying(p: Props) {
     else rootRef.current?.focus()
   }, [])
 
+  useLayoutEffect(() => {
+    const root = rootRef.current
+    if (!root) return
+    const target = root.querySelector<HTMLElement>('.theater-art-wrap .theater-art, .vinyl-wrap .vinyl-label')
+    const source = document.querySelector<HTMLElement>('.player .now-cover')
+    if (target && source) animateCoverIn(source, target)
+    else cancelCoverTransition()
+  }, [])
+
+  const closeTheater = () => {
+    const root = rootRef.current
+    const target = root?.querySelector<HTMLElement>('.theater-art-wrap .theater-art, .vinyl-wrap .vinyl-label') ?? null
+    const playerCover = document.querySelector<HTMLElement>('.player .now-cover')
+    if (target && playerCover) animateCoverOut(target, playerCover)
+    else animateFallbackOut(playerCover)
+    p.onClose()
+  }
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || p.escBlocked) return
       if (panel === 'versions') p.onVersions()
       else if (panel === 'lyrics') p.onToggleLyrics()
       else if (panel === 'queue') p.onToggleQueue()
-      else p.onClose()
+      else closeTheater()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -162,31 +221,64 @@ export default function NowPlaying(p: Props) {
     else if (panel === 'queue') p.onToggleQueue()
   }
 
-  const cover = p.track.coverUrl
+  const cover = p.track.coverUrl && p.track.coverUrl !== failedCover ? p.track.coverUrl : proceduralCover(p.track.id || p.track.title || 'undertow')
 
   return (
     <section
       ref={rootRef}
-      className={`theater${panel ? ' has-panel' : ''}${p.playing ? '' : ' paused'}`}
+      className={`theater immersion-mode-${immersion}${panel ? ' has-panel' : ''}${p.playing ? '' : ' paused'}`}
       role="dialog"
       aria-modal="true"
       aria-label="Плеер"
       tabIndex={-1}
     >
-      {cover ? <div className="theater-bg" style={{ backgroundImage: `url(${cover})` }} /> : null}
-      <div className="theater-wash" aria-hidden="true" />
-      {/* вода вместо полосок: большой «горизонт» внизу театра */}
-      <WaterLine getSpectrum={p.getSpectrum} height={260} className="theater-water" />
+      <ImmersionBackdrop mode={immersion} track={p.track} playing={p.playing} getSpectrum={p.getSpectrum} />
 
       <div className="theater-inner">
         <header className="theater-top">
-          <span className="theater-kicker">
+          <span className="theater-kicker" title={p.track.title}>
             <i />
-            сейчас играет
+            {immersion === 'cinema' ? p.track.title : 'сейчас играет'}
           </span>
+          <div
+            className="immersion-switch"
+            role="radiogroup"
+            aria-label="Оформление театра"
+            onKeyDown={(e) => {
+              if (e.altKey || e.ctrlKey || e.metaKey) return
+              const current = IMMERSION_MODES.findIndex((m) => m.id === immersion)
+              let next = current
+              if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (current + 1) % IMMERSION_MODES.length
+              else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = (current - 1 + IMMERSION_MODES.length) % IMMERSION_MODES.length
+              else if (e.key === 'Home') next = 0
+              else if (e.key === 'End') next = IMMERSION_MODES.length - 1
+              else return
+              e.preventDefault()
+              e.stopPropagation()
+              const id = IMMERSION_MODES[next].id
+              setImmersion(id)
+              e.currentTarget.querySelector<HTMLButtonElement>(`[data-mode="${id}"]`)?.focus()
+            }}
+          >
+            {IMMERSION_MODES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                role="radio"
+                data-mode={m.id}
+                tabIndex={immersion === m.id ? 0 : -1}
+                aria-checked={immersion === m.id}
+                className={`immersion-switch-btn ui-chip${immersion === m.id ? ' active' : ''}`}
+                title={m.hint}
+                onClick={() => setImmersion(m.id)}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
           <button
             className="theater-close"
-            onClick={p.onClose}
+            onClick={closeTheater}
             title="Закрыть плеер (Esc)"
             aria-label="Закрыть плеер"
           >
@@ -195,44 +287,70 @@ export default function NowPlaying(p: Props) {
         </header>
 
         <div className="theater-main">
-          <div className="theater-art-wrap">
-            <div className={`theater-art${cover ? '' : ' empty'}`}>
-              {cover ? <img src={cover} alt="" /> : <IconWave width={54} height={54} />}
+          {immersion === 'vinyl' ? (
+            <div className="theater-art-wrap vinyl-wrap">
+              <div className="vinyl-record" key={p.track.id}>
+                <div className="vinyl-grooves" />
+                <div className="vinyl-label">
+                  <img key={cover} src={cover} alt="" onError={() => { if (p.track.coverUrl) setFailedCover(p.track.coverUrl) }} />
+                  {!p.track.coverUrl || p.track.coverUrl === failedCover ? <IconWave className="vinyl-fallback-icon" width={40} height={40} /> : null}
+                </div>
+                <div className="vinyl-shine" />
+                <div className="vinyl-spindle" />
+              </div>
+              <div className="vinyl-tonearm" aria-hidden="true" />
+              <div className="theater-badges">
+                {p.source ? <span className={`src-pill ui-badge ${p.source}`}>{sourceShort(p.source)}</span> : null}
+                {p.quality ? <span className="quality">{p.quality}</span> : null}
+                {p.track.year ? <span className="year-pill ui-badge">{p.track.year}</span> : null}
+              </div>
             </div>
-            <div className="theater-badges">
-              {p.source ? <span className={`src-pill ${p.source}`}>{sourceShort(p.source)}</span> : null}
-              {p.quality ? <span className="quality">{p.quality}</span> : null}
-              {p.track.year ? <span className="year-pill">{p.track.year}</span> : null}
+          ) : immersion === 'minimal' || immersion === 'cinema' ? null : (
+            <div className="theater-art-wrap">
+              <div className={`theater-art${cover ? '' : ' empty'}`}>
+                <img key={cover} src={cover} alt="" onError={() => { if (p.track.coverUrl) setFailedCover(p.track.coverUrl) }} />
+              </div>
+              <div className="theater-badges">
+                {p.source ? <span className={`src-pill ui-badge ${p.source}`}>{sourceShort(p.source)}</span> : null}
+                {p.quality ? <span className="quality">{p.quality}</span> : null}
+                {p.track.year ? <span className="year-pill ui-badge">{p.track.year}</span> : null}
+              </div>
             </div>
-          </div>
+          )}
 
-          <div className="theater-info">
-            <h1 className="theater-title" title={p.track.title}>
-              {p.track.title}
-            </h1>
-            <div className="theater-artist">
-              <ArtistLine track={p.track} onOpenArtist={p.onOpenArtist} />
-            </div>
-            {p.track.album ? (
-              <button
-                className="theater-album"
-                onClick={() =>
-                  p.onOpenAlbum?.({
-                    id: p.track.albumId,
-                    title: p.track.album as string,
-                    artist: p.track.artist,
-                    trackTitle: p.track.title
-                  })
-                }
-                disabled={!p.onOpenAlbum}
-                title="Открыть альбом"
-              >
-                {p.track.album}
-              </button>
-            ) : null}
+          <div className={`theater-info immersion-info-${immersion}`}>
+            {immersion === 'minimal' ? (
+              <div className="minimal-hero">
+                <h1 className="minimal-title" title={p.track.title}>{p.track.title}</h1>
+                <div className="minimal-artist"><ArtistLine track={p.track} onOpenArtist={p.onOpenArtist} /></div>
+              </div>
+            ) : immersion === 'cinema' ? (
+              <>
+                <CinemaLyric key={p.track.id} track={p.track} />
+                <div className="cinema-meta">
+                  <span className="cinema-artist"><ArtistLine track={p.track} onOpenArtist={p.onOpenArtist} /></span>
+                  {p.track.album ? (
+                    <button className="theater-album" onClick={() => p.onOpenAlbum?.({ id: p.track.albumId, title: p.track.album as string, artist: p.track.artist, trackTitle: p.track.title })} disabled={!p.onOpenAlbum} title="Открыть альбом">{p.track.album}</button>
+                  ) : null}
+                </div>
+              </>
+            ) : (
+              <>
+                <h1 className="theater-title" title={p.track.title}>{p.track.title}</h1>
+                <div className="theater-artist"><ArtistLine track={p.track} onOpenArtist={p.onOpenArtist} /></div>
+                {p.track.album ? (
+                  <button className="theater-album" onClick={() => p.onOpenAlbum?.({ id: p.track.albumId, title: p.track.album as string, artist: p.track.artist, trackTitle: p.track.title })} disabled={!p.onOpenAlbum} title="Открыть альбом">{p.track.album}</button>
+                ) : null}
+              </>
+            )}
             {p.copyLabel ? <div className="theater-copy">{p.copyLabel}</div> : null}
 
-            <Scrubbar resolving={p.resolving} fallbackDuration={p.duration} onSeek={p.onSeek} />
+            <Scrubbar
+              resolving={p.resolving}
+              trackId={p.track.id}
+              fallbackDuration={p.duration}
+              onSeek={p.onSeek}
+            />
             <div className="theater-transport">
               <button className="theater-step" onClick={p.onPrev} title="Предыдущий">
                 <IconPrev width={22} height={22} />

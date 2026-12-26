@@ -81,6 +81,11 @@ describe('links: разбор ссылок YouTube', () => {
     })
   })
 
+  it('радио-микс RD… не считается плейлистом', () => {
+    assert.equal(parseYoutubeLink('https://www.youtube.com/playlist?list=RDdQw4w9WgXcQ'), null)
+    assert.equal(parseYoutubeLink('https://music.youtube.com/playlist?list=RDCLAK5uy_abc'), null)
+  })
+
   it('не YouTube и не ссылка на контент', () => {
     assert.equal(parseYoutubeLink('never gonna give you up'), null)
     assert.equal(parseYoutubeLink('https://example.com/watch?v=dQw4w9WgXcQ'), null)

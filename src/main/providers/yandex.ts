@@ -530,7 +530,7 @@ async function tryLossless(token: string, trackId: string, signal?: AbortSignal)
     const fi = await fileInfo(token, trackId, { quality: 'lossless', codecs: ['flac'], transports: ['raw', 'encraw'] }, signal)
     if (fi?.codec === 'flac' && fi.url && fi.transport === 'raw') {
       losslessStatus = 'available'
-      return { url: fi.url, mime: 'audio/flac', bitrateKbps: fi.bitrate ?? 1411, ttlMs: CACHE_TTL }
+      return { url: fi.url, mime: 'audio/flac', bitrateKbps: fi.bitrate, codec: 'flac', ttlMs: CACHE_TTL }
     }
     if (fi?.codec === 'flac' && fi.transport === 'encraw') {
       // FLAC есть, но зашифрован: понадобится локальный расшифровывающий прокси.
@@ -678,6 +678,7 @@ async function resolveStreamInner(token: string, trackId: string, signal?: Abort
     url: `https://${info.host}/get-mp3/${sign}/${info.ts}${info.path}`,
     mime: info.codec === 'flac' ? 'audio/flac' : 'audio/mpeg',
     bitrateKbps: info.bitrateKbps,
+    codec: info.codec,
     ttlMs: CACHE_TTL
   }
   streamCache.set(trackId, stream, CACHE_TTL)

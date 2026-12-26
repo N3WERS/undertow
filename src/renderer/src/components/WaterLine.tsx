@@ -1,3 +1,4 @@
+import { motionIsReduced, onMotionChange } from '../lib/motion'
 import { useEffect, useRef } from 'react'
 import type { JSX } from 'react'
 
@@ -5,6 +6,7 @@ export interface WaterLineProps {
   /** кадр частот из движка; false — нет данных (пауза, буферизация) */
   getSpectrum: (out: Uint8Array) => boolean
   /** высота полосы воды в CSS px (по умолчанию 74) */
+  active: boolean
   height?: number
   className?: string
   /**
@@ -27,8 +29,6 @@ const LEVEL_EPS = 1e-3
 /** Вода спокойнее огня: подъём мягкий, спад долгий — как настоящая зыбь. */
 const ATTACK_TAU = 0.13
 const RELEASE_TAU = 0.42
-/** prefer-reduced-motion: ~10 кадров в секунду. */
-const REDUCED_FRAME_MS = 100
 /** Пузырьки и блёстки на гребне. */
 const MAX_BUBBLES = 44
 const BUBBLE_RISE = 24
@@ -232,6 +232,7 @@ function traceCrest(
  */
 export default function WaterLine({
   getSpectrum,
+  active,
   height = 74,
   className,
   reflection = false
@@ -239,22 +240,10 @@ export default function WaterLine({
   const hostRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const getSpectrumRef = useRef(getSpectrum)
-  const reducedRef = useRef(false)
 
   useEffect(() => {
     getSpectrumRef.current = getSpectrum
   }, [getSpectrum])
-
-  useEffect(() => {
-    if (typeof matchMedia === 'undefined') return
-    const mq = matchMedia('(prefers-reduced-motion: reduce)')
-    reducedRef.current = mq.matches
-    const onChange = (): void => {
-      reducedRef.current = mq.matches
-    }
-    mq.addEventListener('change', onChange)
-    return () => mq.removeEventListener('change', onChange)
-  }, [])
 
   useEffect(() => {
     const host = hostRef.current
@@ -285,7 +274,6 @@ export default function WaterLine({
     let layout: Layout | null = null
     let raf = 0
     let last = 0
-    let lastDrawn = 0
     let spawnAcc = 0
     let idleFrames = 0
 
@@ -532,15 +520,19 @@ export default function WaterLine({
       else idleFrames = 0
     }
 
+    let reduced = motionIsReduced()
+
     const tick = (now: number): void => {
+      if (reduced) {
+        raf = 0
+        return
+      }
       raf = requestAnimationFrame(tick)
       const l = layout
       if (!l || !canvas.isConnected) return
-      if (reducedRef.current && now - lastDrawn < REDUCED_FRAME_MS - 2) return
 
       const dt = last ? Math.min(0.1, (now - last) / 1000) : 1 / 60
       last = now
-      lastDrawn = now
 
       let hasData = false
       try {
@@ -622,9 +614,8 @@ export default function WaterLine({
     }
 
     const start = (): void => {
-      if (raf || document.hidden) return
+      if (!active || raf || document.hidden || reduced) return
       last = 0
-      lastDrawn = 0
       raf = requestAnimationFrame(tick)
     }
 
@@ -638,21 +629,31 @@ export default function WaterLine({
       if (document.hidden) stop()
       else start()
     }
+    const onMotion = (): void => {
+      reduced = motionIsReduced()
+      if (reduced) {
+        stop()
+        ctx.clearRect(0, 0, canvas.width, canvas.height)
+      } else start()
+    }
 
     const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize)
     ro?.observe(host)
     document.addEventListener('visibilitychange', onVisibility)
+    const unsubscribe = onMotionChange(onMotion)
     window.addEventListener('resize', resize)
     resize()
+    if (!active) ctx.clearRect(0, 0, canvas.width, canvas.height)
     start()
 
     return () => {
       stop()
       ro?.disconnect()
       document.removeEventListener('visibilitychange', onVisibility)
+      unsubscribe()
       window.removeEventListener('resize', resize)
     }
-  }, [height])
+  }, [height, active, reflection])
 
   return (
     <div

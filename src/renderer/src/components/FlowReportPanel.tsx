@@ -1,3 +1,4 @@
+import CoverImage from './CoverImage'
 import { useCallback, useEffect, useState } from 'react'
 import type { FlowReport } from '../../../shared/types'
 
@@ -58,6 +59,8 @@ function plural(n: number, one: string, few: string, many: string): string {
 
 export default function FlowReportPanel() {
   const [state, setState] = useState<ViewState>(INITIAL)
+  const [exporting, setExporting] = useState(false)
+  const [exportNote, setExportNote] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     setState((prev) => ({ ...prev, loading: true, error: null }))
@@ -82,6 +85,26 @@ export default function FlowReportPanel() {
     void load()
   }, [load])
 
+  const exportFlow = useCallback(async () => {
+    setExporting(true)
+    setExportNote(null)
+    try {
+      const tracks = await window.undertow.flowTracks()
+      if (!tracks.length) {
+        setExportNote('В текущем потоке пока нет треков')
+        return
+      }
+      const stamp = new Date().toLocaleDateString('ru-RU')
+      const playlist = await window.undertow.playlistCreate(`Течение · отчёт · ${stamp}`)
+      const added = await window.undertow.playlistAdd(playlist.id, tracks)
+      setExportNote(`Сохранено в плейлист: ${added} треков`)
+    } catch (e) {
+      setExportNote(e instanceof Error ? e.message : String(e))
+    } finally {
+      setExporting(false)
+    }
+  }, [])
+
   const { loading, error, report, discoveries } = state
   const totals = report?.totals
   const hasData = Boolean(
@@ -96,7 +119,7 @@ export default function FlowReportPanel() {
   const topDiscoveries = discoveries.filter((artist) => artist.at >= weekAgo).slice(0, 6)
 
   return (
-    <section className="panel surface-hero surface-deep flow-report-panel">
+    <section className="panel ui-surface ui-surface--panel flow-report-panel">
       <div className="panel-head">
         <div>
           <h2>Течение за неделю</h2>
@@ -105,7 +128,7 @@ export default function FlowReportPanel() {
             открыли. Считается на этом устройстве и никуда не отправляется.
           </p>
         </div>
-        <span className={`pill${hasData ? ' ok' : ' off'}`}>
+        <span className={`pill ui-badge${hasData ? ' ok' : ' off'}`}>
           {report?.daysActive ? `${report.daysActive}/${WEEK_DAYS} дней` : 'нет данных'}
         </span>
       </div>
@@ -236,7 +259,7 @@ export default function FlowReportPanel() {
                   <span className="flow-report-discovery" key={artist.name} title={artist.name}>
                     <span className="flow-report-discovery-avatar">
                       {artist.coverUrl ? (
-                        <img src={artist.coverUrl} alt="" loading="lazy" />
+                        <CoverImage src={artist.coverUrl} seed={artist.name} />
                       ) : (
                         artist.name.charAt(0).toUpperCase()
                       )}
@@ -259,7 +282,18 @@ export default function FlowReportPanel() {
         >
           {loading ? 'Обновляю…' : 'Обновить'}
         </button>
-        <span className="settings-hint">Данные только этого устройства · окно 7 дней</span>
+        <button
+          className="link-btn"
+          type="button"
+          disabled={exporting}
+          onClick={() => void exportFlow()}
+          title="Сохранить треки текущего/прошлого потока в новый плейлист"
+        >
+          {exporting ? 'Сохраняю…' : 'Сохранить поток в плейлист'}
+        </button>
+        <span className="settings-hint">
+          {exportNote ?? 'Данные только этого устройства · окно 7 дней'}
+        </span>
       </div>
     </section>
   )

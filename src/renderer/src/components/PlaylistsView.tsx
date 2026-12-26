@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Playlist, PlaylistSummary, Track } from '../../../shared/types'
 import TrackList from './TrackList'
+import CoverImage from './CoverImage'
 import ConfirmDialog from './ConfirmDialog'
 import { IconDownload, IconPlay, IconWave, IconX } from './Icons'
 import { enqueueDownloads } from '../downloads'
@@ -12,7 +13,7 @@ interface Props {
   currentId: string | null
   playing: boolean
   likedIds?: Set<string>
-  onPlay: (track: Track, list: Track[]) => void
+  onPlay: (track: Track, list: Track[], source?: 'collection') => void
   onToggle: () => void
   onLike?: (track: Track) => void
   onHover?: (track: Track) => void
@@ -59,6 +60,7 @@ export default function PlaylistsView({
   const [confirmRemove, setConfirmRemove] = useState(false)
   const [title, setTitle] = useState('')
   const [newTitle, setNewTitle] = useState('')
+  const [showCreate, setShowCreate] = useState(false)
   const [busy, setBusy] = useState(false)
   // номер запроса: клик по A, затем B — поздний ответ A не должен затереть B
   const { begin: beginOpen, isCurrent: isCurrentOpen } = useLatestRequest()
@@ -216,15 +218,15 @@ export default function PlaylistsView({
           ← все плейлисты
         </button>
         {openState.error ? (
-          <div className="empty" role="alert">
+          <div className="empty ui-empty" role="alert">
             <b>Не удалось открыть плейлист</b>
             {openState.error}
-            <button className="ghost-btn" onClick={() => void open(selected)}>
+            <button className="ghost-btn ui-action ui-action--secondary" onClick={() => void open(selected)}>
               Повторить
             </button>
           </div>
         ) : (
-          <div className="empty">Открываю плейлист…</div>
+          <div className="empty ui-empty">Открываю плейлист…</div>
         )}
       </div>
     )
@@ -239,7 +241,7 @@ export default function PlaylistsView({
         <div className="page-head playlist-head">
           <div className="playlist-title-wrap">
             <input
-              className="playlist-title-input"
+              className="playlist-title-input ui-field ui-field--input"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               onBlur={() => void rename()}
@@ -253,51 +255,51 @@ export default function PlaylistsView({
               {tracksCount(playlist.count)} · перетаскивайте строки (или Alt+↑/↓), чтобы менять порядок
             </p>
           </div>
-          <div className="playlist-actions">
+          <div className="playlist-actions ui-action-row">
             <button
-              className="play-btn"
+              className="play-btn ui-action ui-action--primary"
               disabled={!playlist.tracks.length}
-              onClick={() => playlist.tracks.length && onPlay(playlist.tracks[0], playlist.tracks)}
+              onClick={() => playlist.tracks.length && onPlay(playlist.tracks[0], playlist.tracks, 'collection')}
             >
               <IconPlay width={15} height={15} />
               Слушать
             </button>
             {onFlow ? (
               <button
-                className="ghost-btn"
+                className="ghost-btn ui-action ui-action--secondary"
                 disabled={!playlist.tracks.length}
                 onClick={() => onFlow(playlist.tracks, playlist.title)}
               >
                 <IconWave width={13} height={13} />
-                течение
+                Течение
               </button>
             ) : null}
             {/* F2-1: поток строится по самому плейлисту (его треки — якоря в main) */}
             {onStartFlow ? (
               <button
-                className="ghost-btn flow-from-btn"
+                className="ghost-btn ui-action ui-action--secondary flow-from-btn"
                 disabled={!playlist.count}
                 title={`Течение из плейлиста «${playlist.title}»`}
                 onClick={() => onStartFlow(playlist.id, playlist.title)}
               >
                 <IconWave width={13} height={13} />
-                из плейлиста
+                Течение из плейлиста
               </button>
             ) : null}
             <button
-              className="ghost-btn"
+              className="ghost-btn ui-action ui-action--secondary"
               disabled={!playlist.tracks.length}
               onClick={() => void enqueueDownloads(playlist.tracks)}
             >
               <IconDownload width={13} height={13} />
-              скачать
+              Скачать
             </button>
-            <button className="ghost-btn" onClick={() => void exportPlaylists()}>
-              экспорт
+            <button className="ghost-btn ui-action ui-action--secondary" onClick={() => void exportPlaylists()}>
+              Экспорт
             </button>
-            <button className="ghost-btn danger" onClick={() => setConfirmRemove(true)}>
+            <button className="ghost-btn ui-action ui-action--secondary ui-action--danger danger" onClick={() => setConfirmRemove(true)}>
               <IconX width={13} height={13} />
-              удалить
+              Удалить
             </button>
           </div>
         </div>
@@ -321,7 +323,7 @@ export default function PlaylistsView({
             onReorder={(from, to) => void reorder(from, to)}
           />
         ) : (
-          <div className="empty">
+          <div className="empty ui-empty">
             <b>Плейлист пуст</b>
             Добавляйте треки из любого списка кнопкой «в плейлист» рядом с очередью.
           </div>
@@ -350,44 +352,43 @@ export default function PlaylistsView({
         </div>
         <div className="playlist-actions">
           {canImport ? (
-            <button className="ghost-btn" onClick={() => void importYandex()} disabled={busy}>
-              импорт из Яндекса
+            <button className="ghost-btn ui-action ui-action--secondary" onClick={() => void importYandex()} disabled={busy}>
+              Импорт из Яндекса
             </button>
           ) : null}
-          <button className="ghost-btn" onClick={() => void exportPlaylists()}>
-            экспорт
+          <button className="ghost-btn ui-action ui-action--secondary" onClick={() => void exportPlaylists()}>
+            Экспорт
           </button>
         </div>
       </div>
 
-      <div className="playlist-new">
-        <input
-          value={newTitle}
-          onChange={(e) => setNewTitle(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') void create()
-          }}
-          placeholder="Название нового плейлиста…"
-          maxLength={80}
-        />
-        <button className="mini-btn" onClick={() => void create()} disabled={!newTitle.trim() || busy}>
-          Создать
-        </button>
-      </div>
+      {(showCreate || (items && items.length > 0)) && (
+        <div className="playlist-new ui-form-row">
+          <input className="ui-field ui-field--input"
+            value={newTitle}
+            onChange={(e) => setNewTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void create()
+            }}
+            placeholder="Название нового плейлиста…"
+            maxLength={80}
+            autoFocus={showCreate && (!items || items.length === 0)}
+          />
+          <button className="mini-btn ui-action ui-action--secondary ui-action--compact" onClick={() => void create()} disabled={!newTitle.trim() || busy}>
+            Создать
+          </button>
+        </div>
+      )}
 
       {!items ? (
-        <div className="empty">Загружаю…</div>
+        <div className="empty ui-empty">Загружаю…</div>
       ) : items.length ? (
         <div className="playlist-grid">
           {items.map((p) => (
             <div className="playlist-card-wrap" key={p.id}>
-              <button className="playlist-card" onClick={() => void open(p.id)}>
-                <div className="playlist-cover">
-                  {p.coverUrl ? (
-                    <img src={p.coverUrl} alt="" loading="lazy" />
-                  ) : (
-                    <span className="playlist-cover-empty">♪</span>
-                  )}
+              <button className="playlist-card ui-surface ui-surface--panel" onClick={() => void open(p.id)}>
+                <div className="playlist-cover ui-cover ui-cover--tile">
+                  <CoverImage src={p.coverUrl} seed={p.id || p.title} />
                 </div>
                 <div className="playlist-card-title">{p.title}</div>
                 <div className="playlist-card-sub">{tracksCount(p.count)}</div>
@@ -401,16 +402,23 @@ export default function PlaylistsView({
                   onClick={() => onStartFlow(p.id, p.title)}
                 >
                   <IconWave width={12} height={12} />
-                  течение
+                  Течение
                 </button>
               ) : null}
             </div>
           ))}
         </div>
       ) : (
-        <div className="empty">
+        <div className="empty ui-empty">
           <b>Плейлистов пока нет</b>
-          Создайте первый выше или добавьте трек в плейлист из любого списка.
+          Создайте первый плейлист — и сюда можно будет собирать треки из любого списка.
+          <button
+            type="button"
+            className="ui-action ui-action--secondary"
+            onClick={() => setShowCreate(true)}
+          >
+            Создать плейлист
+          </button>
         </div>
       )}
     </div>

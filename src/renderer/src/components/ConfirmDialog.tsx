@@ -45,19 +45,19 @@ export default function ConfirmDialog({
 
   return (
     <div
-      className="close-layer"
+      className="close-layer ui-backdrop"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onCancel()
       }}
     >
-      <div className="close-card" ref={card} role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div className="close-card ui-surface ui-surface--raised" ref={card} role="dialog" aria-modal="true" aria-labelledby="confirm-title">
         <div className="close-halo" aria-hidden="true" />
         <div className="close-top">
           <span className="close-brand">
             <span className="close-dot" />
             Undertow
           </span>
-          <button className="close-x" onClick={onCancel} title={cancelLabel} aria-label={cancelLabel}>
+          <button className="close-x ui-action ui-action--icon ui-action--compact" onClick={onCancel} title={cancelLabel} aria-label={cancelLabel}>
             <IconClose width={14} height={14} />
           </button>
         </div>
@@ -67,13 +67,13 @@ export default function ConfirmDialog({
         </h2>
         {text ? <p className="close-copy">{text}</p> : null}
 
-        <div className="close-actions">
-          <button ref={primary} className={danger ? 'close-danger' : 'close-primary'} onClick={onConfirm}>
+        <div className="close-actions ui-action-row">
+          <button className={danger ? 'close-danger ui-action ui-action--secondary ui-action--danger' : 'close-primary ui-action ui-action--primary'} onClick={onConfirm}>
             <IconX width={14} height={14} />
             {confirmLabel}
           </button>
         </div>
-        <button className="close-cancel" onClick={onCancel}>
+        <button ref={primary} className="close-cancel ui-action ui-action--secondary" onClick={onCancel}>
           {cancelLabel}
         </button>
         <div className="close-hint">

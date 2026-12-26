@@ -55,7 +55,7 @@ function cleanTitle(title: string): string {
     .replace(/\[(?:feat|ft|with|prod)\.[^\]]*\]/gi, ' ')
     .replace(/\((?:remaster(?:ed)?|live|radio edit|explicit)[^)]*\)/gi, ' ')
     .replace(/\s+-\s+(?:remaster(?:ed)?|live|radio edit)(?:\s+\d{4})?$/gi, ' ')
-    .replace(/\s*[\[(](?:official|lyrics?|audio|video|visualizer)[^\])]*[\])]/gi, ' ')
+    .replace(/\s*[[(](?:official|lyrics?|audio|video|visualizer)[^\])]*[\])]/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim()
 }

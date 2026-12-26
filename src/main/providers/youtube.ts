@@ -355,6 +355,28 @@ export async function musicSearchAll(query: string): Promise<YmSearchAll> {
   return result
 }
 
+/**
+ * Быстрый поиск песен для импорта: один InnerTube-запрос вместо процесса yt-dlp.
+ * Возвращает только песенные строки YouTube Music (не видео/плейлисты).
+ */
+export async function importSearch(query: string, limit = 8): Promise<Track[]> {
+  const q = query.trim()
+  if (!q) return []
+  try {
+    const yt = await client()
+    const res = (await yt.music.search(q, { type: 'song' })) as unknown as ParserItem[]
+    const tracks = dedupe(
+      collectItems(res)
+        .map((item) => musicTrack(item))
+        .filter((t): t is Track => t !== null && t.playable)
+    )
+    return tracks.slice(0, Math.max(1, limit))
+  } catch (e) {
+    log('yt import search: ошибка InnerTube', query, e instanceof Error ? e.message.slice(0, 160) : String(e))
+    throw e
+  }
+}
+
 function playlistRefOf(item: ParserItem): YmPlaylistRef | null {
   const id = typeof item.id === 'string' ? item.id : ''
   const title = text(item.title) || text(item.name)
@@ -543,6 +565,7 @@ async function searchDeep(query: string, depth: number, signal?: AbortSignal): P
       coverUrl: e.thumbnail ?? undefined,
       kind: 'song' as const,
       playable: !e.isLive && !looksLikeChannel(e.id),
+      plays: e.views ?? undefined,
       verified: e.verified,
       official: looksOfficial(e.title, e.uploader, e.verified)
     }))
@@ -685,7 +708,7 @@ async function pickCandidate(
   signal?: AbortSignal
 ): Promise<(typeof candidates)[number] | null> {
   return new Promise((resolve) => {
-    const good: boolean[] = new Array<boolean>(candidates.length).fill(false)
+    const good: boolean[] = Array.from({ length: candidates.length }, () => false)
     let left = candidates.length
     let done = false
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -759,6 +782,9 @@ async function resolveSlow(
         url: best.url,
         mime: best.ext === 'webm' ? 'audio/webm' : best.ext === 'mp4' || best.ext === 'm4a' ? 'audio/mp4' : 'audio/mpeg',
         bitrateKbps: best.abr ? Math.round(best.abr) : undefined,
+        codec: best.acodec || undefined,
+        sampleRate: best.asr ?? undefined,
+        channels: best.channels ?? undefined,
         ttlMs: CACHE_TTL,
         source: 'youtube',
         videoId
@@ -772,8 +798,7 @@ async function resolveSlow(
         best.abr ?? '',
         new URL(best.url).hostname
       )
-      streamCache.set(trackId, { stream, expires: Date.now() + CACHE_TTL })
-      saveStreamCacheSoon()
+      rememberStream(trackId, stream)
       return stream
     } catch (e) {
       if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'resolve отменён')
@@ -783,7 +808,7 @@ async function resolveSlow(
   throw new ProviderError(ErrorCodes.YTDLP, 'Не удалось получить рабочий поток')
 }
 
-const fastFallbackPending = new Set<string>()
+const fastFallbackPending = new Map<string, Promise<ResolvedStream>>()
 
 /** Старые записи кэша 0.6.2 не имели флага fast — узнаём IOS-ссылку по c=IOS. */
 function isFastUrl(url: string): boolean {
@@ -801,13 +826,18 @@ function isFastUrl(url: string): boolean {
  * перезапуска трека с полной.
  */
 function startFastFallback(videoId: string, trackId: string, fastUrl: string): void {
-  if (fastFallbackPending.has(trackId)) return
-  fastFallbackPending.add(trackId)
-  const slow = withResolveSlot(1, () => resolveSlow(videoId, trackId, undefined, 1), trackId)
+  let slow = fastFallbackPending.get(trackId)
+  if (!slow) {
+    // Полный поток нужен и после завершения быстрого resolve. Ограничиваем
+    // ожидание очереди и всех клиентов одним независимым таймером.
+    const signal = AbortSignal.timeout(15_000)
+    slow = withResolveSlot(1, () => resolveSlow(videoId, trackId, signal, 1), trackId, signal)
+    fastFallbackPending.set(trackId, slow)
+    void slow
+      .catch((e) => log('fast fallback err', videoId, e instanceof Error ? e.message.slice(0, 120) : String(e)))
+      .finally(() => fastFallbackPending.delete(trackId))
+  }
   registerStreamFallback(fastUrl, slow.then((s) => s.url))
-  void slow
-    .catch((e) => log('fast fallback err', videoId, e instanceof Error ? e.message.slice(0, 120) : String(e)))
-    .finally(() => fastFallbackPending.delete(trackId))
 }
 
 /** Оборачивает промис отменой: fastAudio не принимает сигнал, но задерживать слот нельзя. */
@@ -855,8 +885,19 @@ export async function resolveStream(
     log('yt cache', videoIdOf(trackId))
     return cached.stream
   }
+  const full = fastFallbackPending.get(trackId)
+  if (fresh && full) return abortable(full, signal)
   const pending = resolving.get(trackId)
-  if (pending) return abortable(pending, signal)
+  if (pending) {
+    try {
+      return await abortable(pending, signal)
+    } catch (e) {
+      // У прогрева короче дедлайн. Его отмена не отменяет ручной запуск.
+      if (priority <= 0 || signal?.aborted || !(e instanceof ProviderError) || e.code !== ErrorCodes.ABORTED) throw e
+      const newer = resolving.get(trackId)
+      if (newer && newer !== pending) return abortable(newer, signal)
+    }
+  }
 
   const job = withResolveSlot(priority, async () => {
     const videoId = videoIdOf(trackId)
@@ -870,13 +911,15 @@ export async function resolveStream(
           url: fast.url,
           mime: fast.mime,
           bitrateKbps: fast.bitrateKbps,
+          codec: fast.codec,
+          sampleRate: fast.sampleRate,
+          channels: fast.channels,
           ttlMs: CACHE_TTL,
           source: 'youtube',
           videoId,
           fast: true
         }
-        streamCache.set(trackId, { stream, expires: Date.now() + CACHE_TTL })
-        saveStreamCacheSoon()
+        rememberStream(trackId, stream)
         startFastFallback(videoId, trackId, fast.url)
         return stream
       }
@@ -897,7 +940,7 @@ export async function resolveStream(
  *
  * 4.4: раньше здесь всегда выдумывались 4 часа, хотя googlevideo ограничивает
  * ссылку параметром expire= (обычно ~6 часов, но бывает и меньше; для HLS —
- * единицы часов). Берём минимум из 	tlMs, expire= и потолка кэша, чтобы
+ * единицы часов). Берём минимум из ttlMs, expire= и потолка кэша, чтобы
  * не отдавать заведомо мёртвый URL.
  */
 export function rememberStream(trackId: string, stream: ResolvedStream): void {
@@ -1093,7 +1136,9 @@ export async function relatedTracks(videoId: string, limit = 40): Promise<Track[
     const tracks = rows
       .map((row) => {
         const id = row.video_id ?? row.id
-        return musicTrack(typeof id === 'string' ? { ...row, id } : row)
+        const track = musicTrack(typeof id === 'string' ? { ...row, id } : row)
+        if (track) track.catalog = true
+        return track
       })
       .filter((t): t is Track => t !== null && t.playable && t.id !== `yt:${videoId}`)
     // S1: пустой Up next — частая деградация YouTube Music, раньше о ней не
@@ -1155,6 +1200,21 @@ function rowAlbumName(item: ParserItem): string | undefined {
   return undefined
 }
 
+// Only labelled counts are useful. A year, track number or duration isn't a play count.
+function musicPlays(item: ParserItem): number | undefined {
+  const columns = Array.isArray(item.flex_columns) ? item.flex_columns : []
+  for (const column of columns.slice(1)) {
+    const match = text(column?.title).trim().match(
+      /^(\d+(?:[.,]\d+)?)\s*(k|m|b|тыс|млн|млрд)?\.?\s+(?:plays?|views?|просмотр[а-я]*|прослушивани[а-я]*)$/i
+    )
+    if (!match) continue
+    const scale: Record<string,number> = { k:1e3, m:1e6, b:1e9, тыс:1e3, млн:1e6, млрд:1e9 }
+    const value = Number(match[1].replace(',','.')) * (scale[match[2]?.toLowerCase()] ?? 1)
+    if (Number.isSafeInteger(Math.round(value))) return Math.round(value)
+  }
+  return undefined
+}
+
 export function musicTrack(item: ParserItem, album?: YmAlbumRef, fallback?: TrackFallback): Track | null {
   const id = typeof item.id === 'string' ? item.id : ''
   const title = text(item.title) || text(item.name)
@@ -1194,6 +1254,7 @@ export function musicTrack(item: ParserItem, album?: YmAlbumRef, fallback?: Trac
     artistId: artists[0]?.id ?? fallback?.artistId,
     artists: artists.length ? artists : undefined,
     album: albumTitle,
+    plays: musicPlays(item),
     year,
     albumId: album ? `yt-album:${album.id}` : undefined,
     durationSec: parseDuration(item.duration),
@@ -1300,6 +1361,10 @@ export async function musicArtist(ref: { id?: string; name?: string }): Promise<
   }
 
   const tracks = rows.map((r) => musicTrack(r)).filter((t): t is Track => t !== null)
+  tracks.forEach((t,index) => {
+    t.catalog = true
+    t.catalogRank = index
+  })
   // S1: счётчики распознанного — по ним видно деградацию схемы YouTube Music.
   if (!tracks.length) {
     logParser('страница артиста без треков', id, {

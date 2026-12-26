@@ -1,0 +1,185 @@
+/* Обе панели открываются над плеером. Скролл остаётся внутри списка. */
+.track-panel.ui-surface {
+  display: flex;
+  flex-direction: column;
+  width: min(clamp(424px, 34vw, 504px), calc(100vw - 2 * var(--gutter)));
+  max-height: min(720px, calc(100vh - var(--player) - var(--titlebar) - 36px));
+  overflow: hidden;
+  color: var(--ut-ink);
+  z-index: 45;
+}
+.player .versions-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+}
+.lyrics-panel {
+  position: fixed;
+  bottom: calc(var(--player) + 12px);
+  right: var(--gutter);
+}
+.lyrics-panel.shifted { right: calc(var(--gutter) + 408px); }
+.track-panel-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 18px 18px 20px;
+  border-bottom: 1px solid var(--ut-line);
+  background: linear-gradient(110deg, #76eaff0f, transparent);
+}
+.track-panel-cover {
+  flex: none;
+  width: 56px;
+  height: 56px;
+  border-radius: var(--ut-control-radius);
+  object-fit: cover;
+}
+.track-panel-info {
+  flex: 1;
+  min-width: 0;
+  color: var(--ut-soft);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.track-panel-label {
+  color: var(--ut-aqua);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.track-panel-label span { color: var(--ut-soft); }
+.track-panel-info h2 {
+  margin: 4px 0 2px;
+  color: var(--ut-ink);
+  font-size: 17px;
+  line-height: 1.25;
+  letter-spacing: -.02em;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.track-panel-info > span, .alt-title, .alt-meta {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.lyrics-body, .alt-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px 14px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ut-line-strong) transparent;
+}
+.lyrics-line, .lyrics-plain {
+  display: block;
+  width: 100%;
+  padding: 12px;
+  font-size: 16px;
+  line-height: 1.5;
+  text-align: left;
+  border-radius: var(--ut-control-radius);
+  overflow-wrap: anywhere;
+}
+.lyrics-plain { white-space: pre-wrap; line-height: 1.8; }
+.lyrics-line {
+  color: var(--ut-ink);
+  cursor: pointer;
+  transition: background var(--motion) var(--ease), color var(--motion) var(--ease);
+}
+.lyrics-line.past { color: var(--ut-soft); }
+.lyrics-line:hover { background: var(--hover); }
+.lyrics-line.on {
+  color: var(--ut-aqua);
+  background: var(--selected);
+  font-weight: 650;
+}
+.lyrics-note, .alt-empty {
+  padding: 28px 12px;
+  color: var(--ut-soft);
+  font-size: 14px;
+  text-align: center;
+}
+
+.alt-chips {
+  position: sticky;
+  top: -10px;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--ut-line);
+  background: var(--ut-raised);
+}
+.alt-chip i { font-style: normal; font-size: 12px; }
+.alt-link { cursor: pointer; color: var(--ut-aqua); }
+.alt-version-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 8px;
+  border-radius: var(--ut-control-radius);
+}
+.alt-version-row:is(:hover, :focus-within) { background: var(--hover); }
+.alt-main, .track-versions .alt-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  padding: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+.track-versions .alt-item {
+  width: 100%;
+  background: var(--hover);
+  border-radius: var(--ut-control-radius);
+}
+.track-versions .alt-item:hover { background: var(--selected); }
+.alt-restore { margin-top: 6px; }
+.alt-restore .alt-title { color: var(--ut-aqua); }
+.alt-title { color: var(--ut-ink); font-size: 14px; font-weight: 600; }
+.alt-meta { color: var(--ut-soft); font-size: 13px; }
+
+.alt-version-foot { display: flex; justify-content: center; align-items: center; gap: 8px; font-size: 13px; color: var(--ut-soft); }
+
+/* В полноэкранном режиме под обложкой есть широкая горизонтальная панель. */
+.tp-body-lyrics { display: flex; padding: 0; }
+.tp-body-lyrics .lyrics-body { width: 100%; }
+.tp-body-lyrics .lyrics-line { padding-block: 8px; text-align: center; }
+.tp-body-versions { overflow: hidden; padding-block: 10px; }
+.tp-body-versions .track-versions {
+  display: grid;
+  height: 100%;
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-columns: minmax(210px, 1fr) minmax(200px, 1fr) minmax(320px, 2fr);
+  gap: 8px 18px;
+}
+.tp-body-versions .track-versions > * {
+  overflow-y: auto;
+  min-width: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ut-line-strong) transparent;
+}
+.tp-body-versions .alt-item { padding: 9px 12px; }
+.tp-body-versions .alt-chips {
+  grid-column: 2;
+  align-content: start;
+  padding: 0;
+  position: static;
+  background: none;
+  border: none;
+}
+.tp-body-versions :is(.alt-version-list, .alt-empty) { grid-area: 1 / 3; }
+.tp-body-versions .alt-version-row + .alt-version-row { border-top: 1px solid var(--ut-line); }
+.tp-body-versions .alt-main { padding-block: 8px; }
+.tp-body-versions .alt-meta { font-size: 12px; }
+.tp-body-versions .alt-version-foot { grid-area: 1 / 2; }

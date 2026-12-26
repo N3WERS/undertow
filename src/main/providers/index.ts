@@ -8,10 +8,15 @@
  */
 import { app } from 'electron'
 import path from 'node:path'
+import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import * as fallback from '../fallback'
 import * as offline from '../offline'
-import { proxifyLocal } from '../audioProxy'
+import { proxifyLocal, proxifySelected } from '../audioProxy'
 import * as library from '../library'
+import * as memory from '../memory'
+import * as songCardStore from '../songCard'
+import { sameSong, songIdentity, versionDisplayLabel } from '../../shared/songCard'
 import type { LibrarySnapshot } from '../library'
 import { getYandexToken, setYandexToken } from '../store'
 import { ytdlpInfo } from '../ytdlp'
@@ -31,7 +36,16 @@ import * as lyrics from '../lyrics'
 import { log } from '../log'
 import { ErrorCodes, ProviderError, isProviderError, isYandexAuthError } from '../errors'
 import { userMessage } from './types'
-import type { BrowsePage, FlowReport, MusicMap, ResolvedStream, Section, Track } from '../../shared/types'
+import type {
+  BrowsePage,
+  FlowMoreResult,
+  FlowReport,
+  FlowSkipReason,
+  MusicMap,
+  ResolvedStream,
+  Section,
+  Track
+} from '../../shared/types'
 import { buildMusicMap } from '../musicMap'
 
 export interface ProviderState {
@@ -73,8 +87,9 @@ let yandexTokenCache: string | null = null
 /** TTL перепроверки: невалидный токен проверяем чаще, живой — реже. */
 const RECHECK_INVALID_MS = 5 * 60_000
 const RECHECK_VALID_MS = 30 * 60_000
-/** S4: общий дедлайн резолва звука на трек. */
-const RESOLVE_DEADLINE_MS = 7_500
+// При ручном запуске оставляем запас на три последовательных клиента и проверку CDN.
+const RESOLVE_DEADLINE_MS = 12_000
+const PREWARM_DEADLINE_MS = 7_500
 
 /** Проверяет токен и подписку. Вызывается при старте и после сохранения токена. */
 async function refreshYandexInner(): Promise<void> {
@@ -189,19 +204,15 @@ export async function saveYandexToken(token: string): Promise<ProviderState> {
   if (!trimmed) throw new Error('Пустой токен')
 
   const account = await yandex.accountStatus(trimmed)
-  // Если DPAPI недоступен, токен не сохраняем, но сессия текущего запуска
-  // работает: пользователь получает предупреждение, а не «сохранилось, а
-  // после перезапуска потерялось».
-  const persisted = setYandexToken(trimmed)
+  if (!setYandexToken(trimmed)) {
+    throw new Error('Не удалось сохранить токен Яндекса. Проверьте доступ к профилю и хранилищу Windows.')
+  }
   yandexTokenCache = trimmed
   yandexValid = true
   yandexLogin = account.login
   yandexUid = account.uid
   yandexPlus = account.hasPlus
   yandexError = account.hasPlus ? null : 'Плюс не активен — Яндекс отключён, работает только YouTube'
-  if (!persisted) {
-    log('yandex: токен не сохранён на диск — шифрование недоступно')
-  }
   checkedAt = Date.now()
   // S17: смена аккаунта — сбрасываем «липкий» статус lossless и старые ссылки.
   yandex.resetLossless()
@@ -210,7 +221,7 @@ export async function saveYandexToken(token: string): Promise<ProviderState> {
 }
 
 export async function clearYandexToken(): Promise<ProviderState> {
-  setYandexToken(null)
+  if (!setYandexToken(null)) throw new Error('Не удалось удалить токен Яндекса. Проверьте доступ к профилю.')
   yandex.dropStreamCache()
   yandex.resetLossless()
   yandexTokenCache = null
@@ -287,8 +298,9 @@ export interface LikeResult {
 /** Лайк: всегда локально, плюс на стороне Яндекса, если трек оттуда и аккаунт активен. */
 export async function likeTrack(track: Track, liked: boolean): Promise<LikeResult> {
   library.setLike(track, liked)
+  if (liked) flow.signal('like', track)
 
-  if (track.provider !== 'yandex' || !yandexReady() || !yandexUid) {
+  if (track.id.startsWith('local:') || track.provider !== 'yandex' || !yandexReady() || !yandexUid) {
     return { liked, syncError: null }
   }
 
@@ -315,7 +327,7 @@ export async function flowStart(options?: flow.FlowOptions): Promise<{
   return result
 }
 
-export function flowMore(): Promise<Track[]> {
+export function flowMore(): Promise<FlowMoreResult> {
   return flow.more()
 }
 
@@ -334,9 +346,11 @@ export function flowRouteIds(): string[] {
 
 export function flowFeedback(
   action: flow.FlowFeedback,
-  track: Track
+  track: Track,
+  playedSeconds = 0,
+  reason?: FlowSkipReason
 ): Promise<{ tracks: Track[] }> {
-  return flow.feedback(action, track)
+  return flow.feedback(action, track, playedSeconds, reason)
 }
 
 export function flowNovelty(value: number): flow.FlowInfo {
@@ -413,6 +427,23 @@ export function flowTasteSet(name: string, value: number | 'block' | 'reset'): f
   return flow.tasteSet(name, value)
 }
 
+export function flowSignal(kind: 'like' | 'playlist' | 'offline' | 'replay', track: Track): void {
+  flow.signal(kind, track)
+}
+
+/** Спринт 3: сохранённые станции «Течения». */
+export function flowStations(): flow.FlowStation[] {
+  return flow.stations()
+}
+
+export function flowStationSave(name: string, options: flow.FlowOptions): flow.FlowStation[] {
+  return flow.saveStation(name, options)
+}
+
+export function flowStationRemove(id: string): flow.FlowStation[] {
+  return flow.removeStation(id)
+}
+
 /** Идея 4: история потока для «Реки сессии». */
 export function flowTimeline(limit = 60): flow.FlowTimelineItem[] {
   return flow.timeline(limit)
@@ -426,10 +457,12 @@ export function musicMap(): MusicMap {
 }
 
 export function addHistory(track: Track): void {
+  flow.recordExposure(track)
   library.addHistory(track)
 }
 
 export function clearHistory(): void {
+  getMemory().clearAll()
   library.clearHistory()
 }
 
@@ -452,7 +485,9 @@ export interface ImportResult {
  * Импортирует лайки из Яндекса сразу как YouTube-копии.
  * Яндекс-треки в библиотеку не добавляются.
  */
-export async function importYandexLikes(): Promise<ImportResult> {
+export async function importYandexLikes(
+  onProgress?: (progress: youtubeImport.YoutubeImportProgress) => void
+): Promise<ImportResult> {
   if (!yandexReady() || !yandexUid) throw new Error('Яндекс не подключён — импортировать нечего')
   const token = yandexToken() as string
 
@@ -467,10 +502,14 @@ export async function importYandexLikes(): Promise<ImportResult> {
       for (const f of found) entries.push({ track: f.track, likedAt: dates.get(f.id) || Date.now() })
     }
 
-    // S13: не больше трёх yt-dlp одновременно — иначе большая библиотека
-    // запускает десятки процессов и троттлит YouTube. Общий семафор ytdlp
-    // дополнительно ограничивает всё приложение.
-    const result = await youtubeImport.importTracks(entries, { limit: 0, concurrency: 3 })
+    // Поиск идёт через InnerTube (HTTP), поэтому можно держать 6 потоков;
+    // если InnerTube отвалится, общий семафор yt-dlp всё равно ограничит
+    // число процессов тремя.
+    const result = await youtubeImport.importTracks(entries, {
+      limit: 0,
+      concurrency: 6,
+      onProgress
+    })
     return {
       imported: result.imported,
       total: remote.length,
@@ -486,8 +525,16 @@ export async function importYandexLikes(): Promise<ImportResult> {
 }
 
 /** Импорт существующих Яндекс-лайков в YouTube: Яндекс-API не используется. */
-export function importYoutubeFromYandex(limit = 20): Promise<youtubeImport.YoutubeImportResult> {
-  return youtubeImport.importYoutubeFromYandex(limit)
+export function importYoutubeFromYandex(
+  limit = 0,
+  onProgress?: (progress: youtubeImport.YoutubeImportProgress) => void
+): Promise<youtubeImport.YoutubeImportResult> {
+  return youtubeImport.importYoutubeFromYandex(limit, onProgress)
+}
+
+/** Остановить текущий перенос Яндекса в YouTube. */
+export function cancelYoutubeImport(): void {
+  youtubeImport.cancelYoutubeImport()
 }
 
 /* --------------------------- варианты подмены ---------------------------- */
@@ -529,21 +576,19 @@ const prewarmedAt = new Map<string, number>()
 const PREWARM_TTL = 90_000
 
 export async function prewarm(track: Track): Promise<void> {
-  if (prewarming.has(track.id)) return
+  if (track.id.startsWith('local:') || prewarming.has(track.id)) return
   const at = prewarmedAt.get(track.id) ?? 0
   if (Date.now() - at < PREWARM_TTL) return
   prewarming.add(track.id)
   try {
     if (track.provider === 'yandex' && !yandexReady()) {
       await fallback.toYoutube(track)
-      return
-    }
-    await resolveStream(track.id, false, track, 0)
+    } else await resolveStream(track.id, false, track, 0)
+    prewarmedAt.set(track.id, Date.now())
   } catch {
     // прогрев — необязательная оптимизация
   } finally {
     prewarming.delete(track.id)
-    prewarmedAt.set(track.id, Date.now())
     if (prewarmedAt.size > 400) {
       const oldest = [...prewarmedAt.entries()].sort((a, b) => a[1] - b[1])[0]
       if (oldest) prewarmedAt.delete(oldest[0])
@@ -876,27 +921,29 @@ export function playlistGet(id: string): playlists.Playlist | null {
   return playlists.get(String(id))
 }
 
-export function playlistCreate(title: string): playlists.Playlist {
+export function playlistCreate(title: string): Promise<playlists.Playlist> {
   return playlists.create(String(title ?? ''))
 }
 
-export function playlistRename(id: string, title: string): playlists.Playlist | null {
+export function playlistRename(id: string, title: string): Promise<playlists.Playlist | null> {
   return playlists.rename(String(id), String(title ?? ''))
 }
 
-export function playlistRemove(id: string): boolean {
+export function playlistRemove(id: string): Promise<boolean> {
   return playlists.remove(String(id))
 }
 
-export function playlistAdd(id: string, tracks: Track[]): number {
-  return playlists.addTracks(String(id), Array.isArray(tracks) ? tracks : [])
+export async function playlistAdd(id: string, tracks: Track[]): Promise<number> {
+  const added = await playlists.addTracks(String(id), Array.isArray(tracks) ? tracks : [])
+  for (const track of added) flow.signal('playlist', track)
+  return added.length
 }
 
-export function playlistRemoveTrack(id: string, trackId: string): playlists.Playlist | null {
+export function playlistRemoveTrack(id: string, trackId: string): Promise<playlists.Playlist | null> {
   return playlists.removeTrack(String(id), String(trackId))
 }
 
-export function playlistReorder(id: string, from: number, to: number): playlists.Playlist | null {
+export function playlistReorder(id: string, from: number, to: number): Promise<playlists.Playlist | null> {
   return playlists.reorder(String(id), Number(from), Number(to))
 }
 
@@ -935,7 +982,7 @@ export async function importYandexPlaylists(): Promise<{
       skipped++
       continue
     }
-    playlists.create(p.title, tracks)
+    await playlists.create(p.title, tracks)
     titles.push(p.title)
   }
   return { created: titles.length, skipped, titles }
@@ -1132,22 +1179,25 @@ export async function resolveStream(
   fresh = false,
   meta?: Track,
   priority = 1,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  exact = false
 ): Promise<ResolvedStream> {
   if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'Резолв трека отменён')
   const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), RESOLVE_DEADLINE_MS)
+  const deadline = priority > 0 ? RESOLVE_DEADLINE_MS : PREWARM_DEADLINE_MS
+  const started = Date.now()
+  const timer = setTimeout(() => ctrl.abort(), deadline)
   const onOuterAbort = (): void => ctrl.abort()
   signal?.addEventListener('abort', onOuterAbort, { once: true })
   try {
-    return await resolveStreamInner(trackId, fresh, meta, priority, ctrl.signal)
+    return await resolveStreamInner(trackId, fresh, meta, priority, ctrl.signal, exact)
   } catch (e) {
     if (signal?.aborted) throw new ProviderError(ErrorCodes.ABORTED, 'Резолв трека отменён')
     // Сработал внешний дедлайн резолва: даже если источник успел бросить
     // ProviderError(ABORTED), пользователю важно знать, что это таймаут.
     if (ctrl.signal.aborted) {
-      log('resolve deadline:', trackId, e instanceof Error ? e.message : String(e))
-      throw new ProviderError(ErrorCodes.NETWORK, `Источник не ответил за ${RESOLVE_DEADLINE_MS / 1000} с`)
+      log('resolve deadline:', trackId, priority <= 0 ? 'prewarm' : fresh ? 'retry' : 'play', Date.now() - started, e instanceof Error ? e.message : String(e))
+      throw new ProviderError(ErrorCodes.NETWORK, `Источник не ответил за ${deadline / 1000} с`)
     }
     // Уже понятные ошибки (превью/отмена) отдаём как есть, остальные — через userMessage.
     if (isProviderError(e, ErrorCodes.YANDEX_PREVIEW) || isProviderError(e, ErrorCodes.ABORTED)) throw e
@@ -1163,13 +1213,40 @@ async function resolveStreamInner(
   fresh: boolean,
   meta: Track | undefined,
   priority: number,
-  signal: AbortSignal
+  signal: AbortSignal,
+  exact = false
 ): Promise<ResolvedStream> {
+  // Локальный файл, привязанный пользователем к песне (путь только в main).
+  if (trackId.startsWith('local:')) {
+    const local = songCardStore.localFile(trackId)
+    if (!local) throw new ProviderError(ErrorCodes.NOT_FOUND, 'Локальный файл не привязан')
+    if (!songCardStore.isAttachedLocal(trackId)) throw new ProviderError(ErrorCodes.NOT_FOUND, 'Локальный файл не найден')
+    const types: Record<string, string> = {
+      '.flac': 'audio/flac', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.opus': 'audio/ogg',
+      '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.mp3': 'audio/mpeg'
+    }
+    const mime = types[path.extname(local.path).toLowerCase()]
+    if (!mime) throw new Error('Формат файла не поддерживается')
+    return { url: proxifySelected(local.path, mime), mime, ttlMs: Number.MAX_SAFE_INTEGER, source: 'local', actualTrack: local.track }
+  }
   // сохранённая копия главнее любого источника: играет без сети и без Плюса
   const local = await raceAbort(offline.localStream(trackId), signal)
   if (local) {
     const { filePath, ...rest } = local
     return { ...rest, url: proxifyLocal(filePath, local.mime) }
+  }
+  // Явно выбранная запись не участвует в автоматическом подборе другой копии.
+  if (exact && trackId.startsWith('yt:')) {
+    if (fresh) youtube.dropStreamCache(trackId)
+    return youtube.resolveStream(trackId, fresh, priority, signal)
+  }
+  if (exact && trackId.startsWith('ym:')) {
+    await ensureYandexChecked()
+    const token = yandexToken()
+    if (!token || !yandexReady()) throw new ProviderError(ErrorCodes.YANDEX_NO_TOKEN, 'Яндекс Музыка недоступна')
+    if (fresh) yandex.dropStreamCache(trackId)
+    const stream = await yandex.resolveStream(token, trackId, signal)
+    return { ...stream, source: 'yandex' }
   }
   if (trackId.startsWith('sc:')) return raceAbort(soundcloud.resolve(trackId, fresh, signal), signal)
   // fresh означает «дай другую ссылку»: без сброса кэша повторный resolve
@@ -1241,11 +1318,17 @@ async function resolveStreamInner(
     await ensureYandexChecked()
     const token = yandexToken()
     if (token && yandexReady()) {
+      const yandexCtrl = new AbortController()
+      const relayAbort = (): void => yandexCtrl.abort()
+      if (signal?.aborted) yandexCtrl.abort()
+      else signal?.addEventListener('abort', relayAbort, { once: true })
+      const yandexSignal = yandexCtrl.signal
       const playYandex = async (ymId: string): Promise<ResolvedStream | null> => {
         try {
-          const st = await yandex.resolveStream(token, ymId, signal)
+          const st = await yandex.resolveStream(token, ymId, yandexSignal)
           return { ...st, source: 'yandex' }
         } catch (e) {
+          if (yandexSignal.aborted) return null
           noteYandexAuthFailure(e)
           if (isProviderError(e, ErrorCodes.YANDEX_PREVIEW)) {
             yandexPlus = false
@@ -1257,7 +1340,7 @@ async function resolveStreamInner(
 
       const fromYandex = async (): Promise<ResolvedStream | null> => {
         let ymId = yandexMatch.cached(meta)
-        if (!ymId) ymId = await yandexMatch.toYandex(token as string, meta, signal)
+        if (!ymId) ymId = await yandexMatch.toYandex(token as string, meta, yandexSignal)
         return ymId ? playYandex(ymId) : null
       }
 
@@ -1266,30 +1349,246 @@ async function resolveStreamInner(
       // переключения уже выглядит как зависший плеер.
       const yt = youtube.resolveStream(trackId, fresh, priority, signal)
       void yt.catch(() => null)
-      const fromYandexTimed = Promise.race([
-        fromYandex(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000))
-      ])
-      const race = await Promise.race([
-        fromYandexTimed,
-        yt.then((s) => ({ yt: s }) as const).catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000))
-      ])
-      // 4.5: выигравший источник отменяет проигравшего. Раньше при победе
-      // Яндекса YouTube-резолв оставался в очереди и занимал слот (MAX_RESOLVES
-      // = 3) ради ссылки, которая уже никому не нужна.
-      if (race && 'yt' in race) {
-        if (race.yt) return race.yt
+      try {
+        const fromYandexTimed = Promise.race([
+          fromYandex(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000))
+        ])
+        const race = await Promise.race([
+          fromYandexTimed,
+          yt.then((s) => ({ yt: s }) as const).catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000))
+        ])
+        // 4.5: выигравший источник отменяет проигравшего.
+        if (race && 'yt' in race) {
+          if (race.yt) {
+            yandexCtrl.abort()
+            return race.yt
+          }
+        }
+        const fast = await fromYandexTimed
+        if (fast) {
+          // Яндекс выиграл: если YouTube ещё стоит в очереди — снимаем его.
+          youtube.cancelPendingResolve(trackId)
+          return fast
+        }
+        yandexCtrl.abort()
+        return await yt
+      } finally {
+        signal?.removeEventListener('abort', relayAbort)
+        yandexCtrl.abort()
       }
-      const fast = await fromYandexTimed
-      if (fast) {
-        // Яндекс выиграл: если YouTube ещё стоит в очереди — снимаем его.
-        youtube.cancelPendingResolve(trackId)
-        return fast
-      }
-      return await yt
     }
   }
 
   return youtube.resolveStream(trackId, fresh, priority, signal)
+}
+
+/* ------------------------------ Музыкальная память ------------------------------ */
+
+let memoryStore: memory.MemoryStore | null = null
+
+function getMemory(): memory.MemoryStore {
+  if (!memoryStore) {
+    const store = new memory.MemoryStore(path.join(app.getPath('userData'), 'memory.db'))
+    try {
+      // Однократный импорт последних playedAt из краткой истории до начала изменений.
+      store.importLegacy(library.historyEntries())
+    } catch (e) {
+      try {
+        store.close()
+      } catch {
+        /* закрытие после ошибки миграции */
+      }
+      throw e
+    }
+    memoryStore = store
+  }
+  return memoryStore
+}
+
+export function memorySummary(period: import('../../shared/types').MemoryPeriod) {
+  return getMemory().summary(period)
+}
+
+export function memorySearch(query: string) {
+  return getMemory().search(query)
+}
+
+export function memoryTrack(trackId: string) {
+  return getMemory().track(trackId)
+}
+
+export function memoryArtist(name: string) {
+  return getMemory().artist(name)
+}
+
+export function memoryStart(event: import('../../shared/types').MemoryPlayStart) {
+  getMemory().start(event)
+}
+
+export function memoryProgress(event: import('../../shared/types').MemoryPlayProgress) {
+  getMemory().progress(event)
+}
+
+export function memoryEnd(event: import('../../shared/types').MemoryPlayEnd) {
+  getMemory().end(event)
+}
+
+export function closeMemory(): void {
+  if (!memoryStore) return
+  try {
+    memoryStore.close()
+  } catch {
+    /* уже закрыта */
+  }
+  memoryStore = null
+}
+
+// Только запуск плеера может менять выбранный источник. Загрузки сохраняют исходный ID.
+export async function resolvePlayback(id: string, fresh: boolean, meta?: Track, exact = false): Promise<ResolvedStream> {
+  const preferred = !exact && meta?.id === id && !fallback.pinnedVideo(id)
+    ? songCardStore.preferredFor(meta) : undefined
+  const target = preferred ?? meta
+  const selected = Boolean(preferred) || exact || id.startsWith('local:')
+  const targetId = preferred?.id ?? id
+  try {
+    const stream = await resolveStream(targetId, fresh, target, 1, undefined, selected)
+    songCardStore.markAvailable(targetId)
+    return selected && target ? { ...stream, actualTrack: target } : stream
+  } catch (error) {
+    if (!selected || isProviderError(error, ErrorCodes.ABORTED)) throw error
+    songCardStore.markFailed(targetId)
+    throw new Error('[song-unavailable] Выбранная запись недоступна')
+  }
+}
+
+// Недавние результаты поиска остаются в карточке при смене режима и после ошибки запуска.
+const cardSearch = new Map<string, Track[]>()
+
+function sourceLabel(track: Track): 'youtube' | 'soundcloud' | 'yandex' | 'local' {
+  if (track.provider === 'soundcloud' || track.id.startsWith('sc:')) return 'soundcloud'
+  if (track.provider === 'yandex' || track.id.startsWith('ym:')) return 'yandex'
+  return 'youtube'
+}
+
+async function buildSongCard(track: Track) {
+  const identity = songIdentity(track)
+  const pref = songCardStore.preferenceFor(identity.songId)
+  const preferred = songCardStore.preferredFor(track)
+  const known = new Map<string, Track>([[track.id, track]])
+  const add = (t?: Track) => {
+    if (t?.id && !known.has(t.id) && songIdentity(t).songId === identity.songId) known.set(t.id, t)
+  }
+  const snap = library.snapshot()
+  const liked = new Set(snap.likes.map(t => t.id))
+  for (const t of cardSearch.get(identity.songId) ?? []) add(t)
+  for (const t of songCardStore.localTracksFor(track)) add(t)
+  for (const t of getMemory().songTracks(track)) add(t)
+  for (const t of [...snap.likes, ...snap.history]) add(t)
+  for (const item of (await offline.list()).items) add(item.track)
+  add(pref?.preferredTrack)
+  for (const t of pref?.performances ?? []) add(t)
+  const mapping = await fallback.mappingFor(track.id)
+  if (mapping?.videoId) {
+    add({ id: 'yt:' + mapping.videoId, provider: 'youtube', title: mapping.title, artist: mapping.artist,
+      durationSec: null, kind: 'song', playable: true })
+  }
+  const variants = await Promise.all([...known.values()].map(async t => {
+    const v = songIdentity(t)
+    const attached = t.id.startsWith('local:')
+    const local = attached ? songCardStore.isAttachedLocal(t.id) : Boolean(await offline.entryFor(t.id))
+    const available = !songCardStore.recentlyFailed(t.id) && (local || (!attached && t.playable !== false))
+    return {
+      id: t.id,
+      track: local ? { ...t, playable: true } : t,
+      source: local || attached ? 'local' as const : sourceLabel(t),
+      versionKind: v.version.kind,
+      versionLabel: versionDisplayLabel(v.version),
+      versionId: v.versionId,
+      available,
+      preferred: preferred?.id === t.id,
+      current: t.id === track.id,
+      liked: liked.has(t.id),
+      note: local && !attached ? 'офлайн-копия · ' + ({ youtube: 'YouTube Music', soundcloud: 'SoundCloud', yandex: 'Яндекс Музыка' })[t.provider] : undefined
+    }
+  }))
+  variants.sort((a, b) => Number(b.preferred) - Number(a.preferred) || Number(b.available) - Number(a.available) || Number(b.current) - Number(a.current) || a.versionLabel.localeCompare(b.versionLabel, 'ru'))
+  const shared = pref?.sharedStats !== false
+  const { ids, likes, suggestion } = songCardStore.cardSummary(track, variants, liked, shared)
+  const agg = getMemory().aggregate(ids)
+  return {
+    songId: identity.songId,
+    title: identity.version.baseTitle || track.title,
+    artist: track.artist || 'Неизвестный исполнитель',
+    versionKind: identity.version.kind,
+    versionLabel: versionDisplayLabel(identity.version),
+    sharedStats: shared,
+    preferredTrackId: preferred?.id ?? null,
+    preferredVersionId: preferred ? songIdentity(preferred).versionId : null,
+    stats: {
+      plays: agg.plays,
+      seconds: agg.seconds,
+      secondsKnown: agg.secondsKnown,
+      legacyPlays: agg.legacyPlays,
+      likes,
+      firstPlayedAt: agg.firstPlayedAt,
+      lastPlayedAt: agg.lastPlayedAt
+    },
+    variants,
+    suggestion
+  }
+}
+
+export async function songCard(track: Track) {
+  return buildSongCard(track)
+}
+
+export async function songCardFind(track: Track) {
+  const extra: Track[] = []
+  const identity = songIdentity(track)
+  if (identity.weak) return buildSongCard(track)
+  const query = `${track.artist || ''} ${identity.version.baseTitle || track.title || ''}`.trim()
+  const add = (t: Track | null | undefined) => {
+    if (t && t.id && sameSong(track, t) && !extra.some((x) => x.id === t.id)) extra.push(t)
+  }
+  const [yt, sc, ym, fb] = await Promise.allSettled([
+    query ? youtube.musicSearchAll(query).then(page => page.tracks) : Promise.resolve([]),
+    query ? soundcloudSearch(query, 12) : Promise.resolve([]),
+    query && yandexReady() && yandexToken() ? yandex.search(yandexToken() as string, query, 12) : Promise.resolve([]),
+    fallback.candidates(track, 8)
+  ])
+  if (yt.status === 'fulfilled') for (const t of yt.value) add(t)
+  if (sc.status === 'fulfilled') for (const t of sc.value) add(t)
+  if (ym.status === 'fulfilled') for (const t of ym.value) add(t)
+  if (fb.status === 'fulfilled') for (const c of fb.value) {
+    add({ id: `yt:${c.videoId}`, provider: 'youtube', title: c.title, artist: c.channel || track.artist, durationSec: c.durationSec ?? null, kind: 'song', playable: true })
+  }
+  if (extra.length) {
+    cardSearch.set(identity.songId, extra)
+    if (cardSearch.size > 64) cardSearch.delete(cardSearch.keys().next().value!)
+  }
+  return buildSongCard(track)
+}
+
+export async function songCardAttachLocal(track: Track, filePath: string) {
+  filePath = fs.realpathSync(filePath)
+  const ext = path.extname(filePath).toLowerCase().replace('.', '')
+  if (!['mp3', 'm4a', 'flac', 'wav', 'ogg', 'opus', 'aac'].includes(ext)) throw new Error('Этот формат не поддерживается')
+  if (!fs.statSync(filePath).isFile()) throw new Error('Файл не найден')
+  if (songIdentity(track).weak) throw new Error('Для привязки нужны название песни и исполнитель')
+  const local = songCardStore.attachLocalFile(track, filePath, 'local:' + randomUUID())
+  songCardStore.markAvailable(local.id)
+  return buildSongCard(track)
+}
+
+export async function songCardPreferred(track: Track, preferred: Track | null) {
+  songCardStore.chooseFor(track, preferred)
+  return buildSongCard(track)
+}
+
+export async function songCardShared(track: Track, shared: boolean) {
+  const identity = songIdentity(track)
+  songCardStore.setSharedStats(identity.songId, shared)
+  return buildSongCard(track)
 }
