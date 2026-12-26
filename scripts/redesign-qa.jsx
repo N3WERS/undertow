@@ -364,6 +364,23 @@ const base = {
   onOffline: () => () => {}
 }
 
+const flowEvents = [], memoryEvents = [], outcomes = []
+let bookmark, personalQueue, personalIndex
+if (__FLOW_ONLY__) {
+  tracks.forEach(t=>{ t.provider='youtube' })
+  Object.assign(base,{
+    flowLast:async()=>({available:false}),
+    flowQueue:async(q,i)=>{personalQueue=q;personalIndex=i},
+    flowPoint:async p=>{bookmark=p},
+    flowResume:async()=>({queue:personalQueue,index:personalIndex,point:bookmark}),
+    flowPlayed:async t=>{flowEvents.push(t)},
+    flowListen:async (...args)=>{outcomes.push(args)},
+    flowOrder:async ids=>ids,
+    flowTimeline:async()=>flowEvents.map((track,i)=>({track,playedAt:Date.now()+i})),
+    flowRoute:async()=>({library:true}),
+    memoryStart:async play=>{memoryEvents.push(play)}
+  })
+}
 const proxy = new Proxy(base, {
   get(target, prop) {
     if (prop in target) return target[prop]
@@ -724,7 +741,75 @@ const NAV = (i) => {
 const CTA_BACK = '\u0412\u0435\u0440\u043d\u0443\u0442\u044c\u0441\u044f \u0432'
 const CTA_PICK = '\u0412\u043a\u043b\u044e\u0447\u0438\u0442\u044c \u043f\u043e\u0434\u0431\u043e\u0440\u043a\u0443'
 
+async function flowCheck() {
+  await until(()=>document.querySelector('.home-hero') && !document.querySelector('.splash'),'home')
+  assert(document.querySelectorAll('.home-hero button').length===1,'one home flow action')
+  await shot('home',1440,900)
+  document.querySelector('.home-hero-cta').click()
+  await until(()=>document.querySelector('.flow-main-play'),'flow')
+  await shot('idle',1440,900)
+  assert(!flowEvents.length,'Navigation does not start audio')
+  document.querySelector('.flow-main-play').click()
+  await until(()=>flowEvents.length===1 && document.querySelector('.water-art'),'first song')
+  await shot('playing',1440,900)
+  assert(parseFloat(getComputedStyle(document.querySelector('.water-meta h1')).fontSize)>=25,'larger flow heading')
+  await shot('narrow',1000,660)
+  assertFits('Flow 1000x660')
+  const box=document.querySelector('.player').getBoundingClientRect()
+  const x=box.left+box.width*.42
+  document.querySelector('.player-seek').dispatchEvent(new MouseEvent('mousedown',{bubbles:true,clientX:x}))
+  window.dispatchEvent(new MouseEvent('mouseup',{bubbles:true,clientX:x}))
+  await wait(300)
+  NAV(0)
+  await until(()=>document.querySelectorAll('.home-shelf-card').length>=3,'manual options')
+  for(const i of [1,2]) {
+    document.querySelectorAll('.home-shelf-card')[i].click()
+    await until(()=>memoryEvents.length===i+1,'manual '+i)
+    assert(!document.querySelector('.close-card'),'no stop dialog')
+  }
+  const point=bookmark
+  assert(point.position>90 && point.listened<30,'seek is separate from listening '+JSON.stringify(point))
+  await shot('manual',1000,660)
+  document.querySelector('.home-hero-cta').click()
+  await until(()=>document.querySelector('.water-meta h2'),'interrupted track')
+  assert(document.querySelector('.water-meta h2').textContent===flowEvents[0].title,'flow retains its own title')
+  const savedTime = Math.floor(point.position / 60) + ':' + String(Math.floor(point.position % 60)).padStart(2,'0')
+  assert(document.querySelector('.water-reason').textContent.includes(savedTime),'shows saved playback position')
+  assert(document.querySelector('.flow-main-play').textContent.trim()==='', 'ordinary play icon')
+  assert(document.querySelector('.water-controls [aria-label="Пропустить"]').disabled,'manual queue protected')
+  assert(!document.querySelector('.water-return'),'no duplicate return button on flow page')
+  await shot('paused',1000,660)
+  document.querySelector('.flow-setup-toggle').click()
+  await until(()=>document.querySelector('.flow-setup.open'),'settings while paused')
+  await scrollToEl('.flow-setup-head')
+  await shot('settings',1000,660)
+  assertFits('Paused settings')
+  assert(document.querySelector('.flow-setup-head h2').getBoundingClientRect().top >= 56, 'settings heading clears navigation')
+  document.querySelector('.flow-setup-toggle').click()
+  assert(memoryEvents.length===3,'opening paused flow leaves manual song playing')
+  document.querySelector('.flow-main-play').click()
+  await until(()=>memoryEvents.length===4,'return')
+  assert(memoryEvents[3].sessionId===memoryEvents[0].sessionId && memoryEvents[3].resume,'original memory event')
+  assert(Math.abs(bookmark.position-point.position)<.4 && bookmark.id===point.id,'returned to same second')
+  assert(!outcomes.length && flowEvents.length===1,'no extra exposure or skip')
+  NAV(0)
+  await until(()=>document.querySelectorAll('.home-shelf-card').length>=3,'manual options again')
+  document.querySelectorAll('.home-shelf-card')[1].click()
+  await until(()=>memoryEvents.length===5,'second interruption')
+  await until(()=>document.querySelector('.water-return'),'return control rendered')
+  document.querySelector('.water-return').click()
+  await until(()=>memoryEvents.length===6,'second return')
+  assert(memoryEvents[5].sessionId===point.sessionId && flowEvents.length===1 && !outcomes.length,'second return remains one event')
+  await until(()=>document.querySelector('.queue-btn'),'player rendered after return')
+  document.querySelector('.queue-btn').click()
+  await until(()=>document.querySelector('.queue-panel .water-row'),'history')
+  assert(document.querySelectorAll('.queue-panel .water-row').length===1,'no future songs')
+  await shot('history',1000,660)
+  console.log('QA_DONE')
+}
+
 async function main() {
+  if (__FLOW_ONLY__) return flowCheck()
   await until(() => document.querySelector('.home-hero'), 'home rendered')
   await document.fonts.ready
   assert(await document.fonts.check('16px Onest'), 'Onest font is loaded')
@@ -802,10 +887,9 @@ async function main() {
   assert(Math.abs(homeTop-document.querySelector('.home-scroll').scrollTop)<2,'Поиск сохраняет позицию')
   await scrollTop()
   await wait(200)
-  document.querySelector('.wave-actions .ui-action--secondary').click()
-  await until(()=>document.querySelector('.flow-setup.open'),'Настройки потока с главной')
-  await wait(320)
-  assertInViewport('.flow-setup-toggle','Настройка потока с главной')
+  document.querySelector('.home-hero-cta').click()
+  await until(()=>document.querySelector('.flow-main-play'),'Течение с главной')
+  assertInViewport('.water-meta h1','Заголовок Течения')
   assertHitPoints('.mast button','Навигация 1440')
   NAV(4)
   await until(()=>document.activeElement?.matches('.content input'),'Фокус в поиске')
@@ -837,30 +921,30 @@ async function main() {
 
   // Flow
   NAV(2)
-  await until(() => document.querySelector('.flow-hero'), 'flow')
+  await until(() => document.querySelector('.current-water'), 'flow')
   await wait(500)
   assert(wave===document.querySelector('.swell canvas'),'Единая волна в Течении')
   assert(!document.querySelector('.flow-hero-art,.flow-topo,.water-line'),'Без второй панорамы')
   assert(getComputedStyle(swell).maskImage.includes('gradient'),'Течение: плавная маска')
   assert(getComputedStyle(swell).mixBlendMode==='normal','Течение: естественный свет')
   rec('primary', '.flow-main-play', 'Течение: запуск')
-  rec('heading', '.flow-setup h2', 'Настройки потока')
-  rec('panel', '.flow-idle', 'Течение до старта')
-  rec('panel', '.flow-setup', 'Течение: настройка')
-  contrastCheck('.flow-hero p', 'Течение: текст героя', 4.5)
+  rec('panel', '.current-water', 'Течение до старта')
+  contrastCheck('.water-meta p', 'Течение: текст героя', 4.5)
   assertFits('Течение 1440x900')
   await shot('flow-1440x900', 1440, 900)
   await shot('flow-1000x660', 1000, 660)
   assertFits('Течение 1000x660')
   // Нижние секции: настройка/отчёт
+  document.querySelector('.flow-setup-toggle').click()
+  await until(() => document.querySelector('.flow-setup.open'), 'setup expanded')
+  rec('heading', '.flow-setup h2', 'Настройки потока')
+  rec('panel', '.flow-setup', 'Течение: настройка')
   const flowBottom = document.querySelector('#flow-setup')
   if (flowBottom) {
     flowBottom.scrollIntoView({ block: 'start' })
     await wait(320)
     assertInViewport('#flow-setup', 'Течение: блок настройки')
     await shot('flow-bottom-1000x660', 1000, 660)
-    document.querySelector('.flow-setup-toggle').click()
-    await until(() => document.querySelector('.flow-setup.open'), 'setup expanded')
     await scrollToEl('.flow-setup-head')
     assertFits('Течение с открытыми настройками')
     rec('field', '.flow-station-save input', 'Течение · станция')
@@ -1436,11 +1520,11 @@ async function main() {
   NAV(2)
   await until(() => document.querySelector('.flow-main-play'), 'return to flow')
   document.querySelector('.flow-main-play').click()
-  await until(() => document.querySelector('.flow-live-block .flow-now-title'), 'active flow with fixture')
-  await scrollToEl('.flow-live-block')
+  await until(() => document.querySelector('.water-meta h2'), 'active flow with fixture')
+  await scrollToEl('.current-water')
   await wait(550)
-  rec('panel', '.flow-now', 'Течение · текущая песня')
-  rec('panel', '.flow-next', 'Течение · следующие песни')
+  rec('panel', '.current-water', 'Течение · текущая песня')
+  assert(!document.querySelector('.flow-next'),'Течение не раскрывает будущие песни')
   await shot('flow-live-1440x900', 1440, 900)
   await shot('flow-live-1000x660', 1000, 660)
   assertFits('Активное течение')
@@ -1448,8 +1532,7 @@ async function main() {
   NAV(0)
   await until(()=>document.querySelector('.home-shelf-card'),'Главная после Течения')
   document.querySelectorAll('.home-shelf-card')[1].click()
-  await until(()=>document.querySelector('.close-card'),'Подтверждение остановки')
-  document.querySelector('.close-actions button').click()
+  assert(!document.querySelector('.close-card'),'Ручное переключение без подтверждения')
   await until(()=>document.querySelector('.now-title')?.textContent===tracks[1].title,'Тёплая обложка')
   await wait(850)
   NAV(5)

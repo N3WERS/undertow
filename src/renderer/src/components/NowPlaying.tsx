@@ -46,6 +46,7 @@ interface Props {
   onPickVersion: (v: TrackVersion) => void
   onAddVersion: (v: TrackVersion) => void
   onRestoreOriginal: () => void
+  historyPanel?: React.ReactNode
   queue: Track[]
   queueIndex: number
   queueShuffled: boolean
@@ -404,7 +405,7 @@ export default function NowPlaying(p: Props) {
             track={p.track}
             versions={p.versions}
             copyLabel={p.copyLabel}
-            queue={p.queue}
+            historyPanel={p.historyPanel} queue={p.queue}
             queueIndex={p.queueIndex}
             queueShuffled={p.queueShuffled}
             flowIds={p.flowIds}
@@ -516,7 +517,7 @@ export default function NowPlaying(p: Props) {
             <button
               className={`theater-dock-btn dock-tab${panel === 'queue' ? ' on' : ''}`}
               onClick={p.onToggleQueue}
-              title="Очередь воспроизведения"
+              title={p.historyPanel ? 'История Течения' : 'Очередь воспроизведения'}
               aria-pressed={panel === 'queue'}
             >
               <IconQueue width={17} height={17} />

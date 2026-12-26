@@ -154,7 +154,7 @@ test('Anchors 2.0: ядро из топа, квоты ролей и без см�
   })
   assert.equal(sel.group, 'rock')
   assert.ok(sel.anchors.length <= MAX_ANCHORS)
-  assert.equal(sel.anchors.filter((a) => a.role === 'core').length, 5)
+  assert.equal(sel.anchors.filter((a) => a.role === 'core').length, 4)
   const ids = sel.anchors.map((a) => a.track.id)
   assert.equal(new Set(ids).size, ids.length)
   assert.ok(ids.every((id) => id.startsWith('r')), 'чужой жанр не попал в якоря')
@@ -318,7 +318,7 @@ test('Anchors 2.0: без жанров общий резерв, любимый �
     assert.equal(sel.anchors.length, 12)
     assert.equal(sel.anchors[0].track.artist, 'Artist 0')
     const core = sel.anchors.filter((a) => a.role === 'core')
-    assert.equal(core.length, 5)
+    assert.equal(core.length, 4)
     assert.equal(new Set(core.map((a) => a.track.artist)).size, core.length, 'в ядре сначала разные исполнители')
     assert.ok(core.some((a) => a.track.artist === 'Artist 0'))
     const replacement = pickAnchorReplacement({ ...input, current: sel.anchors }, sel.anchors[0])
@@ -378,7 +378,7 @@ test('Anchors 2.0: реакции строго session, смежные стро�
   assert.ok(!withForeign.anchors.some((a) => a.track.id === 'foreign'), 'чужая реакция не ломает направление')
 })
 
-test('Anchors 2.0: 5/3/2/2, ручное направление и реакции после восстановления', () => {
+test('Anchors 2.0: 4/3/2/2/1, ручное направление и реакции после восстановления', () => {
   const likes = Array.from({length: 40}, (_,i) => song('s'+i, 'artist'+i))
   const input = {
     likes, history: [], now, preferredGenres: ['rock'],
@@ -390,8 +390,8 @@ test('Anchors 2.0: 5/3/2/2, ручное направление и реакци�
   }
   const selection = selectAnchors(input)
   assert.equal(selection.group,'rock')
-  assert.deepEqual(['core','recent','session','adjacent'].map(role =>
-    selection.anchors.filter(a => a.role === role).length), [5,3,2,2])
+  assert.deepEqual(['core','recent','forgotten','session','adjacent'].map(role =>
+    selection.anchors.filter(a => a.role === role).length), [4,3,2,2,1])
   const s = restoreSession({})
   s.anchors = selection.anchors
   s.anchorGroup = selection.group
@@ -400,28 +400,26 @@ test('Anchors 2.0: 5/3/2/2, ручное направление и реакци�
   const restored = restoreSession(JSON.parse(JSON.stringify(serializeSession(s).s)))
   assert.equal(restored.anchorGroup,'rock')
   assert.ok(restored.removedAnchors.has('removed'))
-  assert.equal(restored.anchorReactions.length,3)
+  assert.deepEqual(restored.anchorReactions,s.anchorReactions)
   const plan = planRotation({...input,current:restored.anchors,reactions:restored.anchorReactions,force:true})
   const after = [...plan.keep,...plan.replacements.map(r => ({track:r.next,role:r.role}))]
   assert.equal(after.filter(a => a.role === 'session').length,2)
-  assert.equal(after.filter(a => a.role === 'core').length,5)
+  assert.equal(after.filter(a => a.role === 'core').length,4)
   assert.ok(after.every(a => Number(a.track.id.slice(1)) < 15))
 })
 
 import { chapter, newPlan, targets } from './flow/planning'
 
-test('Flow 2.1: chapter follows listening, positive response and repeated hours', () => {
+test('Flow 3: changes depend on reactions and survive hourly boundaries', () => {
   const plan = newPlan()
-  for (const hours of [0, 1, 7, 24]) {
-    const start = hours * 3600
-    assert.equal(chapter(start, plan).home, 1)
-    assert.equal(chapter(start + 1200, plan).home, 0)
-    assert.ok(chapter(start + 2100, plan).bridge > 0)
-    assert.equal(chapter(start + 2700, plan).name, 'Возвращение')
-    plan.acceptedAt = start + 2200
-    assert.equal(chapter(start + 2700, plan).name, 'Развитие направления')
-    assert.ok(chapter(start + 3300, plan).home === 1)
-  }
+  assert.equal(chapter(8*3600,plan).home,1)
+  plan.skips = [false,false,false,false]
+  plan.acceptedAt = 3500
+  assert.ok(chapter(3600,plan).bridge > 0.75)
+  assert.ok(Math.abs(chapter(3599,plan).home-chapter(3601,plan).home)<0.01)
+  plan.skips.push(true,true,true)
+  assert.equal(chapter(3700,plan).home,1)
+  plan.skips=[]
   const normal = targets('auto', 40, 35, plan, 0)
   for (const [key, value] of Object.entries({ artist: 0.35, similar: 0.4, favorite: 0.15, bold: 0.1 })) {
     assert.ok(Math.abs(normal[key as keyof typeof normal] - value) < 0.0001)
@@ -508,7 +506,7 @@ test('Flow 2.1: sparse catalog, heard copies, relative popularity and dubious up
   assert.deepEqual(draw(s, 8), [])
 })
 
-import { musicTrack } from './providers/youtube'
+import { musicTrack, relatedTracksFromPage } from './providers/youtube'
 import { asTrack } from './validators'
 
 test('Flow 2.1: only labelled YouTube play counts survive IPC and original rank matters', () => {
@@ -544,4 +542,96 @@ test('Flow 2.1: repeated radio feeds count once, another provider confirms a son
     const [chosen] = draw(s, 3)
     assert.equal(s.routes.get(chosen.id)?.selection?.agreement, Number(independent))
   }
+})
+
+test('Flow 3: 621 YouTube likes, partial tags, featured artists, rotation and pins', () => {
+  const likes = Array.from({length:621},(_,i) => song('yt:'+i,'A'+(i<36 ? 0 : 1+(i-36)%351)))
+  for (const n of [0,2,352]) {
+    const input = {likes,history:[],tagsOf:(t:Track)=>Number(t.artist.slice(1))<n ? ['rock'] : []}
+    const selected = selectAnchors(input).anchors
+    assert.equal(selected.length,12)
+    assert.ok(new Set(selected.map(a=>a.track.artist)).size>=8)
+    assert.ok(selected.filter(a=>a.track.artist==='A0').length<=2)
+  }
+  likes.forEach((t,i)=>{t.artists=[{name:t.artist}, {name:i%3 ? 'Guest' : 'Guest'+i}]})
+  const input={likes,history:[]}
+  let current=selectAnchors(input).anchors
+  const pinned=[current[0].track.id]
+  for(let round=0;round<8;round++){
+    const plan=planRotation({...input,current,pinned,force:true})
+    current=[...plan.keep,...plan.replacements.map(r=>({track:r.next,role:r.role}))]
+    assert.ok(current.some(a=>a.track.id===pinned[0]))
+    assert.ok(current.filter(a=>a.track.artists?.some(p=>p.name==='Guest')).length<=2)
+    assert.ok(new Set(current.map(a=>a.track.artist)).size>=8)
+  }
+  const solo=likes.slice(0,10)
+  assert.equal(selectAnchors({likes:solo,history:[]}).anchors.length,10)
+  assert.equal(selectAnchors({...input,manual:solo}).anchors.filter(a=>a.role==='manual').length,10)
+})
+
+test('Flow 3: seven feeds, 120 candidates, first ten and rolling windows across refills', () => {
+  let s=restoreSession({})
+  for(let j=0;j<7;j++){
+    const anchor=song('yt:root'+j)
+    s.anchors.push({track:anchor,role:'core'})
+    s.trackPools.push({id:'anchor:'+anchor.id,anchor,source:'track',known:true,name:anchor.artist,
+      buckets:{hit:[],recent:[],deep:[]},tracks:Array.from({length:j===0?18:17},(_,i)=>
+        song('yt:'+j+'-'+i,'artist'+((j*17+i)%85)))})
+  }
+  s.anchorScore.set('yt:root0',100)
+  const sources:string[]=[]
+  for(let batch=0;batch<16;batch++){
+    if(batch===6) s=restoreSession(JSON.parse(JSON.stringify(serializeSession(s).s)))
+    for(const t of draw(s,5)){
+      const id=s.routes.get(t.id)?.anchorId
+      assert.ok(id)
+      sources.push(id)
+      assert.ok(sources.slice(-8).filter(v=>v===id).length<=2)
+    }
+  }
+  assert.equal(sources.length,80)
+  assert.ok(new Set(sources.slice(0,10)).size>=4)
+})
+
+import { confirmedImports } from './youtubeImport'
+test('Flow 3: imported IDs require a unique matching original and version', () => {
+  const copy = song('yt:example0001','Artist')
+  const original:Track = {...copy,id:'ym:1',provider:'yandex'}
+  const hit = {at:Date.now(),track:copy}
+  const entries = {'ym:1':hit}
+  assert.deepEqual(confirmedImports([copy],[original],entries),[original])
+  assert.deepEqual(confirmedImports([copy],[],entries),[])
+  assert.deepEqual(confirmedImports([copy],[{...original,durationSec:230}],entries),[])
+  assert.deepEqual(confirmedImports([{...copy,title:copy.title+' Live'}],[original],entries),[])
+  assert.deepEqual(confirmedImports([copy],[original,{...original,id:'ym:2'}],{...entries,'ym:2':hit}),[])
+})
+
+test('Flow 3: single artist album relaxes spacing without bypassing a block', () => {
+  const s=restoreSession({})
+  s.shelf=Array.from({length:6},(_,i)=>({...song('solo'+i,'Solo'),album:'Album'}))
+  s.direction.liked=s.shelf.map(t=>t.id)
+  assert.equal(draw(s,3).length,3)
+  s.blocked.add('solo')
+  assert.deepEqual(draw(s,3),[])
+})
+
+test('Flow 3: original dates outrank a bulk import and identify forgotten favorites', () => {
+  const likes=Array.from({length:50},(_,i)=>song('bulk'+i))
+  const likedAt=Object.fromEntries(likes.map(t=>[t.id,now]))
+  for(const i of [1,2,3]) likedAt['bulk'+i]=now-i*ADAY
+  for(const i of [4,5]) likedAt['bulk'+i]=now-100*ADAY
+  const {anchors}=selectAnchors({likes,likedAt,history:[],now})
+  assert.deepEqual(anchors.filter(a=>a.role==='recent').map(a=>a.track.id),['bulk1','bulk2','bulk3'])
+  assert.deepEqual(new Set(anchors.filter(a=>a.role==='forgotten').map(a=>a.track.id)),new Set(['bulk4','bulk5']))
+})
+
+test('Flow 3: related sections exclude messages, non-tracks, the original and duplicates', () => {
+  const row = { id: 'example0001', title: 'One', item_type: 'song' }
+  const seed = 'example0002'
+  assert.deepEqual(relatedTracksFromPage({ text: 'Unavailable' }, seed), [])
+  const page = { contents: [
+    { contents: [null, row, { ...row, id: seed }, { ...row, id: 'example0003', item_type: 'album' }] },
+    { contents: [row, { id: 'x' }] }, {}
+  ] }
+  assert.deepEqual(relatedTracksFromPage(page, seed).map(t => t.id), ['yt:' + row.id])
 })

@@ -11,6 +11,7 @@ interface Props {
   track: Track
   versions: { loading: boolean; list: TrackVersion[] } | null
   copyLabel: string | null
+  historyPanel?: React.ReactNode
   queue: Track[]
   queueIndex: number
   queueShuffled: boolean
@@ -36,6 +37,10 @@ const KICKER: Record<TheaterTab, string> = {
 
 /** Нижняя панель полного плеера: текст, версии и очередь в одном месте. */
 export default function TheaterPanel(p: Props) {
+  if (p.mode === 'queue' && p.historyPanel) return <aside className="theater-panel ui-surface ui-surface--raised" aria-label="История Течения">
+    <header className="tp-head">Течение<button className="ui-action" onClick={p.onClose} aria-label="Закрыть историю">×</button></header>
+    {p.historyPanel}
+  </aside>
   const current = p.queueIndex >= 0 ? p.queue[p.queueIndex] : null
   const remaining = Math.max(0, p.queue.length - p.queueIndex - 1)
 

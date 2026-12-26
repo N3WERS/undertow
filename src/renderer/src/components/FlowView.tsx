@@ -1,3 +1,4 @@
+import { fmtTime } from '../format'
 import CoverImage from './CoverImage'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FLOW_GENRES } from '../../../shared/types'
@@ -9,27 +10,29 @@ import type {
   FlowRoute,
   FlowSkipReason,
   FlowStation,
-  FlowStats,
-  LastFlowInfo,
+
   Track
 } from '../../../shared/types'
 import {
   settings as normalizeFlowSettings
 } from '../../../shared/flowSettings'
-import type { FlowDiagnostics, FlowSettings } from '../../../shared/flowSettings'
-import { fmtTime } from '../format'
-import { IconPause, IconPlay, IconPlus, IconRefresh, IconWave } from './Icons'
-import ConfirmDialog from './ConfirmDialog'
+import type { FlowSettings } from '../../../shared/flowSettings'
+
+import { IconPause, IconPlay, IconNext, IconHeart } from './Icons'
+
 
 /** Почему поток закончился: честно различаем «всё, что было» и «сеть подвела». */
 type FlowEnded = 'exhausted' | 'error' | null
 
 interface Props {
   actual?: Track | null
-  initialSetup?: boolean
-  onSetupShown?: () => void
-  queue: Track[]
-  index: number
+  history: React.ReactNode
+  route?: FlowRoute | null
+  pending?: boolean
+  pausedAt?: number
+  liked: boolean
+  onNext: () => void
+  onLike: () => void
   playing: boolean
   active: boolean
   loading: boolean
@@ -43,7 +46,6 @@ interface Props {
   /** F2-1: «Течение по жанру» — запуск с чипа в настройках. */
   onStartGenre: (genreId: string, genreName: string) => void
   onResume: () => void
-  onPlayFlow: (track: Track, list: Track[]) => void
   onToggle: () => void
   onArtistRadio: (name: string) => void
   onFeedback: (
@@ -51,10 +53,7 @@ interface Props {
     track: Track,
     opts?: { silent?: boolean; reason?: FlowSkipReason }
   ) => Promise<void>
-  onSave?: () => void
-  saving?: boolean
   onToast?: (text: string, kind?: 'info' | 'error') => void
-  onHover?: (track: Track) => void
 }
 
 interface Prefs {
@@ -65,17 +64,12 @@ const DEFAULT_PREFS: Prefs = {
   novelty: 40
 }
 
-const TIER_LABEL: Record<string, string> = {
-  hit: 'хит',
-  recent: 'новинка',
-  deep: 'глубина'
-}
-
 const ROLE_LABEL: Record<FlowAnchor['role'], string> = {
-  core: 'основа',
+  forgotten: 'Давно не звучало',
+  core: 'Любимое',
   recent: 'актуальное',
-  session: 'в сессии',
-  adjacent: 'близкое',
+  session: 'Вам понравилось',
+  adjacent: 'Поиск нового',
   like: 'недавний',
   top: 'частый',
   middle: 'середина',
@@ -144,18 +138,9 @@ function loadPrefs(): Prefs {
   }
 }
 
-function plural(n: number, one: string, few: string, many: string): string {
-  const mod10 = n % 10
-  const mod100 = n % 100
-  if (mod10 === 1 && mod100 !== 11) return one
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return few
-  return many
-}
-
 export default function FlowView({
-  actual, initialSetup, onSetupShown,
-  queue,
-  index,
+  actual,
+  history, route, pending, pausedAt, liked, onNext, onLike,
   playing,
   active,
   loading,
@@ -163,58 +148,27 @@ export default function FlowView({
   onStart,
   onStartGenre,
   onResume,
-  onPlayFlow,
   onToggle,
   onArtistRadio,
   onFeedback,
-  onSave,
-  saving,
-  onToast,
-  onHover
+  onToast
 }: Props) {
   const [prefs, setPrefs] = useState<Prefs>(() => loadPrefs())
   const [mode, setMode] = useState<FlowMode>(() => loadMode())
   /** Жанры в настройках: 14 чипов с переносом, но блок можно свернуть. */
   const [genresOpen, setGenresOpen] = useState(true)
-  /** Жанр, который ждёт подтверждения: активное течение будет остановлено. */
-  const [pendingGenre, setPendingGenre] = useState<{ id: string; name: string } | null>(null)
   /** Какое действие сейчас в работе: блокируем остальные и меняем подпись кнопки. */
   const [busyAction, setBusyAction] = useState<'more' | 'less' | 'skipArtist' | 'block' | null>(null)
-  const [setupOpen, setSetupOpen] = useState(Boolean(initialSetup))
-  useEffect(()=>{
-    if(initialSetup){
-      document.getElementById('flow-setup')?.scrollIntoView({block:'start'})
-      onSetupShown?.()
-    }
-  },[initialSetup,onSetupShown])
-  const [skipPrompt, setSkipPrompt] = useState(false)
+  const [openHistory,setOpenHistory] = useState(false)
+  const [setupOpen, setSetupOpen] = useState(false)
   const [lastSkipped, setLastSkipped] = useState<Track | null>(null)
   const [stations, setStations] = useState<FlowStation[]>([])
   const [stationName, setStationName] = useState('')
   const [stationBusy, setStationBusy] = useState(false)
-  const [routes, setRoutes] = useState<Record<string, FlowRoute>>({})
-  const [stats, setStats] = useState<FlowStats | null>(null)
-  /** Сколько треков пришло вторым шагом по графу — честная цифра в шапке. */
-  const [secondHops, setSecondHops] = useState(0)
   const [anchors, setAnchors] = useState<FlowAnchor[]>([])
-  const [discoveries, setDiscoveries] = useState<{ name: string; coverUrl?: string; at: number }[]>([])
-  const [lastFlow, setLastFlow] = useState<LastFlowInfo | null>(null)
   const [anchorBusy, setAnchorBusy] = useState<string | null>(null)
-  const [anchorYield, setAnchorYield] = useState<Record<string, number>>({})
   const [confirmTaste, setConfirmTaste] = useState(false)
   const [tasteBusy, setTasteBusy] = useState(false)
-  /** Первичная загрузка info: показываем скелетоны якорей и «сейчас играет». */
-  const [infoLoading, setInfoLoading] = useState(false)
-  const [infoError, setInfoError] = useState<string | null>(null)
-  /** Запуск потока не удался — баннер с «Повторить» вместо немого нуля. */
-  const [startError, setStartError] = useState<string | null>(null)
-  /** Якорь, к которому только что прокрутили из цепочки «почему» (F1-6). */
-  const [highlightAnchor, setHighlightAnchor] = useState<string | null>(null)
-
-  /** Карточки якорей по id трека: клик по цепочке скроллит к нужной. */
-  const anchorRefs = useRef(new Map<string, HTMLDivElement>())
-  const anchorFlash = useRef<number | null>(null)
-
   const feedbackBusy = busyAction !== null
   /** Пользователь тянет ползунок: не перетираем значение ответами сервера. */
   const draggingRef = useRef(false)
@@ -231,7 +185,6 @@ export default function FlowView({
   /** Flow 2.0: тонкая настройка — последняя версия для дебаунса и отправки. */
   const [tuning, setTuning] = useState<FlowSettings>(() => loadTuning())
   const [tuneBusy, setTuneBusy] = useState(false)
-  const [diagnostics, setDiagnostics] = useState<FlowDiagnostics | null>(null)
   const tuningRef = useRef(tuning)
   const tuningTimer = useRef<number | null>(null)
   const tuneSeq = useRef(0)
@@ -239,23 +192,17 @@ export default function FlowView({
   activeRef.current = active
 
   const alive = active && playing
-  const current = active && index >= 0 ? queue[index] : undefined
+
+  const current = actual
+  const paused = !active && !!current
   const currentId = current?.id
-
+  const [delayed,setDelayed] = useState(false)
   useEffect(() => {
-    if (active) return
-    let aliveFetch = true
-    void window.undertow
-      .flowLast()
-      .then((info) => {
-        if (aliveFetch) setLastFlow(info)
-      })
-      .catch(() => undefined)
-    return () => {
-      aliveFetch = false
-    }
-  }, [active])
-
+    setDelayed(false)
+    if (!loading && !pending) return
+    const timer = setTimeout(() => setDelayed(true),1500)
+    return () => clearTimeout(timer)
+  },[loading,pending,currentId])
   useEffect(() => {
     let alive = true
     void window.undertow
@@ -268,21 +215,6 @@ export default function FlowView({
       alive = false
     }
   }, [])
-
-  useEffect(() => {
-    if (!active) return
-    let mounted = true
-    void window.undertow
-      .flowDiscoveries()
-      .then((list) => {
-        if (mounted) setDiscoveries(list)
-      })
-      .catch(() => undefined)
-    return () => {
-      mounted = false
-    }
-  }, [active, stats?.tracks])
-
   useEffect(() => {
     try {
       localStorage.setItem(PREFS_KEY, JSON.stringify(prefs))
@@ -315,48 +247,12 @@ export default function FlowView({
     () => () => {
       if (noveltyTimer.current !== null) window.clearTimeout(noveltyTimer.current)
       if (tuningTimer.current !== null) window.clearTimeout(tuningTimer.current)
-      if (anchorFlash.current !== null) window.clearTimeout(anchorFlash.current)
     },
     []
   )
-
-  /**
-   * F1-6: клик по якорю в цепочке «почему» прокручивает к его карточке и
-   * подсвечивает её. Воспроизведение не запускается — поток не выключается.
-   */
-  const focusAnchor = useCallback((id: string) => {
-    const el = anchorRefs.current.get(id)
-    if (!el) return
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    setHighlightAnchor(id)
-    if (anchorFlash.current !== null) window.clearTimeout(anchorFlash.current)
-    anchorFlash.current = window.setTimeout(() => {
-      anchorFlash.current = null
-      setHighlightAnchor(null)
-    }, 2600)
-  }, [])
-
-  /**
-   * Применяет ответ flowInfo. Статистику прошлого потока в idle не показываем:
-   * info() может вернуть сессию, которая уже не играет.
-   */
   const applyInfo = useCallback((info: FlowInfo | null | undefined) => {
     if (!info) return
-    if (!info.active) {
-      setRoutes({})
-      setStats(null)
-      setSecondHops(0)
-      setAnchors([])
-      setAnchorYield({})
-      setDiagnostics(null)
-      return
-    }
-    setRoutes(info.routes ?? {})
-    setDiagnostics(info.diagnostics ?? null)
-    setStats(info.stats ?? null)
-    setSecondHops(info.secondHops ?? 0)
     setAnchors(info.anchors ?? [])
-    setAnchorYield(info.anchorYield ?? {})
     // F0-8: сервер сам меняет новизну (например, после «меньше такого»),
     // поэтому слайдер подтягивается к актуальному значению.
     if (typeof info.novelty === 'number' && !draggingRef.current) {
@@ -378,47 +274,8 @@ export default function FlowView({
       setMode((prev) => (prev === actual ? prev : actual))
     }
   }, [])
-
-  const refreshInfo = useCallback(async () => {
-    try {
-      const info = await window.undertow.flowInfo()
-      applyInfo(info)
-      setInfoError(null)
-    } catch (e) {
-      setInfoError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setInfoLoading(false)
-    }
-  }, [applyInfo])
-
-  // при смене активности: чистка чужой сессии либо первичная загрузка + опрос
   useEffect(() => {
-    if (!active) {
-      setStats(null)
-      setSecondHops(0)
-      setAnchors([])
-      setRoutes({})
-      setAnchorYield({})
-      setInfoError(null)
-      setInfoLoading(false)
-      setSkipPrompt(false)
-      setLastSkipped(null)
-      return
-    }
-    setInfoLoading(true)
-    void refreshInfo()
-    const timer = window.setInterval(() => {
-      if (document.hidden) return
-      void refreshInfo()
-    }, 15000)
-    return () => {
-      window.clearInterval(timer)
-    }
-  }, [active, refreshInfo])
-
-  // маршрут и статистику обновляем при каждом новом треке
-  useEffect(() => {
-    if (!active || !currentId) return
+    if (!active) return
     let aliveFetch = true
     void window.undertow
       .flowInfo()
@@ -430,39 +287,6 @@ export default function FlowView({
       aliveFetch = false
     }
   }, [active, currentId, applyInfo])
-
-  const upcoming = active && index >= 0 ? queue.slice(index + 1, index + 9) : []
-  const route = current && routes ? routes[current.id] : undefined
-  /** Якорь текущего маршрута: по anchorId ищем его в сетке (F1-6). */
-  const routeAnchor = route?.anchorId
-    ? anchors.find((anchor) => anchor.track.id === route.anchorId)
-    : undefined
-  /** Сосед из цепочки (via): если среди якорей есть его трек — подсветим и его. */
-  const viaAnchor = route?.via
-    ? anchors.find(
-        (anchor) =>
-          anchor.track.artist === route.via || anchor.track.artist.split(',')[0]?.trim() === route.via
-      )
-    : undefined
-  /** Показывать цепочку имеет смысл, когда в ней больше одного шага. */
-  const hasChain = Boolean(route?.seed && (route.via || route.anchor))
-
-  const start = async () => {
-    setStartError(null)
-    // F2-4: режим из чипов уходит на сервер только здесь — на старте потока,
-    // а не на лету (иначе переключение на ходу сбрасывало бы очередь).
-    modeTouched.current = false
-    if (tuningTimer.current !== null) {
-      window.clearTimeout(tuningTimer.current)
-      tuningTimer.current = null
-    }
-    const options: FlowOptions = { novelty: prefs.novelty, mode, tuning: tuningRef.current }
-    const result = await onStart(options)
-    if (result === false) {
-      setStartError('Не получилось собрать поток. Проверьте интернет и попробуйте ещё раз.')
-    }
-  }
-
   const chooseMode = (next: FlowMode) => {
     if (next === mode) return
     // Выбор пользователя важнее ответа info: не даём опросу перетереть чип
@@ -473,23 +297,9 @@ export default function FlowView({
     const preset = MODE_OPTIONS.find((option) => option.id === next)
     if (preset) changeNovelty(preset.novelty)
   }
-
-  /** F2-1: течение по жанру. Активный поток перед перезапуском подтверждаем. */
   const chooseGenre = (genre: { id: string; name: string }) => {
-    if (active || loading) {
-      setPendingGenre(genre)
-      return
-    }
     onStartGenre(genre.id, genre.name)
   }
-
-  const confirmGenre = () => {
-    const genre = pendingGenre
-    setPendingGenre(null)
-    if (!genre) return
-    onStartGenre(genre.id, genre.name)
-  }
-
   const blockForever = async () => {
     if (!current?.artist || feedbackBusy) return
     setBusyAction('block')
@@ -520,7 +330,6 @@ export default function FlowView({
       await onFeedback(action, target, reason ? { reason } : undefined)
       if (action === 'less') {
         setLastSkipped(target)
-        setSkipPrompt(false)
       } else if (action === 'undo') {
         setLastSkipped(null)
       }
@@ -691,641 +500,44 @@ export default function FlowView({
     }
   }
 
-  const statsMinutes = stats ? Math.floor(stats.seconds / 60) : 0
-  // F2-4: текущий режим подписан и в шапке — видно, с какими настройками играет поток
-  const modeLabel = MODE_OPTIONS.find((option) => option.id === mode)?.label ?? 'Моё течение'
-  // «дослушано» считаем от завершённых исходов: полный, частичный и скип
-  const settled = stats ? stats.completed + stats.skipped + stats.partial : 0
-  const completion = stats && settled > 0 ? Math.round((stats.completed / settled) * 100) : null
-  const anchorTotal = anchors.length
-  const errorBanner = infoError
-    ? 'Не удалось загрузить поток'
-    : startError
-  const diag =
-    diagnostics &&
-    (diagnostics.starts > 0 ||
-      diagnostics.early > 0 ||
-      diagnostics.completed > 0 ||
-      diagnostics.likes > 0 ||
-      diagnostics.newLikes > 0 ||
-      diagnostics.replays > 0 ||
-      diagnostics.samples > 0 ||
-      diagnostics.windows?.length)
-      ? diagnostics
-      : null
-  const diagAvgSeconds = diag && diag.starts > 0 ? Math.round(diag.seconds / diag.starts) : 0
-  const diagEarlyRate = (w?: { starts: number; early: number }): string =>
-    w && w.starts > 0 ? `${Math.round((w.early / w.starts) * 100)}%` : '—'
-  const firstWindow = diag?.windows?.[0]
-  const latestWindow = diag?.windows?.length ? diag.windows[diag.windows.length - 1] : undefined
 
+  const reason = route?.library ? 'Из вашей библиотеки' : route?.anchor ? 'Похоже на «'+route.anchor+'»'
+    : route?.reason && ['Знакомый исполнитель','Давно не звучало','Похожее звучание','По вашей реакции'].includes(route.reason) ? route.reason : ''
   return (
-    <div className={`scroll flow-page${active ? ' running' : ''}${alive ? ' live' : ''}`}>
-      <section className={`flow-hero fade-up${alive ? ' live' : ''}`}>
-        <div className="flow-hero-text">
-          <span className="flow-kicker">музыка без конца</span>
-          <h1 className="flow-title">Течение</h1>
-          <p className="flow-lead">
-            Знакомые треки и новые открытия по вашим вкусам. Музыка добавляется автоматически.
-          </p>
-
-          <div className="flow-actions flow-actions-main ui-action-row">
-            {active && <button className="ui-action ui-action--secondary" onClick={()=>{setSetupOpen(true);requestAnimationFrame(()=>document.getElementById('flow-setup')?.scrollIntoView({block:'start'}))}}>Настроить</button>}
-            {active ? (
-              <>
-                <button
-                  className="play-btn ui-action ui-action--primary flow-main-play"
-                  onClick={onToggle}
-                  disabled={loading}
-                >
-                  {playing ? <IconPause width={15} height={15} /> : <IconPlay width={15} height={15} />}
-                  {playing ? 'Пауза' : 'Продолжить'}
-                </button>
-                <button
-                  className="flow-secondary ui-action ui-action--secondary"
-                  onClick={() => void start()}
-                  disabled={loading}
-                  title="Собрать новый поток с текущими настройками"
-                >
-                  <IconRefresh width={13} height={13} />
-                  {loading ? 'Собираю…' : 'Пересобрать'}
-                </button>
-                {onSave ? (
-                  <button
-                    className="flow-secondary ui-action ui-action--secondary"
-                    onClick={onSave}
-                    disabled={saving}
-                    title="Сохранить все треки этого потока в плейлист"
-                  >
-                    <IconPlus width={13} height={13} />
-                    {saving ? 'Сохраняю…' : 'Сохранить'}
-                  </button>
-                ) : null}
-              </>
-            ) : lastFlow?.available && !lastFlow.stale ? (
-              <>
-                <button
-                  className="play-btn ui-action ui-action--primary flow-main-play"
-                  onClick={onResume}
-                  disabled={loading}
-                >
-                  <IconPlay width={15} height={15} />
-                  {loading ? 'Продолжаю…' : `Продолжить прошлое течение · ${lastFlow.tracks}`}
-                </button>
-                <button
-                  className="flow-secondary ui-action ui-action--secondary"
-                  onClick={() => void start()}
-                  disabled={loading}
-                  title="Собрать новый поток с текущими настройками"
-                >
-                  <IconRefresh width={13} height={13} />
-                  Новое течение
-                </button>
-              </>
-            ) : (
-              <button className="play-btn ui-action ui-action--primary flow-main-play" onClick={() => void start()} disabled={loading}>
-                <IconPlay width={15} height={15} />
-                {loading ? 'Собираю…' : 'Запустить течение'}
-              </button>
-            )}
-            {active ? (
-              <span className="flow-live">
-                <span className="flow-dot" />
-                {playing ? 'Играет' : 'На паузе'}
-              </span>
-            ) : null}
+    <div className={`scroll flow-page flow-three${active || current ? ' running' : ''}${alive ? ' live' : ''}`}>
+      <section className="current-water" aria-busy={loading || pending}>
+        {current && <CoverImage key={current.id} className="water-art" src={current.coverUrl} seed={current.id} loading="eager"/>}
+        <div className="water-meta">
+          <div className="water-heading">
+            <h1>Течение</h1>
+            {current ? <div aria-live="polite" aria-atomic="true">
+              <h2 title={current.title}>{current.title}</h2><p title={current.artist}>{current.artist}</p>
+            </div> : <p>Любимая музыка и новые открытия</p>}
           </div>
-          {/*
-            F0-9: честная статистика. Минуты — фактически прослушанное (F0-1),
-            процент — от завершённых исходов. В idle цифры прошлого потока не
-            показываем, чтобы они не выглядели как текущие.
-          */}
-          {active && stats && stats.tracks > 0 ? (
-            <div className="flow-hero-stats" aria-label="Статистика потока">
-              <span className="flow-hero-stat-lead">
-                <b>{statsMinutes}</b>
-                <i>наслушано, мин</i>
-              </span>
-              <span>
-                <b>{stats.tracks}</b>
-                <i>{plural(stats.tracks, 'трек', 'трека', 'треков')}</i>
-              </span>
-              <span>
-                <b>{stats.newArtists}</b>
-                <i>{plural(stats.newArtists, 'новый артист', 'новых артиста', 'новых артистов')}</i>
-              </span>
-              {completion !== null ? (
-                <span>
-                  <b>{completion}%</b>
-                  <i>дослушано</i>
-                </span>
-              ) : null}
-              {stats.skipped > 0 ? (
-                <span>
-                  <b>{stats.skipped}</b>
-                  <i>пропущено</i>
-                </span>
-              ) : null}
-              {stats.partial > 0 ? (
-                <span>
-                  <b>{stats.partial}</b>
-                  <i>частично</i>
-                </span>
-              ) : null}
-              {secondHops > 0 ? (
-                <span>
-                  <b>{secondHops}</b>
-                  <i>через соседа</i>
-                </span>
-              ) : null}
-            </div>
-          ) : null}
+          <div className="water-reason">{flowEnded ? 'Не удалось загрузить музыку' :
+            delayed ? 'Загружаем музыку…' : paused ? 'На паузе · ' + fmtTime(pausedAt ?? 0) : current ? reason : ''}</div>
+          <div className="water-controls">
+            <button className="flow-main-play ui-action ui-action--primary" disabled={loading}
+              onClick={active ? onToggle : onResume} aria-label={paused ? 'Продолжить Течение с ' + fmtTime(pausedAt ?? 0) : active ? playing ? 'Пауза' : 'Воспроизвести' : undefined}>
+              {alive ? <IconPause/> : <IconPlay/>}
+              {!active && !current && (flowEnded ? 'Повторить' : 'Слушать')}
+            </button>
+            {(active || current) && <>
+              <button className="ui-action" disabled={!active} aria-label="Пропустить" onClick={()=>{ if(current) setLastSkipped(current); onNext() }}><IconNext/></button>
+              <button className="ui-action" aria-label="Мне нравится" aria-pressed={liked} onClick={onLike}><IconHeart filled={liked}/></button>
+            </>}
+            <button className="flow-setup-toggle ui-action ui-action--secondary" aria-expanded={setupOpen}
+              onClick={()=>setSetupOpen(!setupOpen)}>{setupOpen ? 'Свернуть' : 'Настроить'}</button>
+          </div>
+          {(active || current) && <div className="water-feedback" hidden={!active}>
+            {flowEnded && <button onClick={onResume}>Повторить</button>}
+            <button disabled={feedbackBusy} onClick={()=>void sendFeedback('more')}>Больше похожего</button>
+            <button disabled={feedbackBusy} onClick={()=>void sendFeedback('less','mood')}>Не сейчас</button>
+            <button disabled={!lastSkipped || feedbackBusy} onClick={()=>void sendFeedback('undo')}>Отменить пропуск</button>
+          </div>}
         </div>
       </section>
-
-      {errorBanner ? (
-        <div className="flow-error-banner ui-error" role="alert">
-          <span>{errorBanner}</span>
-          <button
-            onClick={() => {
-              if (infoError) void refreshInfo()
-              else void start()
-            }}
-          >
-            Повторить
-          </button>
-        </div>
-      ) : null}
-
-      {active && (anchors.length > 0 || infoLoading) ? (
-        <details className="flow-anchors fade-up" aria-label="Основа потока">
-          <summary className="flow-anchors-head">
-            {anchors.length > 0 ? (
-              <>
-                <b>{anchorTotal} {plural(anchorTotal, 'трек', 'трека', 'треков')}</b>
-                <span>по ним ищем похожую музыку</span>
-              </>
-            ) : (
-              <b>Собираю треки…</b>
-            )}
-          </summary>
-          {anchors.length > 0 ? (
-            <div className="flow-anchors-row">
-              {anchors.slice(0, 12).map((anchor) => {
-                const yielded = anchorYield[anchor.track.id] ?? 0
-                const pinTitle = anchor.pinned ? 'Открепить трек' : 'Закрепить трек'
-                return (
-                  <div
-                    className={`flow-anchor${anchor.pinned ? ' pinned' : ''}${
-                      highlightAnchor === anchor.track.id ? ' focused' : ''
-                    }`}
-                    key={`${anchor.track.id}-${anchor.role}`}
-                    ref={(el) => {
-                      if (el) anchorRefs.current.set(anchor.track.id, el)
-                      else anchorRefs.current.delete(anchor.track.id)
-                    }}
-                  >
-                    {/* Тело карточки открывает радио артиста; если Течение играет,
-                        App сначала спросит подтверждение (F1-5). */}
-                    <button
-                      className="flow-anchor-main"
-                      onClick={() => onArtistRadio(anchor.track.artist)}
-                      aria-label={`Радио ${anchor.track.artist}. ${anchor.track.title}`}
-                      title={`Радио ${anchor.track.artist} · дал ${yielded} треков`}
-                    >
-                      <span className="flow-anchor-cover">
-                        <CoverImage src={anchor.track.coverUrl} seed={anchor.track.id || anchor.track.title} />
-                      </span>
-                      <span className="flow-anchor-text">
-                        <b>{anchor.track.title}</b>
-                        <i>{anchor.track.artist}</i>
-                        {yielded > 0 ? (
-                          <span className="flow-anchor-yield">
-                            дал {yielded} {plural(yielded, 'трек', 'трека', 'треков')}
-                          </span>
-                        ) : null}
-                      </span>
-                      <span className={`flow-anchor-role role-${anchor.role}`}>
-                        {ROLE_LABEL[anchor.role]}
-                      </span>
-                    </button>
-                    <div className="flow-anchor-actions">
-                      <button
-                        className={anchor.pinned ? 'on' : ''}
-                        disabled={anchorBusy === anchor.track.id}
-                        onClick={() => void anchorAction('pin', anchor.track.id)}
-                        aria-label={pinTitle}
-                        aria-pressed={Boolean(anchor.pinned)}
-                        title={pinTitle}
-                      >
-                        {anchor.pinned ? '●' : '○'}
-                      </button>
-                      <button
-                        disabled={anchorBusy === anchor.track.id}
-                        onClick={() => void anchorAction('replace', anchor.track.id)}
-                        aria-label="Заменить трек"
-                        title="Заменить трек"
-                      >
-                        ↻
-                      </button>
-                      <button
-                        disabled={anchorBusy === anchor.track.id}
-                        onClick={() => void anchorAction('remove', anchor.track.id)}
-                        aria-label="Убрать трек"
-                        title="Убрать трек"
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          ) : (
-            <div className="flow-anchors-row" aria-hidden="true">
-              {[0, 1, 2, 3, 4, 5].map((i) => (
-                <div className="flow-anchor-skeleton flow-skeleton" key={i} />
-              ))}
-            </div>
-          )}
-        </details>
-      ) : null}
-
-      {active ? (
-        current ? (
-          <>
-            <section className="flow-live-block fade-up">
-              <div className="flow-now ui-surface ui-surface--panel">
-                <CoverImage className="flow-now-cover ui-cover" src={(actual ?? current).coverUrl} seed={(actual ?? current).id || (actual ?? current).title} />
-                {/* aria-live: смена трека и причины объявляется скринридером */}
-                <div className="flow-now-meta" aria-live="polite">
-                  <span className="flow-now-label">сейчас играет</span>
-                  <div className="flow-now-title">{(actual ?? current).title}</div>
-                  <div className="flow-now-artist">
-                    {(actual ?? current).artist}
-                    {(actual ?? current).year ? <span className="track-year inline">{(actual ?? current).year}</span> : null}
-                  </div>
-                  {route ? (
-                    <div className="flow-why">
-                      {/* F1-6: источник и полная цепочка seed → via → anchor. */}
-                      <div className="flow-why-source">
-                        <span className="flow-route-label">почему этот трек</span>
-                        {route.library ? (
-                          <>
-                            <span className="flow-route-icon">
-                              <IconWave width={12} height={12} />
-                            </span>
-                            <span>из вашей библиотеки</span>
-                          </>
-                        ) : route.anchor ? (
-                          <>
-                            <span className="flow-route-label">похоже на</span>
-                            <span className="flow-route-track">«{route.anchor}»</span>
-                            <span className="flow-route-icon" title="опорный трек">
-                              ♪
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="flow-route-label">от</span>
-                            <span className="flow-route-track">{route.seed}</span>
-                          </>
-                        )}
-                        {route.tier ? (
-                          <span className={`flow-tier ui-badge flow-tier-${route.tier}`}>{TIER_LABEL[route.tier]}</span>
-                        ) : null}
-                        {route.hop === 1 || route.hop === 2 ? (
-                          <span className="flow-route-hop">
-                            {route.hop === 2 ? 'через соседа' : 'напрямую'}
-                          </span>
-                        ) : null}
-                      </div>
-                      {route.reason ? (
-                        <span className="flow-route-reason" title="Почему выбран этот трек">
-                          {route.reason}
-                        </span>
-                      ) : null}
-
-                      {routeAnchor ? (
-                        <button
-                          className={`flow-route-pin${routeAnchor.pinned ? ' on' : ''}`}
-                          disabled={anchorBusy === routeAnchor.track.id}
-                          onClick={() => void anchorAction('pin', routeAnchor.track.id)}
-                          title={routeAnchor.pinned ? 'Открепить опорный трек' : 'Закрепить опорный трек'}
-                        >
-                          {routeAnchor.pinned ? 'якорь закреплён' : 'закрепить якорь'}
-                        </button>
-                      ) : null}
-
-                      {hasChain ? (
-                        <div className="flow-why-chain" aria-label="Как нашёлся трек">
-                          <span className="flow-route-label">как нашёлся</span>
-                          <button
-                            className="flow-chain-chip seed"
-                            onClick={() => onArtistRadio(route.seed)}
-                            title={`Радио «${route.seed}»: Течение остановится после подтверждения`}
-                          >
-                            {route.seed}
-                          </button>
-                          {route.via ? (
-                            <>
-                              <span className="flow-chain-arrow" aria-hidden="true">
-                                →
-                              </span>
-                              {viaAnchor ? (
-                                <button
-                                  className="flow-chain-chip via"
-                                  onClick={() => focusAnchor(viaAnchor.track.id)}
-                                  title="Показать трек, с которого всё началось — поток продолжит играть"
-                                >
-                                  {route.via}
-                                </button>
-                              ) : (
-                                <span className="flow-chain-chip via static" title="Соседний трек в цепочке">
-                                  {route.via}
-                                </span>
-                              )}
-                            </>
-                          ) : null}
-                          {route.anchor ? (
-                            <>
-                              <span className="flow-chain-arrow" aria-hidden="true">
-                                →
-                              </span>
-                              {routeAnchor ? (
-                                <button
-                                  className="flow-chain-chip anchor"
-                                  onClick={() => focusAnchor(routeAnchor.track.id)}
-                                  title="Показать опорный трек в списке"
-                                >
-                                  {route.anchor}
-                                </button>
-                              ) : (
-                                <span
-                                  className="flow-chain-chip anchor static"
-                                  title="Этот трек не в первой дюжине на экране"
-                                >
-                                  {route.anchor}
-                                </span>
-                              )}
-                            </>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-                <div className="flow-now-controls">
-                  <div className="flow-feedback-head">
-                    Подстроить поток <span>быстрый переход к следующему меняет только этот поток</span>
-                  </div>
-                  <div className="flow-feedback">
-                    <button
-                      className="flow-more"
-                      disabled={feedbackBusy}
-                      onClick={() => void sendFeedback('more')}
-                      aria-label="Больше похожих треков на этот"
-                      title="Добавить похожие треки в очередь"
-                    >
-                      {busyAction === 'more' ? 'добавляю…' : 'больше такого'}
-                    </button>
-                    <button
-                      disabled={feedbackBusy}
-                      onClick={() => setSkipPrompt((v) => !v)}
-                      aria-expanded={skipPrompt}
-                      title="Выбрать причину и пропустить трек"
-                    >
-                      {busyAction === 'less' ? 'пропускаю…' : 'пропустить трек'}
-                    </button>
-                    <button
-                      disabled={feedbackBusy}
-                      onClick={() => void sendFeedback('skipArtist')}
-                      title="Убрать артиста из этого потока"
-                    >
-                      убрать артиста
-                    </button>
-                    <button
-                      className="flow-block"
-                      disabled={feedbackBusy}
-                      onClick={() => void blockForever()}
-                      title="Пропустить артиста в этом течении"
-                    >
-                      {busyAction === 'block' ? 'исключаю…' : 'убрать навсегда'}
-                    </button>
-                  </div>
-                  {skipPrompt ? (
-                    <div className="flow-skip-reasons" role="group" aria-label="Причина пропуска">
-                      <span>почему пропускаем?</span>
-                      <button
-                        disabled={feedbackBusy}
-                        onClick={() => void sendFeedback('less', 'mood')}
-                      >
-                        не под настроение
-                      </button>
-                      <button
-                        disabled={feedbackBusy}
-                        onClick={() => void sendFeedback('less', 'genre')}
-                      >
-                        не тот жанр
-                      </button>
-                      <button
-                        disabled={feedbackBusy}
-                        onClick={() => void sendFeedback('less', 'old')}
-                      >
-                        слишком старое
-                      </button>
-                      <button
-                        disabled={feedbackBusy}
-                        onClick={() => void sendFeedback('less', 'other')}
-                      >
-                        просто мимо
-                      </button>
-                      <button
-                        className="flow-skip-cancel"
-                        onClick={() => setSkipPrompt(false)}
-                      >
-                        отмена
-                      </button>
-                    </div>
-                  ) : null}
-                  <div className="flow-now-bottom">
-                    <p className="flow-feedback-note">
-                      «Пропустить» уберёт текущий трек, «Убрать» исключит артиста
-                      из этого потока, «Навсегда» — из всех будущих.
-                      {lastSkipped ? (
-                        <>
-                          {' '}
-                          <button
-                            className="flow-undo"
-                            disabled={feedbackBusy}
-                            onClick={() => void sendFeedback('undo')}
-                          >
-                            вернуть «{lastSkipped.title}»
-                          </button>
-                        </>
-                      ) : null}
-                    </p>
-                    <button
-                      className="flow-now-toggle"
-                      onClick={onToggle}
-                      title={playing ? 'Пауза' : 'Играть'}
-                      aria-label={playing ? 'Пауза' : 'Играть'}
-                    >
-                      {playing ? <IconPause width={16} height={16} /> : <IconPlay width={16} height={16} />}
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flow-next ui-surface ui-surface--panel">
-                <div className="flow-next-head">
-                  <span>дальше</span>
-                  <span className="flow-next-count">ещё {Math.max(0, queue.length - index - 1)}</span>
-                </div>
-                <div className="flow-timeline">
-                  {upcoming.map((t, i) => (
-                    <button
-                      key={`${t.id}-${i}`}
-                      className="flow-next-row ui-row flow-stop"
-                      onClick={() => onPlayFlow(t, queue)}
-                      onMouseEnter={() => onHover?.(t)}
-                    >
-                      <span className="flow-stop-dot" aria-hidden="true" />
-                      <span className="flow-next-i">{i + 1}</span>
-                      <CoverImage src={t.coverUrl} seed={t.id || t.title} />
-                      <span className="flow-next-names">
-                        <b>{t.title}</b>
-                        <i>
-                          {t.artist}
-                          {t.year ? ` · ${t.year}` : ''}
-                        </i>
-                      </span>
-                      <span className="flow-next-time">{t.durationSec ? fmtTime(t.durationSec) : ''}</span>
-                    </button>
-                  ))}
-                </div>
-                {!upcoming.length ? (
-                  <div className="flow-next-empty ui-empty">
-                    {flowEnded === 'exhausted'
-                      ? 'Поток закончился — запустите новый.'
-                      : flowEnded === 'error'
-                        ? 'Не получилось добавить треки. Проверьте интернет.'
-                        : 'Подтягиваю ещё…'}
-                  </div>
-                ) : null}
-              </div>
-            </section>
-
-            {diag ? (
-              <section className="flow-diagnostics ui-surface ui-surface--panel fade-up" aria-label="Диагностика потока">
-                <div className="flow-diagnostics-head">
-                  <b>Диагностика потока</b>
-                  <span>как модель подстраивается под вас</span>
-                </div>
-                <div className="flow-diagnostics-grid">
-                  <span>
-                    <b>{diag.early}</b>
-                    <i>ранних пропусков</i>
-                  </span>
-                  <span>
-                    <b>{diag.streak}</b>
-                    <i>пропусков подряд</i>
-                  </span>
-                  <span>
-                    <b>{diag.completed}</b>
-                    <i>дослушано</i>
-                  </span>
-                  <span>
-                    <b>{diag.likes}</b>
-                    <i>лайков</i>
-                  </span>
-                  <span>
-                    <b>{diag.newLikes}</b>
-                    <i>новых лайков</i>
-                  </span>
-                  <span>
-                    <b>{diag.replays}</b>
-                    <i>повторов</i>
-                  </span>
-                  <span>
-                    <b>{diagAvgSeconds} с</b>
-                    <i>в среднем на старт</i>
-                  </span>
-                  <span>
-                    <b>{diag.samples}</b>
-                    <i>примеров модели</i>
-                  </span>
-                </div>
-                <div className="flow-diagnostics-note">
-                  {diag.chapter && <div>Глава · {diag.chapter}</div>}
-                  ранние пропуски: {diag.early} из {diag.starts}
-                  {diag.starts > 0 ? ` (${Math.round((diag.early / diag.starts) * 100)}%)` : ''}
-                  {firstWindow
-                    ? ` · первые 20 запусков: ${diagEarlyRate(firstWindow)}`
-                    : ''}
-                  {latestWindow && latestWindow !== firstWindow
-                    ? ` · текущий блок (${latestWindow.starts}): ${diagEarlyRate(latestWindow)}`
-                    : ''}
-                </div>
-              </section>
-            ) : null}
-
-            {discoveries.length > 0 ? (
-              <section className="flow-discoveries fade-up">
-                <div className="flow-discoveries-head">
-                  <b>Новые артисты</b>
-                  <span>которых вы ещё не слушали</span>
-                </div>
-                <div className="flow-discoveries-list">
-                  {discoveries.slice(0, 8).map((artist) => (
-                    <button key={artist.name} onClick={() => onArtistRadio(artist.name)}>
-                      <span className="flow-discovery-avatar">
-                        {artist.coverUrl ? <CoverImage src={artist.coverUrl} seed={artist.name} /> : artist.name.charAt(0)}
-                      </span>
-                      <span>{artist.name}</span>
-                    </button>
-                  ))}
-                </div>
-              </section>
-            ) : null}
-          </>
-        ) : (
-          // поток активен, но очередь ещё не пришла: скелетон вместо пустого экрана
-          <section className="flow-live-block fade-up" aria-hidden="true">
-            <div className="flow-now ui-surface ui-surface--panel">
-              <div className="flow-skeleton flow-skeleton-cover" />
-              <div className="flow-now-meta">
-                <div className="flow-skeleton flow-skeleton-line short" />
-                <div className="flow-skeleton flow-skeleton-line" />
-                <div className="flow-skeleton flow-skeleton-line narrow" />
-              </div>
-            </div>
-            <div className="flow-next ui-surface ui-surface--panel">
-              <div className="flow-next-head">
-                <span>дальше</span>
-              </div>
-              {[0, 1, 2, 3, 4].map((i) => (
-                <div className="flow-skeleton flow-skeleton-row" key={i} />
-              ))}
-            </div>
-          </section>
-        )
-      ) : (
-        /* По документу дизайна на старте только действие запуска, короткое
-           описание и доступ к параметрам — отдельной карточки в idle нет.
-           Исключение: честные пояснения, почему прошлый поток больше не
-           продолжить; показываем их простой строкой без панели. */
-        flowEnded === 'exhausted' || flowEnded === 'error' || lastFlow?.stale ? (
-          <p className="flow-idle-note flow-idle-stale fade-up">
-            {flowEnded === 'exhausted'
-              ? 'Прошлый поток закончился: похожие треки кончились. Можно запустить новое течение.'
-              : flowEnded === 'error'
-                ? 'Прошлый поток закончился, потому что не удалось получить похожие треки.'
-                : 'Прошлое течение устарело — начните новое.'}
-          </p>
-        ) : null
-      )}
-
+      {setupOpen && <>
       <section
         id="flow-setup"
         className={`flow-setup ui-surface ui-surface--panel fade-up${setupOpen ? ' open' : ' collapsed'}`}
@@ -1334,20 +546,7 @@ export default function FlowView({
           <div className="flow-setup-titles">
             <h2>Настройки потока</h2>
             <p>Выберите настроение, степень новизны и станцию.</p>
-            {/* Свёрнутая карточка оставляет на виду текущий пресет. */}
-            {!setupOpen ? (
-              <span className="flow-setup-summary">
-                новизна {prefs.novelty} · режим «{modeLabel}»
-              </span>
-            ) : null}
           </div>
-          <button
-            className="flow-setup-toggle ui-action ui-action--secondary ui-action--compact"
-            onClick={() => setSetupOpen((v) => !v)}
-            aria-expanded={setupOpen}
-          >
-            {setupOpen ? 'свернуть' : 'настроить'}
-          </button>
         </div>
 
         <div className="flow-novelty">
@@ -1399,7 +598,6 @@ export default function FlowView({
           <div className="flow-tuning" aria-label="Тонкая настройка потока">
             <div className="flow-tuning-head">
               <b>Тонкая настройка</b>
-              <span>{active ? 'применяется к текущему потоку' : 'учтётся при следующем запуске'}</span>
             </div>
             <div className="flow-tuning-sliders">
               <label className="flow-tuning-slider" htmlFor="flow-variety-range">
@@ -1508,23 +706,21 @@ export default function FlowView({
                   checked={tuning.recent}
                   onChange={(e) => changeTuning({ recent: e.target.checked })}
                 />
-                <span>Свежие новинки</span>
+                <span>Новинки</span>
               </label>
             </div>
             <div className="flow-tuning-foot">
               <span>
-                {active
-                  ? 'изменения подхватятся в течение пары секунд'
-                  : 'настройка сохранится для следующих запусков'}
+                {active || paused ? 'Изменения повлияют на следующие песни' : 'Настройки сохранятся для следующего запуска'}
               </span>
               <button
                 type="button"
                 className="flow-tuning-reset ui-action ui-action--secondary ui-action--compact"
                 disabled={active && tuneBusy}
                 onClick={resetDirection}
-                title="Вернуть направление потока к значениям по умолчанию; вкусы не сбрасываются"
+                title="Вернуть подбор по моим вкусам"
               >
-                {tuneBusy ? 'Сбрасываю…' : 'Сбросить направление'}
+                {tuneBusy ? 'Сбрасываю…' : 'По моим вкусам'}
               </button>
             </div>
           </div>
@@ -1668,17 +864,73 @@ export default function FlowView({
 
       </section>
 
-      {pendingGenre ? (
-        <ConfirmDialog
-          title="Запустить течение по жанру?"
-          text={`Сейчас играет Течение. Жанр «${pendingGenre.name}» соберёт новый поток, а текущая очередь закончится.`}
-          confirmLabel="Запустить"
-          cancelLabel="Оставить как есть"
-          onConfirm={confirmGenre}
-          onCancel={() => setPendingGenre(null)}
-        />
-      ) : null}
+      </>}
+      {active && <details className="water-details">
+        <summary>Почему этот трек?</summary>
+        {current && <button className="ui-action ui-action--secondary" onClick={()=>void blockForever()} disabled={feedbackBusy}>Не предлагать артиста · {current.artist}</button>}
+        <p>Учитывать при подборе</p>
+            <div className="flow-anchors-row">
+              {anchors.slice(0, 12).map((anchor) => {
+                const pinTitle = anchor.pinned ? 'Открепить трек' : 'Учитывать при подборе'
+                return (
+                  <div
+                    className={`flow-anchor${anchor.pinned ? ' pinned' : ''}`}
+                    key={`${anchor.track.id}-${anchor.role}`}
+                  >
+                    <button
+                      className="flow-anchor-main"
+                      onClick={() => onArtistRadio(anchor.track.artist)}
+                      aria-label={`Радио ${anchor.track.artist}. ${anchor.track.title}`}
+                    >
+                      <span className="flow-anchor-cover">
+                        <CoverImage src={anchor.track.coverUrl} seed={anchor.track.id || anchor.track.title} />
+                      </span>
+                      <span className="flow-anchor-text">
+                        <b>{anchor.track.title}</b>
+                        <i>{anchor.track.artist}</i>
+                      </span>
+                      <span className={`flow-anchor-role role-${anchor.role}`}>
+                        {ROLE_LABEL[anchor.role]}
+                      </span>
+                    </button>
+                    <div className="flow-anchor-actions">
+                      <button
+                        className={anchor.pinned ? 'on' : ''}
+                        disabled={anchorBusy === anchor.track.id}
+                        onClick={() => void anchorAction('pin', anchor.track.id)}
+                        aria-label={pinTitle}
+                        aria-pressed={Boolean(anchor.pinned)}
+                        title={pinTitle}
+                      >
+                        {anchor.pinned ? '●' : '○'}
+                      </button>
+                      <button
+                        disabled={anchorBusy === anchor.track.id}
+                        onClick={() => void anchorAction('replace', anchor.track.id)}
+                        aria-label="Заменить трек"
+                        title="Заменить трек"
+                      >
+                        ↻
+                      </button>
+                      <button
+                        disabled={anchorBusy === anchor.track.id}
+                        onClick={() => void anchorAction('remove', anchor.track.id)}
+                        aria-label="Убрать трек"
+                        title="Убрать трек"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
 
+      </details>}
+      <details className="water-details" onToggle={e=>setOpenHistory(e.currentTarget.open)}>
+        <summary>История и открытия</summary>
+        {openHistory && history}
+      </details>
     </div>
   )
 }

@@ -3,6 +3,7 @@ import { Activity, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef
 import Ocean from './components/Ocean'
 import Navigation, { type View } from './components/Sidebar'
 import HomeView from './components/Home'
+import FlowHistory from './components/FlowHistory'
 const FlowView = lazy(() => import('./components/FlowView'))
 const SearchViewBase = lazy(() => import('./components/SearchView'))
 const CommandPalette = lazy(() => import('./components/CommandPalette'))
@@ -23,7 +24,7 @@ import PlayerBar from './components/PlayerBar'
 const NowPlaying = lazy(() => import('./components/NowPlaying'))
 const MiniPlayer = lazy(() => import('./components/MiniPlayer'))
 import CloseDialog from './components/CloseDialog'
-import ConfirmDialog from './components/ConfirmDialog'
+
 import { Splash } from './components/Brand'
 import { createMemoryRecorder } from './audio/memory'
 import { AudioEngine, type RepeatMode, type Snapshot } from './audio/engine'
@@ -116,7 +117,6 @@ export default function App() {
       theaterTrigger.current=null
     }
   },[theaterOpen])
-  const [configureFlow, setConfigureFlow] = useState(false)
   const [wave, setWave] = useState(() => Math.min(100, Math.max(0, readNum('undertow.wave',100))))
   const [scrolled, setScrolled] = useState(false)
 
@@ -159,11 +159,7 @@ export default function App() {
     shuffled: false
   })
   const [queueOpen, setQueueOpen] = useState(false)
-  /**
-   * F1-5: ручной выбор трека при активном Течении. Пока подтверждение не
-   * получено, играет поток; после «Остановить» запускается выбранный трек.
-   */
-  const [flowStopAsk, setFlowStopAsk] = useState<{ track: Track; list: Track[]; radio?: RadioSeed; collection: boolean; exact?: boolean } | null>(null)
+
   const [repeat, setRepeat] = useState<RepeatMode>('off')
   const [mini, setMini] = useState(false)
   const [closeAsk, setCloseAsk] = useState(false)
@@ -736,14 +732,19 @@ export default function App() {
   // Сохранение на диск уже отложено в main. IPC отправляем при каждой правке.
   const persistQueue = useCallback((queue: Track[], index: number, shuffled: boolean) => {
     const snapshot = queueWindow(queue, index)
-    void window.undertow.queueSave({ ...snapshot, shuffled }).catch(() => undefined)
+    const visible = flowRef.current && queue[index] ? {tracks:[queue[index],...(engineRef.current?.additions() ?? [])],index:0} : snapshot
+    void window.undertow.queueSave({ ...visible, shuffled, flow:flowRef.current }).catch(() => undefined)
     return snapshot
   }, [])
 
   /* ------------------------------ движок звука ---------------------------- */
 
+  const [pausedFlow, setPausedFlow] = useState<{ track: Track; position: number }>()
+  const [canReturn, setCanReturn] = useState(false)
+  const pendingReturn = useRef<import('../../shared/types').FlowPoint | undefined>(undefined)
+  const checkpoint = useRef<() => void>(() => {})
   const flowRef = useRef(false)
-  const lastListenRef = useRef<{ track: Track; duration: number; epoch: number } | null>(null)
+  const lastListenRef = useRef<{ track: Track; duration: number; epoch: number; sessionId: string; offset: number } | null>(null)
   /**
    * Позиция для системных интеграций (SMTC/Discord/оверлей Windows).
    * `snap` намеренно не хранит время — иначе весь App перерисовывался бы 10 раз
@@ -783,6 +784,7 @@ export default function App() {
       suppressSkipRef.current = null
       return
     }
+    seconds += prev.offset
     const duration = prev.duration
     const completed = duration > 0 && (seconds >= duration * 0.8 || duration - seconds <= 3)
     const skipped = seconds < (duration > 0 ? Math.min(20, duration * 0.25) : 20)
@@ -796,11 +798,27 @@ export default function App() {
       if (!warned) toast('Не удалось сохранить прослушивание в музыкальной памяти', 'error')
       warned = true
     })
+    let savedAt = 0
+    checkpoint.current = () => {
+      const active = lastListenRef.current
+      const id = engine.queueTrack()?.id
+      if (!active || !id || !flowRef.current) return
+      savedAt = performance.now()
+      void window.undertow.flowPoint({ id, sessionId: active.sessionId, position: engine.position(),
+        listened: active.offset + engine.listenedSeconds(), added: engine.additions().map(t => t.id) }).catch(() => undefined)
+    }
+    void window.undertow.flowLast().then(last => {
+      if (last?.available) {
+        setCanReturn(true)
+        setPausedFlow(prev => prev ?? last.paused)
+      }
+    }).catch(() => undefined)
     const engine = new AudioEngine({
       onSnapshot: (s) => {
         const current = lastListenRef.current
         if (current && s.duration > 0) current.duration = s.duration
         memory.update(s, engine)
+        if (current && performance.now() - savedAt > 5000) checkpoint.current()
         positionRef.current = s.time
         setProgress(s.time, s.duration, s.rms, s.trackId)
         // в state попадают только редкие поля: время и уровень громкости идут
@@ -819,7 +837,7 @@ export default function App() {
                 buffering: Boolean(s.buffering)
               }
         )
-        if (s.duration > 0) setResolving(false)
+        if (s.duration > 0 && !flowRef.current) setResolving(false)
       },
       onSongUnavailable: t => {
         setResolving(false)
@@ -831,11 +849,32 @@ export default function App() {
         finishFlowListen(seconds)
       },
       onStarted: (t, manual) => {
-        memory.start(t)
+        setTrack(t)
+        setResolving(false)
+        const resume = flowRef.current && pendingReturn.current?.id === engine.queueTrack()?.id ? pendingReturn.current : undefined
+        pendingReturn.current = undefined
+        const sessionId = memory.start(t, resume)
+        if (flowRef.current) {
+          setCanReturn(true)
+          lastListenRef.current = { track: t, duration: t.durationSec ?? 0, epoch: flowEpochRef.current,
+            sessionId, offset: resume?.listened ?? 0 }
+          checkpoint.current()
+          if (resume) {
+            // Preferences can change while a different source is playing.
+            // Send them before the reorder IPC, without delaying audio.
+            try {
+              const tuning = JSON.parse(localStorage.getItem('undertow.flowTuning') ?? 'null')
+              const novelty = JSON.parse(localStorage.getItem('undertow.flowOptions') ?? '{}')?.novelty
+              if (tuning) void window.undertow.flowTune(tuning, false, savedFlowMode()).catch(() => undefined)
+              if (Number.isFinite(novelty)) void window.undertow.flowNovelty(novelty).catch(() => undefined)
+            } catch { /* Keep the saved session settings. */ }
+            adaptFlow()
+            return
+          }
+        }
         void window.undertow.addHistory(t).catch(() => undefined)
         if (manual) void window.undertow.flowSignal('replay', t).catch(() => undefined)
         if (flowRef.current) {
-          lastListenRef.current = { track: t, duration: t.durationSec ?? 0, epoch: flowEpochRef.current }
           void window.undertow.flowPlayed(t).then(adaptFlow).catch(() => undefined)
         }
         setLib((prev) =>
@@ -845,6 +884,10 @@ export default function App() {
         )
       },
       onTrackChange: (t) => {
+        if (flowRef.current && t && lastListenRef.current?.track.id !== t.id) {
+          setResolving(true)
+          return
+        }
         positionRef.current = 0
         setTrack(t)
         // полоска не должна показывать позицию прошлого трека, пока грузится новый
@@ -857,7 +900,10 @@ export default function App() {
         const saved = persistQueue(queue, index, shuffled)
         // F1-5: правки очереди (удаление/перестановка/очистка/дозаправка) сразу
         // уходят в сессию Течения, чтобы main знал фактическую очередь.
-        if (flowRef.current) void window.undertow.flowQueue(saved.tracks, saved.index).catch(() => undefined)
+        if (flowRef.current) {
+          void window.undertow.flowQueue(saved.tracks, saved.index).catch(() => undefined)
+          checkpoint.current()
+        }
         refillRadio(queue.length, index)
         refillFlow(queue.length, index)
       },
@@ -901,7 +947,7 @@ export default function App() {
     if (__DEV__) {
       ;(window as unknown as { __engine?: AudioEngine }).__engine = engine
     }
-    const disconnectMemory = memory.connect(engine)
+    const disconnectMemory = memory.connect(engine, () => checkpoint.current())
     return () => {
       disconnectMemory()
       if (__DEV__) {
@@ -921,12 +967,21 @@ export default function App() {
         const saved = await window.undertow.queueGet()
         const engine = engineRef.current
         if (!alive || !engine || !saved?.tracks.length || playGen.current || engine.getQueue().length) return
-        const track = saved.tracks[saved.index]
-        // очередь помним, но позицию — нет: после запуска трек всегда с начала
-        engine.restore(saved.tracks, saved.index, saved.shuffled)
-        setProgress(0, track?.durationSec ?? 0, 0, track?.id ?? null)
+        const flow = saved.flow ? await window.undertow.flowResume().catch(()=>null) : null
+        if (!alive || playGen.current || engine.getQueue().length) return
+        const queue = flow?.queue.length ? flow.queue : saved.tracks
+        const index = flow?.queue.length ? flow.index : saved.index
+        const track = queue[index]
+        if (flow) {
+          flowRef.current = true
+          pendingReturn.current = flow.point
+          setFlowActive(true)
+          setCanReturn(true)
+        }
+        void engine.restore(queue,index,saved.shuffled,false,flow?.point)
+        setProgress(flow?.point?.position ?? 0, track?.durationSec ?? 0, 0, track?.id ?? null)
         setTrack(track ?? null)
-        setQueueState({ queue: saved.tracks, index: saved.index, shuffled: saved.shuffled })
+        setQueueState({ queue, index, shuffled: saved.shuffled })
         setSnap({
           playing: false,
           time: 0,
@@ -1096,7 +1151,8 @@ export default function App() {
   const [flowActive, setFlowActive] = useState(false)
   /** Почему поток закончился: «всё кончилось» и «сеть подвела» — разные сообщения. */
   const [flowEnded, setFlowEnded] = useState<'exhausted' | 'error' | null>(null)
-  const [flowRoute, setFlowRoute] = useState<FlowRoute | null>(null)
+  const [routeEntry, setFlowRoute] = useState<{id:string;route:FlowRoute | null} | null>(null)
+  const flowRoute = routeEntry?.id === track?.id ? routeEntry?.route ?? null : null
   const [flowSaving, setFlowSaving] = useState(false)
   const [releases, setReleases] = useState<{
     loading: boolean
@@ -1107,22 +1163,6 @@ export default function App() {
   const [flowLoading, setFlowLoading] = useState(false)
 
   // Спринт 2: пока Течение играет, заранее резолвим следующие 2–3 трека.
-  useEffect(() => {
-    if (!flowActive) return
-    const timers: number[] = []
-    const upcoming = queueState.queue.slice(queueState.index + 1, queueState.index + 4)
-    upcoming.forEach((t, i) => {
-      const timer = window.setTimeout(() => {
-        void window.undertow.prewarm(t).catch(() => undefined)
-      }, 1200 * (i + 1))
-      timers.push(timer)
-    })
-    return () => {
-      for (const timer of timers) window.clearTimeout(timer)
-    }
-  }, [flowActive, queueState.queue, queueState.index])
-
-
   const stopFlowRetry = useCallback(() => {
     if (flowRetryTimer.current !== null) {
       window.clearTimeout(flowRetryTimer.current)
@@ -1145,8 +1185,6 @@ export default function App() {
         const attempt = flowRetryCount.current + 1
         if (attempt > 3) {
           flowRetryCount.current = 0
-          flowRef.current = false
-          setFlowActive(false)
           setFlowEnded('error')
           return
         }
@@ -1181,8 +1219,6 @@ export default function App() {
           }
           // действительно кончились кандидаты
           flowRetryCount.current = 0
-          flowRef.current = false
-          setFlowActive(false)
           setFlowEnded('exhausted')
         })
         .catch(() => {
@@ -1201,8 +1237,13 @@ export default function App() {
    */
   const playGen = useRef(0)
 
-  /** Запуск трека без вопросов: используется самим Течением и после подтверждения. */
+  const cancelStart = useCallback(() => {
+    startSeqRef.current++
+    setFlowLoading(false)
+    void window.undertow.flowCancelStart().catch(()=>undefined)
+  }, [])
   const playTrackNow = useCallback((t: Track, list: Track[], radio?: RadioSeed, inFlow = false, collection = false, exact = false) => {
+    if (!inFlow) { cancelStart(); setFlowEnded(null) }
     playGen.current += 1
     radioBusy.current = false
     flowBusy.current = false
@@ -1210,49 +1251,40 @@ export default function App() {
     cancelPrewarm()
     const playable = list.filter((x) => x.playable)
     const at = playable.findIndex((x) => x.id === t.id)
-    setTrack(t)
+    if (!inFlow) setTrack(t)
+    else if (!flowRef.current) setTrack(null)
     setQuality(null)
     setResolving(true)
+    if (flowRef.current) {
+      if (!inFlow) {
+        const interrupted = lastListenRef.current?.track ?? engineRef.current?.queueTrack()
+        if (interrupted) setPausedFlow({ track: interrupted, position: engineRef.current?.position() ?? 0 })
+        checkpoint.current()
+      }
+      lastListenRef.current = null
+    }
+    pendingReturn.current = undefined
     engineRef.current?.finishListening()
+    engineRef.current?.flowQueue(inFlow)
     flowEpochRef.current += 1
     radioRef.current = radio ?? null
     flowRef.current = inFlow
     setFlowActive(inFlow)
     void engineRef.current?.setQueue(playable, at >= 0 ? at : 0, at >= 0 && !inFlow && !collection, exact)
-  }, [cancelPrewarm, stopFlowRetry])
+  }, [cancelPrewarm, stopFlowRetry, cancelStart])
 
-  /**
-   * F1-5: ручной выбор трека из библиотеки, поиска, плейлиста или радио.
-   * Если играет Течение, сначала спрашиваем «Остановить Течение?» — раньше
-   * поток выключался молча. Запуск самого потока идёт через `playTrackNow`.
-   */
+
   const playTrack = useCallback(
     (t: Track, list: Track[], source?: RadioSeed | 'collection', exact = false) => {
       const radio = source === 'collection' ? undefined : source
       const collection = source !== undefined
-      if (flowRef.current) {
-        setFlowStopAsk({ track: t, list, radio, collection, exact })
-        return
-      }
+
       playTrackNow(t, list, radio, false, collection, exact)
     },
     [playTrackNow]
   )
 
-  /** «Остановить»: гасим поток и играем выбранный трек. */
-  const confirmFlowStop = useCallback(() => {
-    const pending = flowStopAsk
-    if (!pending) return
-    setFlowStopAsk(null)
-    flowRef.current = false
-    setFlowActive(false)
-    setFlowEnded(null)
-    setFlowRoute(null)
-    playTrackNow(pending.track, pending.list, pending.radio, false, pending.collection, pending.exact)
-  }, [flowStopAsk, playTrackNow])
 
-  /** «Отмена»: ничего не меняем — поток продолжает играть. */
-  const cancelFlowStop = useCallback(() => setFlowStopAsk(null), [])
 
   /**
    * Открыть страницу по вставленной ссылке.
@@ -1269,21 +1301,6 @@ export default function App() {
     },
     [openResolvedPage, playTrack]
   )
-
-  /** Переход к треку внутри уже запущенного «Течения», без его выключения. */
-  const playFlowTrack = useCallback((t: Track, list: Track[]) => {
-    playGen.current += 1
-    cancelPrewarm()
-    const playable = list.filter((x) => x.playable)
-    const at = playable.findIndex((x) => x.id === t.id)
-    setTrack(t)
-    setQuality(null)
-    setResolving(true)
-    radioRef.current = null
-    flowRef.current = true
-    setFlowActive(true)
-    void engineRef.current?.setQueue(playable, at >= 0 ? at : 0, at >= 0)
-  }, [cancelPrewarm])
 
   const playSavedAlbum = useCallback(
     (album: SavedAlbum) => {
@@ -1351,6 +1368,8 @@ export default function App() {
 
   const startFlow = useCallback(async (options?: FlowOptions): Promise<boolean> => {
     const gen = playGen.current
+    radioRequest.current++
+    setRadioLoading(false)
     const seq = ++startSeqRef.current
     stopFlowRetry()
     setFlowLoading(true)
@@ -1366,7 +1385,7 @@ export default function App() {
       if (mode) merged.mode = mode
     }
     try {
-      if (lastListenRef.current && engineRef.current) finishFlowListen(engineRef.current.listenedSeconds())
+
       const flow = await window.undertow.flowStart(merged)
       // пока собирали поток, пользователь мог запустить другое — это не ошибка
       if (seq !== startSeqRef.current || gen !== playGen.current) return false
@@ -1374,51 +1393,65 @@ export default function App() {
       // это запуск Течения, а не ручной выбор: диалог «Остановить?» не нужен
       playTrackNow(flow.tracks[0], flow.tracks, undefined, true)
       setFlowEnded(null)
-      toast(`${flow.title}: ${flow.tracks.length} треков, дальше подмешается само`)
+      setCanReturn(true)
       return true
-    } catch (e) {
+    } catch {
       if (seq !== startSeqRef.current || gen !== playGen.current) return false
-      toast(e instanceof Error ? e.message : String(e), 'error')
+      setFlowEnded('error')
+      toast('Не удалось загрузить музыку', 'error')
       return false
     } finally {
       if (seq === startSeqRef.current) setFlowLoading(false)
     }
-  }, [finishFlowListen, playTrackNow, stopFlowRetry, toast])
+  }, [playTrackNow, stopFlowRetry, toast])
 
   const resumeFlow = useCallback(async () => {
+    if (flowRef.current) {
+      if (flowEnded) {
+        const engine = engineRef.current
+        if (engine) refillFlow(engine.getQueue().length,engine.getIndex())
+      } else void engineRef.current?.toggle()
+      return
+    }
+    if (!canReturn) {
+      const generation = playGen.current
+      const available = await window.undertow.flowLast().catch(()=>null)
+      if (generation !== playGen.current) return
+      if (!available?.available) { await startFlow(); return }
+      setCanReturn(true)
+    }
     const gen = playGen.current
+    radioRequest.current++
+    setRadioLoading(false)
     const seq = ++startSeqRef.current
-    stopFlowRetry()
+    const valid = () => seq === startSeqRef.current && gen === playGen.current
     setFlowLoading(true)
     setFlowEnded(null)
     try {
-      if (lastListenRef.current && engineRef.current) finishFlowListen(engineRef.current.listenedSeconds())
       const flow = await window.undertow.flowResume()
-      if (seq !== startSeqRef.current || gen !== playGen.current) return
-      playGen.current++
-      flowEpochRef.current += 1
-      flowBusy.current = false
-      radioRef.current = null
-      radioBusy.current = false
-      flowRef.current = true
-      setFlowActive(true)
-      const engine = engineRef.current
-      if (flow.queue.length && engine) {
-        // «Продолжить» — это реальный запуск звука: restore(..., true) чистит
-        // старые слоты и сразу включает текущий трек потока. Раньше здесь был
-        // restore без автозапуска: панель показывала трек потока, а играл
-        // предыдущий трек из библиотеки.
-        await engine.restore(flow.queue, flow.index, false, true)
-      } else if (flow.tracks.length) {
-        playTrackNow(flow.tracks[0], flow.tracks, undefined, true)
-      }
-      toast(`Продолжаю прошлое течение: треков ${flow.info.stats.tracks || flow.tracks.length}`)
-    } catch (e) {
-      if (seq === startSeqRef.current) toast(e instanceof Error ? e.message : String(e), 'error')
+      if (!valid()) return
+      const queue = flow.queue.length ? flow.queue : flow.tracks
+      if (!queue.length) { await startFlow(); return }
+      const ok = await engineRef.current?.continueFlow(queue, flow.queue.length ? flow.index : 0,
+        flow.point?.position ?? 0, flow.point?.added ?? [], valid, () => {
+          stopFlowRetry()
+          playGen.current++
+          flowEpochRef.current++
+          flowBusy.current = false
+          radioRef.current = null
+          radioBusy.current = false
+          pendingReturn.current = flow.point
+          setTrack(null)
+          flowRef.current = true
+          setFlowActive(true)
+        })
+      if (!ok && valid()) throw new Error()
+    } catch {
+      if (valid()) { setFlowEnded('error'); toast('Не удалось загрузить музыку', 'error') }
     } finally {
       if (seq === startSeqRef.current) setFlowLoading(false)
     }
-  }, [finishFlowListen, playTrackNow, stopFlowRetry, toast])
+  }, [canReturn, startFlow, stopFlowRetry, toast, flowEnded, refillFlow])
 
   const startFlowFrom = useCallback(
     (tracks: Track[], title: string) => {
@@ -1480,10 +1513,7 @@ export default function App() {
   const saveFlow = useCallback(async () => {
     setFlowSaving(true)
     try {
-      // F1-5: сохраняем фактическую очередь сессии, а не весь stream: поток
-      // держит в очереди ближайшие треки, остальное — история для refill.
-      const actual = queueState.queue
-      const tracks = actual.length ? actual : await window.undertow.flowTracks()
+      const tracks = await window.undertow.flowTracks()
       if (!tracks.length) throw new Error('В потоке пока нет треков')
       const date = fmtDayShort(Date.now())
       const playlist = await window.undertow.playlistCreate(`Течение · ${date}`)
@@ -1494,7 +1524,7 @@ export default function App() {
     } finally {
       setFlowSaving(false)
     }
-  }, [queueState.queue, toast])
+  }, [toast])
 
   const flowFeedback = useCallback(
     async (
@@ -1506,7 +1536,7 @@ export default function App() {
         const epoch = flowEpochRef.current
         const gen = playGen.current
         const playedSeconds = (action === 'less' || action === 'skipArtist') && lastListenRef.current?.track.id === t.id
-          ? engineRef.current?.listenedSeconds() ?? 0 : 0
+          ? lastListenRef.current.offset + (engineRef.current?.listenedSeconds() ?? 0) : 0
         const res = await window.undertow.flowFeedback(action, t, playedSeconds, opts?.reason)
         if (!flowRef.current || gen !== playGen.current || epoch !== flowEpochRef.current) return
         if (action === 'more') {
@@ -1550,9 +1580,9 @@ export default function App() {
     }
     let alive = true
     void window.undertow
-      .flowRoute(track.id)
+      .flowRoute(engineRef.current?.queueTrack()?.id ?? track.id)
       .then((route) => {
-        if (alive) setFlowRoute(route)
+        if (alive) setFlowRoute({id:track.id,route})
       })
       .catch(() => undefined)
     return () => {
@@ -1611,29 +1641,22 @@ export default function App() {
     const engine = engineRef.current
     const selected = engine?.getQueue()[at]
     if (!engine || !selected) return
+    cancelStart()
+    playGen.current++
     void engine.playAt(at)
-  }, [])
+  }, [cancelStart])
 
   const riverPlay = useCallback(
     (item: FlowTimelineItem) => {
-      const at = queueState.queue.findIndex((t) => t.id === item.track.id)
-      if (at >= 0) {
-        playQueueItem(at)
-        return
-      }
-      // если поток уже не активен, «играть из реки» — обычный запуск трека,
-      // а не тихое включение бейджа Течения без сессии в main
-      if (!flowRef.current) {
-        playTrackNow(item.track, [item.track, ...queueState.queue])
-        return
-      }
-      playFlowTrack(item.track, [...queueState.queue, item.track])
+      if (!flowRef.current) { playTrack(item.track,[item.track]); return }
+      const engine = engineRef.current
+      if (engine?.addToQueue(item.track,'next')) playQueueItem(engine.getIndex()+1)
     },
-    [queueState.queue, playFlowTrack, playTrackNow, playQueueItem]
+    [playTrack,playQueueItem]
   )
 
   const riverQueue = useCallback((item: FlowTimelineItem) => {
-    engineRef.current?.appendQueue([item.track])
+    engineRef.current?.addToQueue(item.track)
   }, [])
 
   const loadMap = useCallback(async (): Promise<void> => {
@@ -1693,6 +1716,7 @@ export default function App() {
   const startSimilar = useCallback(
     async (t: Track) => {
       const gen = playGen.current
+      cancelStart()
       const request = ++radioRequest.current
       setRadioLoading(true)
       try {
@@ -1713,6 +1737,7 @@ export default function App() {
   const startRadio = useCallback(
     async (ref: { id?: string; name: string }) => {
       const gen = playGen.current
+      cancelStart()
       const request = ++radioRequest.current
       setRadioLoading(true)
       try {
@@ -1736,10 +1761,21 @@ export default function App() {
     void engineRef.current?.toggle()
   }, [])
 
+  useEffect(()=>{
+    const retry = () => {
+      const engine = engineRef.current
+      if (flowRef.current && engine) refillFlow(engine.getQueue().length,engine.getIndex())
+    }
+    window.addEventListener('online',retry)
+    return ()=>window.removeEventListener('online',retry)
+  },[refillFlow])
+
   const go = useCallback((delta: number) => {
+    cancelStart()
+    playGen.current++
     if (delta > 0) void engineRef.current?.next(flowRef.current)
     else void engineRef.current?.prev()
-  }, [])
+  }, [cancelStart])
 
   useEffect(
     () =>
@@ -2029,9 +2065,9 @@ export default function App() {
   /** Единственная реализация очистки очереди: панель и театр используют её же. */
   const clearQueue = useCallback(() => {
     playGen.current++
-    startSeqRef.current++
+    cancelStart()
     radioRequest.current++
-    setFlowStopAsk(null)
+
     setRadioLoading(false)
     setFlowLoading(false)
     stopFlowRetry()
@@ -2140,6 +2176,18 @@ export default function App() {
     })
     return ()=>cancelAnimationFrame(id)
   },[view,browse])
+  const flowTrack = flowActive ? track : pausedFlow?.track
+  const flowHistory = <FlowHistory current={track?.id} added={flowActive ? engineRef.current?.additions() ?? [] : []}
+    liked={likedIds} onLike={toggleLike} saving={flowSaving} onSave={()=>void saveFlow()}
+    onRemove={t=>{
+      const engine = engineRef.current
+      if (engine) engine.removeFromQueue(engine.getQueue().findIndex((q,i)=>i>engine.getIndex() && q.id===t.id))
+    }}
+    onPlay={t=>{
+      if (!flowActive) { playTrack(t,[t]); return }
+      const engine = engineRef.current
+      if (engine?.addToQueue(t,'next')) playQueueItem(engine.getIndex()+1)
+    }}/>
   const baseView=view==='search'?previousView.current:view
   const scene = queueOpen || browse ? 'catalog' : view === 'library' ? libView : view
   return (
@@ -2159,7 +2207,6 @@ export default function App() {
           onChange={(v) => {
             closeBrowse()
             setSettingsFocus(null)
-            setConfigureFlow(false)
             setQueueOpen(false)
             setLyricsOpen(false)
             setVersions(null)
@@ -2253,14 +2300,10 @@ export default function App() {
               onSimilar={similarProp}
               onOpenArtist={openArtist}
               onOpenAlbum={openAlbum}
-              flowActive={flowActive}
               onSearch={()=>{previousView.current='home';setView('search')}}
-              onConfigure={() => { setConfigureFlow(true); setView('flow') }}
-              onStartFlow={() => {
-                setConfigureFlow(false)
+              onOpenFlow={() => {
                 setSettingsFocus(null)
                 setView('flow')
-                if (!flowActive) void startFlow({})
               }}
             />
           )}
@@ -2276,9 +2319,9 @@ export default function App() {
           )}
 
           {baseView === 'flow' && (
-            <FlowView actual={track} initialSetup={configureFlow} onSetupShown={()=>setConfigureFlow(false)}
-              queue={queueState.queue}
-              index={queueState.index}
+            <FlowView actual={flowTrack} pausedAt={flowActive ? undefined : pausedFlow?.position}
+              history={flowHistory} pending={flowActive && resolving} route={flowActive ? flowRoute : null}
+              liked={!!flowTrack && likedIds.has(flowTrack.id)} onLike={()=>flowTrack && toggleLike(flowTrack)} onNext={()=>go(1)}
               playing={snap.playing}
               active={flowActive}
               loading={flowLoading}
@@ -2286,14 +2329,10 @@ export default function App() {
               onStart={(options) => startFlow(options)}
               onStartGenre={startFlowFromGenre}
               onResume={() => void resumeFlow()}
-              onPlayFlow={playFlowTrack}
               onToggle={toggle}
               onArtistRadio={(name) => void startRadio({ name })}
               onFeedback={flowFeedback}
-              onSave={() => void saveFlow()}
-              saving={flowSaving}
               onToast={toast}
-              onHover={hoverPrewarm}
             />
           )}
 
@@ -2349,6 +2388,7 @@ export default function App() {
               state={state}
               onState={(next) => {
                 setState(next)
+                if (!next.yandex.active && flowRef.current) engineRef.current?.dropYandexSuggestions()
                 void loadHome()
               }}
               onToast={toast}
@@ -2510,6 +2550,7 @@ export default function App() {
         onVolume={setVolume}
         onOpenArtist={openArtist}
         onOpenAlbum={openAlbum}
+        flowActive={flowActive} onReturn={!flowActive && canReturn && (view !== 'flow' || browse || !flowTrack) ? ()=>void resumeFlow() : undefined}
         queueCount={queueState.queue.length}
         queueOpen={queueOpen}
         shuffled={queueState.shuffled}
@@ -2594,7 +2635,8 @@ export default function App() {
           onPickVersion={pickVersion}
           onAddVersion={addVersion}
           onRestoreOriginal={() => void restoreOriginal()}
-          queue={queueState.queue}
+          historyPanel={flowActive ? flowHistory : undefined}
+          queue={flowActive ? [] : queueState.queue}
           queueIndex={queueState.index}
           queueShuffled={queueState.shuffled}
           flowIds={flowIds}
@@ -2638,7 +2680,7 @@ export default function App() {
           onFlow={() => startFlowFromTrack(track)}
           radioLoading={radioLoading}
           onAddToPlaylist={() => setPickerTrack(track)}
-          escBlocked={Boolean(songCardTrack) || Boolean(pickerTrack) || palette !== null || closeAsk || flowStopAsk !== null}
+          escBlocked={Boolean(songCardTrack) || Boolean(pickerTrack) || palette !== null || closeAsk}
           onClose={() => {
             setTheaterOpen(false)
             setVersions(null)
@@ -2662,7 +2704,8 @@ export default function App() {
 
       {queueOpen && !theaterOpen && (
         <QueuePanel actual={track}
-          queue={queueState.queue}
+          historyPanel={flowActive ? flowHistory : undefined}
+          queue={flowActive ? [] : queueState.queue}
           index={queueState.index}
           shuffled={queueState.shuffled}
           repeat={repeat}
@@ -2695,7 +2738,8 @@ export default function App() {
           volume={volume}
           source={source}
           quality={quality}
-          queue={queueState.queue}
+          historyPanel={flowActive ? flowHistory : undefined}
+          queue={flowActive ? [] : queueState.queue}
           queueIndex={queueState.index}
           shuffled={queueState.shuffled}
           repeat={repeat}
@@ -2737,16 +2781,6 @@ export default function App() {
         </Suspense>
       )}
 
-      {flowStopAsk ? (
-        <ConfirmDialog
-          title="Остановить Течение?"
-          text={`Сейчас играет Течение. «${flowStopAsk.track.title}» включится вручную, а поток остановится. Вкусы и настройки сохранятся — вернуться можно кнопкой «Запустить течение».`}
-          confirmLabel="Остановить"
-          cancelLabel="Отмена"
-          onConfirm={confirmFlowStop}
-          onCancel={cancelFlowStop}
-        />
-      ) : null}
 
       {closeAsk ? (
         <CloseDialog

@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import electron from 'electron'
 import { build } from 'vite'
 
+const flowOnly = process.argv.includes('--flow')
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
 // Отдельный каталог для «Бездны».
 // Путь можно переопределить через UNDERTOW_QA_OUT / UNDERTOW_QA_REPORT (или QA_OUT_DIR / QA_REPORT_FILE).
@@ -21,7 +22,7 @@ try {
     configFile: false,
     publicDir: false,
     base: './',
-    define: { __DEV__: 'false', __APP_VERSION__: JSON.stringify(pkg.version) },
+    define: { __FLOW_ONLY__: String(flowOnly), __DEV__: 'false', __APP_VERSION__: JSON.stringify(pkg.version) },
     logLevel: 'error',
     build: {
       outDir: dir,
@@ -47,6 +48,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 app.setPath('userData', path.resolve('profile'))
 app.commandLine.appendSwitch('mute-audio')
+app.commandLine.appendSwitch('autoplay-policy','no-user-gesture-required')
 const reportChunks = []
 let exitTimer = null
 app.whenReady().then(async () => {
@@ -115,7 +117,7 @@ app.whenReady().then(async () => {
     child.once('close', (c) => res(c ?? 1))
   })
   if (process.exitCode) console.error(err.slice(-1200))
-  if (!process.exitCode) {
+  if (!process.exitCode && !flowOnly) {
     const required = [
       ...['depth','aurora','vinyl','minimal','cinema'].map(id=>'mode-'+id+'.png'),
       ...['library-sort','library-import','theater-lyrics','theater-versions','settings-eq','queue','lyrics','versions','picker','more','album','library','settings','search','releases','playlists','playlist','river','map','saved','history'].map(id=>id+'-1000x660.png'),

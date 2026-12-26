@@ -1696,3 +1696,33 @@ export async function musicAlbum(idOrRef: string): Promise<YmAlbumDetails> {
   albumCache.set(key, value)
   return value
 }
+
+const sectionCache = new Map<string, { at: number; tracks: Track[] }>()
+
+export function relatedTracksFromPage(page: unknown, videoId: string): Track[] {
+  const sections = (page as ParserItem | null)?.contents
+  if (!Array.isArray(sections)) return []
+  const tracks: Track[] = []
+  for (const section of sections) {
+    const rows = section?.contents
+    if (!Array.isArray(rows)) continue
+    for (const row of rows) {
+      if (!row || (row.item_type && !PLAYABLE.has(row.item_type))) continue
+      const track = musicTrack(row)
+      if (track?.playable && track.id !== 'yt:' + videoId && /^yt:[\w-]{11}$/.test(track.id))
+        tracks.push({ ...track, catalog: true })
+    }
+  }
+  return dedupe(tracks).slice(0, 30)
+}
+
+export async function relatedSections(videoId: string): Promise<Track[]> {
+  if (!/^[\w-]{11}$/.test(videoId)) return []
+  const hit = sectionCache.get(videoId)
+  if (hit && Date.now() - hit.at < 3600000) return hit.tracks
+  const page = await (await client()).music.getRelated(videoId)
+  const result = relatedTracksFromPage(page, videoId)
+  if (sectionCache.size >= 64) sectionCache.delete(sectionCache.keys().next().value!)
+  sectionCache.set(videoId, { at: Date.now(), tracks: result })
+  return result
+}

@@ -29,6 +29,7 @@ import * as recPrefs from '../recPrefs'
 import * as radio from '../radio'
 import * as browse from '../browse'
 import * as flow from '../flow'
+import { configureFlowAccess, clearFlowSourcesCache } from '../flow-sources'
 import * as playlists from '../playlists'
 import * as yandexMatch from '../yandexMatch'
 import * as youtubeImport from '../youtubeImport'
@@ -207,6 +208,7 @@ export async function saveYandexToken(token: string): Promise<ProviderState> {
   if (!setYandexToken(trimmed)) {
     throw new Error('Не удалось сохранить токен Яндекса. Проверьте доступ к профилю и хранилищу Windows.')
   }
+  clearFlowSourcesCache()
   yandexTokenCache = trimmed
   yandexValid = true
   yandexLogin = account.login
@@ -225,6 +227,7 @@ export async function clearYandexToken(): Promise<ProviderState> {
   yandex.dropStreamCache()
   yandex.resetLossless()
   yandexTokenCache = null
+  clearFlowSourcesCache()
   yandexValid = false
   yandexPlus = false
   yandexLogin = null
@@ -317,11 +320,15 @@ export async function likeTrack(track: Track, liked: boolean): Promise<LikeResul
 
 /* -------------------------------- течение -------------------------------- */
 
+configureFlowAccess(() => yandexReady() ? yandexToken() : null)
+export const cancelFlowStart = flow.cancelStart
+
 export async function flowStart(options?: flow.FlowOptions): Promise<{
   title: string
   seeds: flow.FlowSeed[]
   tracks: Track[]
 }> {
+  refreshEvidence()
   const result = await flow.start(options)
   // запоминаем только после удачного запуска, чтобы ошибка не сбивала выбор
   return result
@@ -382,13 +389,13 @@ export function flowReport(days = 7): FlowReport {
   return flow.weeklyReport(days)
 }
 
-export function flowResume(): {
-  tracks: Track[]
-  info: flow.FlowInfo
-  queue: Track[]
-  index: number
-} {
-  return flow.resume()
+export const flowPoint = flow.setPoint
+function refreshEvidence() {
+  try { flow.setEvidence(getMemory().flowEvidence()) } catch { flow.setEvidence([]) }
+}
+export function flowResume() {
+  refreshEvidence()
+  return flow.resume(true)
 }
 
 export function flowQueue(queue: Track[], index: number): void {

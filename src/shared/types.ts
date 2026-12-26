@@ -445,6 +445,7 @@ export interface FlowRoute {
 }
 
 export type FlowAnchorRole =
+  | 'forgotten'
   | 'core'
   | 'recent'
   | 'session'
@@ -535,6 +536,7 @@ export interface MusicMap {
 }
 
 export interface LastFlowInfo {
+  paused?: { track: Track; position: number }
   available: boolean
   tracks: number
   savedAt: number
@@ -687,7 +689,16 @@ export interface MemoryArtistInsight extends MemoryArtistStat {
   timeline: { month: string; plays: number; seconds: number }[]
 }
 
+export interface FlowPoint {
+  id: string
+  position: number
+  listened: number
+  sessionId: string
+  added: string[]
+}
+
 export interface MemoryPlayStart {
+  resume?: boolean
   sessionId: string
   track: Track
   startedAt?: number
@@ -773,8 +784,8 @@ export interface UndertowApi {
   onDownloadsState(cb: (state: DownloadsSnapshot) => void): () => void
   onOfflineProgress(cb: (progress: OfflineProgress) => void): () => void
   /** main отдаёт SavedQueue: поля `time` нет, есть `savedAt` (MC-22). */
-  queueGet(): Promise<{ tracks: Track[]; index: number; shuffled: boolean; savedAt: number } | null>
-  queueSave(state: { tracks: Track[]; index: number; shuffled: boolean }): Promise<void>
+  queueGet(): Promise<{ flow?: boolean; tracks: Track[]; index: number; shuffled: boolean; savedAt: number } | null>
+  queueSave(state: { flow?: boolean; tracks: Track[]; index: number; shuffled: boolean }): Promise<void>
   queueClear(): Promise<void>
   flowStart(options?: FlowOptions): Promise<{
     title: string
@@ -810,10 +821,12 @@ export interface UndertowApi {
     reason?: FlowSkipReason
   ): Promise<{ tracks: Track[] }>
   flowListen(action: 'completed' | 'skipped' | 'partial', track: Track, playedSeconds: number): Promise<void>
+  flowCancelStart(): Promise<void>
   flowLast(): Promise<LastFlowInfo>
   /** F2-2: локальный отчёт о потоке за последние N дней. */
   flowReport(days?: number): Promise<FlowReport>
-  flowResume(): Promise<{ tracks: Track[]; info: FlowInfo; queue: Track[]; index: number }>
+  flowPoint(point: FlowPoint): Promise<void>
+  flowResume(): Promise<{ point?: FlowPoint; tracks: Track[]; info: FlowInfo; queue: Track[]; index: number }>
   flowQueue(queue: Track[], index: number): Promise<void>
   flowAnchor(action: 'pin' | 'replace' | 'remove', id: string): Promise<FlowInfo>
   flowNovelty(value: number): Promise<FlowInfo>

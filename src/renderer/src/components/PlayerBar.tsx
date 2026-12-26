@@ -34,6 +34,8 @@ import {
 } from './Icons'
 
 interface Props {
+  flowActive?: boolean
+  onReturn?: () => void
   track: Track | null
   playing: boolean
   resolving: boolean
@@ -309,6 +311,7 @@ export default function PlayerBar(p: Props) {
             onClick={()=>window.dispatchEvent(new CustomEvent('undertow:open-song-card',{detail:p.track}))}>{p.track.title}</button>
           <div className="now-artist" title={p.track.artist}><ArtistLine track={p.track} onOpenArtist={p.onOpenArtist}/></div>
         </div>
+        {p.onReturn && <button className="water-return" onClick={p.onReturn}>К течению</button>}
         <div className="now-actions">
           <button
             className={`tbtn ui-action ui-action--icon like-tbtn${p.liked ? ' on' : ''}`}
@@ -327,7 +330,7 @@ export default function PlayerBar(p: Props) {
           <button
             className={`tbtn ui-action ui-action--icon edge${p.shuffled ? ' on' : ''}`}
             onClick={() => p.onShuffle(!p.shuffled)}
-            disabled={p.queueCount < 2}
+            disabled={p.flowActive || p.queueCount < 2}
             title={p.shuffled ? 'Перемешивание включено' : 'Перемешать очередь'}
             aria-pressed={p.shuffled}
           >
@@ -372,7 +375,7 @@ export default function PlayerBar(p: Props) {
           <Slider knob className="bar vol-bar" label="Громкость" value={p.volume} onChange={p.onVolume}/>
         </div>
         <div className="player-tools">
-          <button className="tool-btn queue-btn" title={`Очередь · ${p.queueCount}`} aria-pressed={p.queueOpen} onClick={p.onToggleQueue}><IconQueue/></button>
+          <button className="tool-btn queue-btn" title={p.flowActive ? 'История Течения' : `Очередь · ${p.queueCount}`} aria-pressed={p.queueOpen} onClick={p.onToggleQueue}><IconQueue/></button>
           <button className="tool-btn" title="Театр" onClick={p.onExpand}><IconExpand/></button>
           <button className="tool-btn more-btn" title="Ещё" aria-expanded={more} ref={moreRef} onClick={()=>{p.onClosePanels();setMore(!more)}}>•••</button>
         </div>

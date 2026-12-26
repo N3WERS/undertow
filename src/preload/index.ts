@@ -102,8 +102,10 @@ const api = {
   flowPlayed: (track: unknown) => ipcRenderer.invoke('flow:played', track),
   flowListen: (action: 'completed' | 'skipped' | 'partial', track: unknown, playedSeconds: number) =>
     ipcRenderer.invoke('flow:listen', action, track, playedSeconds),
+  flowCancelStart: () => ipcRenderer.invoke('flow:cancel-start'),
   flowLast: () => ipcRenderer.invoke('flow:last'),
   flowReport: (days?: number) => ipcRenderer.invoke('flow:report', days),
+  flowPoint: (point: unknown) => ipcRenderer.invoke('flow:point', point),
   flowResume: () => ipcRenderer.invoke('flow:resume'),
   flowQueue: (queue: unknown, index: number) => ipcRenderer.invoke('flow:queue', queue, index),
   flowAnchor: (action: 'pin' | 'replace' | 'remove', id: string) =>

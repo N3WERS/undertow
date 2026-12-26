@@ -33,6 +33,9 @@ export interface FlowDiagnostics {
   likes: number
   newLikes: number
   replays: number
+  delayedReturns?: number
+  recentSources?: number
+  recentArtists?: number
   samples: number
   windows: { starts: number; early: number }[]
 }

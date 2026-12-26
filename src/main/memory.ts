@@ -305,6 +305,15 @@ export class MemoryStore {
     `)
   }
 
+  flowEvidence(now = Date.now()) {
+    return this.db.prepare(`SELECT track_id AS id, MAX(started_at) AS last,
+      COUNT(DISTINCT date(started_at / 1000, 'unixepoch','localtime')) AS days,
+      SUM(completed) AS finishes, SUM(listened_sec) AS seconds
+      FROM plays WHERE legacy = 0 AND started_at >= ? AND (listened_sec >= 20 OR completed = 1)
+      GROUP BY track_id ORDER BY last DESC LIMIT 2000`).all(now - 90 * 86400000) as
+        {id:string; last:number; days:number; finishes:number; seconds:number}[]
+  }
+
   close(): void {
     this.db.close()
   }
@@ -453,7 +462,12 @@ export class MemoryStore {
     const startedAt = supplied === null ? Date.now() : Math.round(supplied)
     return this.tx(() => {
       const exists = this.db.prepare('SELECT 1 AS x FROM plays WHERE id = ?').get(sessionId)
-      if (exists) return false
+      if (exists && event.resume) {
+        return Boolean(this.db.prepare(
+          'UPDATE plays SET ended_at = NULL, incomplete = 0 WHERE id = ? AND track_id = ? AND legacy = 0'
+        ).run(sessionId, clean.id).changes)
+      }
+      if (exists || event.resume) return false
       this.touchTrack(clean, startedAt)
       this.db
         .prepare(

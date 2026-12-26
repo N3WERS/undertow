@@ -28,6 +28,7 @@ export interface SavedQueue {
   tracks: Track[]
   index: number
   shuffled: boolean
+  flow?: boolean
   savedAt: number
 }
 
@@ -37,6 +38,7 @@ export interface QueueFile {
   at: number
   index: number
   shuffled: boolean
+  flow?: boolean
   tracks: Track[]
 }
 
@@ -114,6 +116,7 @@ export function parseQueueFile(input: unknown, now = Date.now()): QueueFile | nu
     at,
     index: Math.max(0, Math.min(index, tracks.length - 1)),
     shuffled: Boolean(json.shuffled),
+    ...(json.flow === true ? {flow:true} : {}),
     tracks
   }
 }
@@ -161,7 +164,7 @@ export function flush(): void {
 }
 
 /** Полная замена сохранённой очереди (при изменении состава). */
-export function save(input: { tracks: Track[]; index: number; shuffled: boolean }): void {
+export function save(input: { tracks: Track[]; index: number; shuffled: boolean; flow?: boolean }): void {
   state = parseQueueFile({ ...input, v: FILE_VERSION, at: Date.now() })
   loaded = true
   scheduleSave()
@@ -170,7 +173,7 @@ export function save(input: { tracks: Track[]; index: number; shuffled: boolean 
 export function load(): SavedQueue | null {
   const data = read()
   if (!data || !data.tracks.length) return null
-  return { tracks: data.tracks, index: data.index, shuffled: data.shuffled, savedAt: data.at }
+  return { tracks: data.tracks, index: data.index, shuffled: data.shuffled, savedAt: data.at, ...(data.flow ? {flow:true} : {}) }
 }
 
 /**

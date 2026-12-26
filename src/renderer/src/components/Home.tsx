@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ChartScope, Section, TopChart, Track } from '../../../shared/types'
 import TrackList from './TrackList'
 import { fmtDayLong, fmtTime } from '../format'
-import { IconSettings, IconWave, IconClose, IconPlay, IconSpark } from './Icons'
+import { IconWave, IconClose, IconPlay, IconSpark } from './Icons'
 
 import CoverImage from './CoverImage'
 import { motionIsReduced } from '../lib/motion'
@@ -41,9 +41,7 @@ interface Props {
   onAddToPlaylist?: (track: Track) => void
   onSimilar?: (track: Track) => void
   onSearch: () => void
-  onConfigure: () => void
-  onStartFlow?: () => void
-  flowActive?: boolean
+  onOpenFlow: () => void
 }
 
 /** Из id секции достаём сущность, для которой есть отдельная страница. */
@@ -335,9 +333,8 @@ export default function Home({
   onOpenAlbum,
   onAddToPlaylist,
   onSimilar,
-  onSearch,onConfigure,
-  onStartFlow,
-  flowActive
+  onSearch,
+  onOpenFlow
 }: Props) {
   // раскрытые секции: по умолчанию видно 8 строк, кнопка показывает все
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
@@ -682,10 +679,13 @@ export default function Home({
         <span className="eyebrow"><IconWave width={18} height={18}/> Персональная волна</span>
         <h1>Течение</h1>
         <div className="wave-actions ui-action-row">
-          <button className="home-hero-cta ui-action ui-action--primary" onClick={onStartFlow}>
-            <IconPlay width={17} height={17}/>{flowActive ? 'К течению' : 'Слушать'}
+          <button className="home-hero-cta ui-action ui-action--primary" onClick={onOpenFlow}>
+            Открыть Течение
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 12h16m-7-7 7 7-7 7" />
+            </svg>
           </button>
-          <button className="ui-action ui-action--secondary" onClick={onConfigure}><IconSettings/>Настроить</button>
         </div>
       </section>
       {loading && !sections.length && <div className="home-shelf-grid" aria-label="Загружаю музыку" aria-busy>{Array.from({length:6},(_,i)=><span key={i} className="skeleton" style={{aspectRatio:1}}/>)}</div>}

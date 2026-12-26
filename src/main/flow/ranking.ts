@@ -20,8 +20,8 @@ export function similarity(a?: FlowSound, b?: FlowSound): number {
   if (!a || !b) return 0.5
   const tempo = a.bpm && b.bpm ? Math.min(1, Math.abs(a.bpm - b.bpm) / 60) : 0.5
   const pitch = a.key < 0 || b.key < 0 ? 0.5 : Math.abs(a.key - b.key)
-  return (
-    1 -
+  return 0.5 + Math.min(a.confidence ?? 1,b.confidence ?? 1) * (
+    0.5 -
     (0.25 * Math.abs(a.energy - b.energy) +
       0.15 * Math.abs(a.bass - b.bass) +
       0.15 * Math.abs(a.brightness - b.brightness) +
@@ -126,9 +126,11 @@ export function rank(c: Candidate, p: Policy, model: LocalModel) {
   if (p.streak >= 3 && !c.known && !c.context && !c.direct && !c.preferred) return null
 
   const mood = cfg.mood !== 'any' ? cfg.mood : p.mode === 'calm' || p.mode === 'energetic' ? p.mode : 'any'
-  const energy = sound
+  const reliability = sound?.confidence ?? 1
+  const rawEnergy = sound
     ? 0.55 * sound.energy + 0.25 * sound.rhythm + 0.2 * (sound.bpm ? unit((sound.bpm - 60) / 110) : 0.5)
     : 0.5
+  const energy = 0.5 + (rawEnergy-0.5)*reliability
   const hour = new Date().getHours()
   let moodFit =
     cfg.clock && mood === 'any' ? (energy - 0.5) * (hour < 6 || hour >= 22 ? -8 : hour < 12 ? 4 : 0) : 0
@@ -138,7 +140,7 @@ export function rank(c: Candidate, p: Policy, model: LocalModel) {
   if (mood === 'melancholy')
     moodFit = (0.5 - energy) * 10 + (/sad|lonely|груст|тоска|melanchol/.test(title) ? 6 : 0)
   if (mood === 'atmosphere')
-    moodFit = (0.5 - (sound?.rhythm ?? 0.5)) * 10 + (/ambient|dream|atmospher|chill/.test(title) ? 6 : 0)
+    moodFit = (0.5 - (sound?.rhythm ?? 0.5)) * 10 * reliability + (/ambient|dream|atmospher|chill/.test(title) ? 6 : 0)
   const instrumental = /instrumental|без слов|инструментал|piano solo/.test(title)
   const vocals =
     cfg.vocals === 'any'
@@ -170,8 +172,8 @@ export function rank(c: Candidate, p: Policy, model: LocalModel) {
     c.affinity - 0.5,
     sonic - 0.5,
     energy - 0.5,
-    (sound?.bass ?? 0.5) - 0.5,
-    (sound?.brightness ?? 0.5) - 0.5,
+    ((sound?.bass ?? 0.5) - 0.5)*reliability,
+    ((sound?.brightness ?? 0.5) - 0.5)*reliability,
     Number(variant.test(title)),
     Number(experiment),
     c.previous - 0.5,

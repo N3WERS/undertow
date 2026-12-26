@@ -336,3 +336,23 @@ test('Memory: aggregate sums shared performance history including legacy without
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
   }
 })
+
+test('Flow 3: a resumed play remains one row across restart and manual songs', () => {
+  const {store,dir,file}=tempDb()
+  const t=song('yt:a','A','artist')
+  store.start({sessionId:'a',track:t})
+  store.end({sessionId:'a',listenedSeconds:25})
+  store.start({sessionId:'b',track:song('yt:b','B','other')})
+  store.end({sessionId:'b',listenedSeconds:3})
+  store.close()
+  const db=new MemoryStore(file)
+  try {
+    assert.ok(db.start({sessionId:'a',track:t,resume:true}))
+    db.end({sessionId:'a',listenedSeconds:175})
+    const [row]=db.flowEvidence()
+    assert.equal(row.seconds,175)
+    assert.equal(row.finishes,1)
+    assert.equal(db.flowEvidence().length,1)
+    assert.equal(db.track(t.id)?.plays,1)
+  } finally { db.close(); fs.rmSync(dir,{recursive:true,force:true}) }
+})

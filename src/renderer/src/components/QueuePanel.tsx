@@ -14,6 +14,7 @@ const OVERSCAN = 6
 
 interface Props {
   actual: Track | null
+  historyPanel?: React.ReactNode
   queue: Track[]
   index: number
   shuffled: boolean
@@ -41,7 +42,7 @@ interface Props {
  * бесконечно, и рисовать сотни невидимых строк на каждый тик — дорого.
  */
 export default function QueuePanel({
-  actual, queue,
+  actual, queue, historyPanel,
   index,
   shuffled,
   repeat,
@@ -113,6 +114,10 @@ export default function QueuePanel({
     }
   }, [total, rowH])
 
+  if (historyPanel) return <div className="queue-panel queue-page" ref={panelRef} role="dialog" aria-label="История Течения">
+    <div className="queue-head"><h1>Течение</h1><button className="ui-action" aria-label="Закрыть очередь" onClick={onClose}><IconClose/></button></div>
+    {historyPanel}
+  </div>
   const remaining = Math.max(0, queue.length - index - 1)
   const current = actual ?? queue[index]
 

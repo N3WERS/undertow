@@ -1,11 +1,16 @@
 import type { Track } from './providers/types'
 import { snapshot } from './library'
-import { getYandexToken } from './store'
+import { confirmedImports } from './youtubeImport'
+
 import { localSections } from './recommend'
 import * as playlists from './playlists'
 import * as releases from './releases'
 import * as youtube from './providers/youtube'
 import * as yandex from './providers/yandex'
+
+let activeToken: () => string | null = () => null
+export function configureFlowAccess(read: () => string | null) { activeToken = read }
+export function yandexConnected() { return Boolean(activeToken()) }
 
 /**
  * F1-3: дополнительные источники треков для «Течения».
@@ -116,10 +121,12 @@ async function releasePools(): Promise<FlowSourcePool[]> {
 }
 
 async function yandexPools(anchors: Track[]): Promise<FlowSourcePool[]> {
-  const token = getYandexToken()
+  const token = activeToken()
   if (!token) return []
   const lib = snapshot()
-  const all = [...anchors, ...lib.likes, ...lib.history]
+  const originals = lib.likes.filter(t=>t.id.startsWith('ym:'))
+  const mapped = originals.length ? confirmedImports(anchors,originals) : []
+  const all = [...anchors, ...mapped, ...originals]
   const yandexTracks = dedupe(
     all.filter((t) => t.provider === 'yandex' && t.id.startsWith('ym:')),
     MAX_YANDEX_TRACK_SEEDS
@@ -157,6 +164,7 @@ async function yandexPools(anchors: Track[]): Promise<FlowSourcePool[]> {
     Promise.all(
       artistSeeds.map(async (seed) => {
         const similar = await yandex.similarArtists(token, seed.id, 3).catch(() => [])
+        if (activeToken() !== token) return null
         const lists = await Promise.all(
           similar.slice(0, 2).map((a) =>
             yandex.artistTracks(token, a.id, 12, 0).catch(() => [] as Track[])
@@ -176,6 +184,7 @@ async function yandexPools(anchors: Track[]): Promise<FlowSourcePool[]> {
     )
   ])
 
+  if (activeToken() !== token) return []
   return [...trackPools, ...artistPools].filter((pool): pool is FlowSourcePool => pool !== null)
 }
 
@@ -194,7 +203,7 @@ export async function gatherFlowSources(
   anchorTracks: Track[] = [],
   force = false
 ): Promise<FlowSourcePool[]> {
-  const key = anchorTracks
+  const key = Number(Boolean(activeToken())) + ":" + anchorTracks
     .slice(0, 4)
     .map((t) => t.id)
     .join(',')
@@ -209,7 +218,7 @@ export async function gatherFlowSources(
     ...recommendPools(),
     ...playlistPools(),
     ...fromReleases,
-    ...fromYandex
+    ...(activeToken() ? fromYandex : [])
   ]
   sourceCache = { key, at: Date.now(), pools: clonePools(pools) }
   return clonePools(pools)

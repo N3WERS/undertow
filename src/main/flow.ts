@@ -1,6 +1,8 @@
+import { FLOW_GENRES } from '../shared/types'
 import { settings, type FlowSettings } from '../shared/flowSettings'
 import { diagnostics, record, LocalModel, type ModelData } from './flow/learning'
 import {
+  extraArtists,
   anchorKey as flowAnchorKey,
   planRotation,
   pickAnchorReplacement,
@@ -10,7 +12,7 @@ import {
 } from './flow/anchors'
 import { balance, chapter, duration, newPlan, nextGap, recall, targets, type Group } from './flow/planning'
 import { directions, transition } from './flow/directions'
-import { rank, cooldown, DAY } from './flow/ranking'
+import { rank, similarity, cooldown, DAY } from './flow/ranking'
 import { cachedTagsOf } from './genres'
 import * as soundcloud from './providers/soundcloud'
 import { app } from 'electron'
@@ -18,6 +20,7 @@ import { queueWindow } from '../shared/queueWindow'
 import path from 'node:path'
 import type { Track } from './providers/types'
 import { readJson, writeJson } from './jsonStore'
+import { musicLinks } from './musicMap'
 import { snapshot } from './library'
 import { artistWeights } from './browse'
 import * as youtube from './providers/youtube'
@@ -27,7 +30,7 @@ import { applyModeWeights, FLOW_MODES, normalizeMode } from './flow-context'
 import { cachedArtistsByGenre } from './genres'
 import * as playlists from './playlists'
 import * as savedAlbums from './savedAlbums'
-import { gatherFlowSources, type FlowSourcePool } from './flow-sources'
+import { gatherFlowSources, yandexConnected, type FlowSourcePool } from './flow-sources'
 import {
   flushMetrics,
   recordListen,
@@ -313,6 +316,14 @@ export interface Session {
 }
 
 let session: Session | null = null
+type FlowPoint = import('../shared/types').FlowPoint
+let point: FlowPoint | undefined
+let events: FlowTimelineItem[] | undefined
+export function setPoint(value: FlowPoint) {
+  if (!session || sessionQueue[sessionIndex]?.id !== value.id) return
+  point = value
+  saveSession()
+}
 let sessionQueue: Track[] = []
 let sessionIndex = 0
 /** ????????? ???????: ????? start() ???????? ?????????? ??????? ??????????. */
@@ -431,6 +442,8 @@ function flowStorePath(name: string): string {
 const SESSION_FILE = 'flow-session.json'
 
 export interface PersistedFlow {
+  point?: FlowPoint
+  events?: FlowTimelineItem[]
   v: 1
   at: number
   s: Record<string, unknown>
@@ -616,6 +629,8 @@ function saveSessionNow(): void {
   trimSession(session)
   const data = serializeSession(session)
   const saved = queueWindow(sessionQueue, sessionIndex)
+  data.point = point
+  data.events = events
   data.queue = saved.tracks
   data.index = saved.index
   // F1-9: в файл сессии пишем только то, что нужно для «продолжить», а не всю
@@ -709,9 +724,16 @@ function readSession(): PersistedFlow | null {
   return result.value as PersistedFlow
 }
 
+function pausedTrack(queue: Track[] | undefined, saved?: FlowPoint): LastFlowInfo['paused'] {
+  if (!saved || !Array.isArray(queue)) return
+  const track = queue.find(t => t.id === saved.id)
+  if (track) return { track, position: saved.position }
+}
+
 export function lastFlow(): LastFlowInfo {
   if (session) {
     return {
+      paused: pausedTrack(sessionQueue, point),
       available: session.stream.length > 0,
       tracks: session.stream.length,
       savedAt: Date.now(),
@@ -725,6 +747,7 @@ export function lastFlow(): LastFlowInfo {
   }
   const savedAt = Number(parsed.at) || 0
   return {
+    paused: pausedTrack(parsed.queue, parsed.point),
     available: stream.length > 0,
     tracks: stream.length,
     savedAt,
@@ -732,13 +755,13 @@ export function lastFlow(): LastFlowInfo {
   }
 }
 
-export function resume(): { tracks: Track[]; info: FlowInfo; queue: Track[]; index: number } {
+export function resume(live = false) {
   loadFlowStores()
+  if (live && session) { startGeneration++; return continuation() }
   const parsed = readSession()
-  if (!parsed) throw new Error('Прошлого потока нет — запустите новый.')
-  if (Date.now() - (Number(parsed.at) || 0) > RESUME_MAX_AGE) {
-    throw new Error('Прошлый поток уже старый — запустите новый.')
-  }
+  if (!parsed) throw new Error('Не удалось загрузить музыку')
+  point = parsed.point
+  events = parsed.events
   morePromise = null
   session = restoreSession(parsed.s)
   sessionEpoch += 1
@@ -748,7 +771,30 @@ export function resume(): { tracks: Track[]; info: FlowInfo; queue: Track[]; ind
   lastSkip = null
   sessionQueue = Array.isArray(parsed.queue) ? parsed.queue : []
   sessionIndex = Math.max(0, Math.min(sessionQueue.length - 1, Number(parsed.index) || 0))
-  return { tracks: session.stream, info: info(), queue: sessionQueue, index: sessionIndex }
+  if (Date.now() - parsed.at > RESUME_MAX_AGE) {
+    session.direction.feedback = []
+    session.direction.preferred = ''
+    session.direction.avoid = []
+    session.direction.diagnostics.streak = 0
+    session.direction.plan = newPlan()
+    session.boosted.clear()
+    session.direction.last = []
+    session.direction.plan.rejected = []
+    recentSkips.clear()
+    sessionQueue = sessionQueue.slice(sessionIndex).filter((t,i) => !i || point?.added.includes(t.id))
+    sessionIndex = 0
+  }
+  return continuation()
+}
+
+function continuation() {
+  if (!yandexConnected()) {
+    sessionQueue = sessionQueue.filter((t,i)=> i<=sessionIndex || !t.id.startsWith('ym:') || point?.added.includes(t.id))
+  }
+  const index = point?.id === sessionQueue[sessionIndex]?.id ? sessionIndex :
+    point ? sessionQueue.findIndex(t => t.id === point?.id) : -1
+  return { tracks: session?.stream ?? [], info: info(), queue: sessionQueue,
+    index: index < 0 ? sessionIndex : index, point: index < 0 ? undefined : point }
 }
 
 /**
@@ -759,10 +805,12 @@ export function resume(): { tracks: Track[]; info: FlowInfo; queue: Track[]; ind
  * persisted-сессии: река должна переживать закрытие приложения.
  */
 export function timeline(limit = 60): FlowTimelineItem[] {
-  const max = Math.max(1, Math.min(Math.floor(Number(limit) || 60), 200))
+  const max = Math.max(1, Math.min(Math.floor(Number(limit) || 60), 1000))
+  if (events) return events.slice(-max)
   if (session) return buildTimeline(session.stream, session.playedAt, session.routes, max)
   const parsed = readSession()
   if (!parsed) return []
+  if (Array.isArray(parsed.events)) return parsed.events.slice(-max)
   const rawRoutes = parsed.s.routes
   const routes = new Map<string, FlowRoute>(
     Array.isArray(rawRoutes) ? (rawRoutes as [string, FlowRoute][]) : []
@@ -784,7 +832,7 @@ function buildTimeline(
   routes: Map<string, FlowRoute>,
   limit: number
 ): FlowTimelineItem[] {
-  const items: FlowTimelineItem[] = stream.map((track) => ({
+  const items: FlowTimelineItem[] = stream.filter(t => playedAt[t.id] > 0).map((track) => ({
     track,
     playedAt: Number(playedAt[track.id]) || 0,
     route: routes.get(track.id)
@@ -1347,7 +1395,15 @@ function uniqueAnchors(list: FlowAnchor[]): FlowAnchor[] {
   return out
 }
 
+type Evidence = ReturnType<import('./memory').MemoryStore['flowEvidence']>[number]
+let evidence = new Map<string,Evidence>()
+export function setEvidence(rows: Evidence[]) {
+  evidence = new Map(rows.map(row => [row.id,row]))
+}
+
 function trustedHistory(t: Track): boolean {
+  const play = evidence.get(t.id)
+  if (play && play.days >= 2 && play.finishes && play.seconds >= 60) return true
   if (tasteOf(trackTaste, t.id) < 0) return false
   // Накопленный вкус от автопрослушиваний не делает трек надёжным якорем:
   // только явный выбор (повтор/лайк) или трек, ещё не звучавший в потоке.
@@ -1391,7 +1447,9 @@ function anchorSourceFor(
     likedAt: lib.likedAt ?? {},
     playedAt: lib.playedAt ?? {},
     tagsOf: genreLookup(),
-    allowed: (t) => t.playable !== false && pass(artistOf(t)) && !isArtistTasteBlocked(artistOf(t)),
+    linksOf: musicLinks(),
+    allowed: (t) => t.playable !== false && pass(artistOf(t)) && !isArtistTasteBlocked(artistOf(t)) &&
+      extraArtists(t).every(name=>pass(name) && !isBlocked(name) && !isArtistTasteBlocked(name)),
     trustedHistory,
     manual: opts.manualTracks,
     reactions,
@@ -1491,6 +1549,7 @@ function allowed(s:Session, track:Track, liked:boolean): boolean {
   if (!track.playable || s.used.has(track.id) || s.keys.has(trackKey(track)) || isTasteBlocked(track)) return false
   const name = artistOf(track)
   if (isBlocked(name) || !keepArtist(s,name) || isArtistTasteBlocked(name)) return false
+  if (extraArtists(track).some(a => isBlocked(a) || !keepArtist(s,a) || isArtistTasteBlocked(a))) return false
   const last = Math.max(s.playedAt[track.id] ?? 0, heardAt.get(track.id) ?? 0, model.heard.get(trackKey(track)) ?? 0)
   return Date.now() - last >= cooldown(tasteOf(trackTaste,track.id),liked,model.choices.get(track.id) ?? 0)
 }
@@ -1736,7 +1795,9 @@ function evaluate(
     s.routes.get(other.id)?.sourceId === pool.id
   const sessionFit = d.feedback.slice(-6).filter(connected).length
   const previous = !prev ? 0.5 : connected(prev) ? 1 : genre.length && tags(prev).length ? 0.1 : 0.5
-  const sound = model.sounds.get(track.id)
+  const measured = model.sounds.get(track.id)
+  const proxy = anchor ? model.sounds.get(anchor.id) : undefined
+  const sound = measured ?? (proxy && {...proxy,confidence:0.18*(proxy.confidence ?? 1)})
   const targetSound = model.sounds.get(d.feedback.at(-1)?.id ?? '') ?? model.sounds.get(prev?.id ?? '')
   const depth = s.artistDepth.get(pool.id) ?? 0
   const known = s.libraryArtists.has(name)
@@ -1750,6 +1811,10 @@ function evaluate(
     1,
     (core ? 0.7 : neighbor ? 0.65 : 0.45) + sessionFit * 0.2 + (similar ? 0.22 : 0)
   )
+  const play = evidence.get(track.id)
+  // Evidence supplies a prior for untrained songs. Never replay logged events into training.
+  const prior = play && !model.choices.has(track.id) && !tasteOf(trackTaste,track.id)
+    ? Math.min(5,play.days + play.finishes * 0.5 + play.seconds/600) : 0
   const trust = rooted || core || s.included.has(name) ? 5 : 0
   return rank(
     {
@@ -1764,13 +1829,16 @@ function evaluate(
       distant: depth > 1 || Boolean(anchor && !root && !direct) || poolRole(s, pool) === 'unexpected',
       feedback: tasteOf(trackTaste, track.id),
       artistTaste: tasteOf(artistTaste, name),
-      source: source + trust + (poolRole(s, pool) === 'manual' ? 8 : 0),
-      recent: d.recent.includes(name) ? 1 : 0,
+      source: source + prior + trust + (poolRole(s, pool) === 'manual' ? 8 : 0),
+      recent: d.recent.includes(name) || (play && play.days > 1 && Date.now()-play.last < 14*DAY) ? 1 : 0,
       affinity,
       previous,
       agreement,
       rank: index,
-      fatigue: Math.min(4, d.last.filter((t) => flat(artistOf(t)) === name).length),
+      fatigue: Math.min(4, d.last.filter(t => flat(artistOf(t)) === name ||
+        (albumKey(track) && albumKey(t) === albumKey(track))).length +
+        (play && Date.now()-play.last < DAY ? 2 : 0) +
+        (sound && d.last.slice(-3).filter(t => similarity(sound,model.sounds.get(t.id)) > 0.9).length >= 2 ? 1 : 0)),
       sound,
       targetSound,
       sinceLibrary: s.sinceLibrary,
@@ -1789,10 +1857,36 @@ function evaluate(
   )
 }
 
+function albumKey(track: Track) {
+  return track.albumId || (track.album ? flat(artistOf(track)) + ':' + flat(track.album) : '')
+}
+
+// A rolling cost, shared by initial selection and reaction-driven reordering.
+// Repeats stay possible if every remaining candidate hits the same limit.
+function windowCost(s: Session, recent: Track[]) {
+  const sources = new Map<string, number>()
+  const artists = new Map<string, number>()
+  const albums = new Map<string, number>()
+  const seeds = new Map<string, number>()
+  const bump = (m: Map<string,number>, k?: string) => { if (k) m.set(k,(m.get(k) ?? 0)+1) }
+  for (const t of recent.slice(-7)) {
+    const route = s.routes.get(t.id)
+    bump(sources,route?.anchorId)
+    if (route?.anchorId) bump(seeds,flat(route.seed))
+    bump(albums,albumKey(t))
+    for (const name of extraArtists(t)) bump(artists,name)
+  }
+  const penalty = (n = 0) => n >= 2 ? 1000 * (n-1) : n * 5
+  return (t: Track, id?: string, seed?: string) =>
+    penalty(sources.get(id ?? '')) + penalty(seeds.get(flat(seed ?? ''))) +
+    penalty(albums.get(albumKey(t))) + penalty(Math.max(0,...extraArtists(t).map(a => artists.get(a) ?? 0)))
+}
+
 export function draw(s: Session, want: number, rescue = false): Track[] {
   const out: Track[] = []
   const d = s.direction
   const liked = new Set(d.liked)
+  const yandex = yandexConnected()
   const pools =
     rescue && d.diagnostics.streak === 3
       ? []
@@ -1808,12 +1902,15 @@ export function draw(s: Session, want: number, rescue = false): Track[] {
   }
   pools.push(shelf)
   const tags = genreLookup()
+  const votes = new Map<string, Set<string>>()
+  const voters = new Set<string>()
   const matches = new Map<string, Set<string>>()
   const peaks = new Map<string, number>()
   const ahead = !rescue && s === session ? sessionQueue.slice(sessionIndex, sessionIndex + 10) : []
   const schedule = planner(s, tags, d.plan.drawn, ahead)
   const candidates = pools.flatMap((pool) =>
     pool.tracks.flatMap((track, index) => {
+      if (!yandex && (track.id.startsWith('ym:') || pool.id.startsWith('ym:'))) return []
       if (!allowed(s, track, liked.has(track.id))) return []
       const key = trackKey(track)
       const sources = matches.get(key) ?? new Set<string>()
@@ -1822,6 +1919,13 @@ export function draw(s: Session, want: number, rescue = false): Track[] {
       sources.add(track.provider + ':' + family)
       matches.set(key, sources)
       const artist = flat(artistOf(track))
+      if (pool.anchor?.id.startsWith('yt:') && artist) {
+        const voter = flat(artistOf(pool.anchor))
+        voters.add(voter)
+        const set = votes.get(artist) ?? new Set<string>()
+        set.add(voter)
+        votes.set(artist,set)
+      }
       const catalog = track.provider + ':' + artist
       if (artist && track.plays && track.plays > 0)
         peaks.set(catalog, Math.max(peaks.get(catalog) ?? 0, track.plays))
@@ -1858,6 +1962,7 @@ export function draw(s: Session, want: number, rescue = false): Track[] {
   while (out.length < want) {
     const prev = rescue ? d.last.at(-1) : (out.at(-1) ?? s.stream.at(-1))
     const lastArtist = prev ? flat(artistOf(prev)) : ''
+    const cost = windowCost(s, rescue ? d.last : [...s.stream.slice(-7), ...out])
     const step = s.knownDrawn + s.newDrawn
     const weights = new Map(pools.map((pool) => [pool.id, Math.log2(Math.max(0.1, poolWeight(s, pool))) * 3]))
     let best:
@@ -1871,11 +1976,11 @@ export function draw(s: Session, want: number, rescue = false): Track[] {
         }
       | undefined
     for (const { track, pool, index, key, artist, group, adjacent, relative, agreement } of ranked) {
-      if (s.used.has(track.id) || s.keys.has(key) || artist === lastArtist) continue
-      if (track.album && track.album === prev?.album) continue
-      if (pool.anchor && s.anchorRecent.filter((id) => id === pool.anchor?.id).length >= quota) continue
+      if (s.used.has(track.id) || s.keys.has(key)) continue
+      const consecutive = artist === lastArtist || (prev && albumKey(track) && albumKey(track) === albumKey(prev))
+      const saturated = pool.anchor && s.anchorRecent.filter(id => id === pool.anchor?.id).length >= quota
       const gap = step - (s.artistLastAt.get(artist) ?? -100)
-      if (!rescue && gap < 2 && !s.included.has(artist)) continue
+      const tooClose = !rescue && gap < 2 && !s.included.has(artist)
       const result = evaluate(
         s,
         track,
@@ -1892,8 +1997,11 @@ export function draw(s: Session, want: number, rescue = false): Track[] {
       const category = result.experiment ? 'bold' : group
       const planned = schedule.score(track, pool, category, adjacent, artist)
       const score =
-        result.score +
-        planned.score +
+        result.score + planned.score -
+        cost(track,pool.anchor?.id,pool.anchor ? artistOf(pool.anchor) : undefined) -
+        (consecutive || tooClose ? 50000 : 0) - (saturated ? 80 : 0) +
+        (pool.anchor?.id === d.preferred && artist !== flat(artistOf(pool.anchor)) ? 18 : 0) +
+        Math.max(0,(votes.get(artist)?.size ?? 0)-1) * 4 * (1-(votes.get(artist)?.size ?? 0)/Math.max(1,voters.size)) +
         random() * (2 + d.tuning.variety / 10) -
         (gap < 5 ? 7 : 0)
       if (!best || score > best.score)
@@ -1993,6 +2101,17 @@ export function draw(s: Session, want: number, rescue = false): Track[] {
 
 /** Не даём сессии расти бесконечно: очередь и маршруты старых треков не нужны. */
 function trimSession(s: Session): void {
+  if (Object.keys(s.playedAt).length > 1200)
+    s.playedAt = Object.fromEntries(Object.entries(s.playedAt).sort((a,b)=>b[1]-a[1]).slice(0,800))
+  for (const map of [s.artistCounts,s.artistLastAt,s.hitCounts,s.albumCounts,s.anchorScore,s.anchorYield]) capStore(map,2000)
+  if (s.used.size > 4000) s.used = new Set([...s.used].slice(-3000))
+  if (s.keys.size > 4000) s.keys = new Set([...s.keys].slice(-3000))
+  if (s.trackPools.length > 80) {
+    const roots = new Set(s.anchors.map(a => a.track.id))
+    const keep = s.trackPools.filter(p => roots.has(p.anchor?.id ?? ''))
+    const extra = s.trackPools.filter(p=>p.tracks.length && !roots.has(p.anchor?.id ?? ''))
+    s.trackPools = [...keep,...extra.slice(-Math.max(1,80-keep.length))]
+  }
   if (s.stream.length > MAX_STREAM) s.stream = s.stream.slice(-MAX_STREAM)
   if (s.routes.size <= MAX_ROUTES) return
   const keep = new Set(s.stream.map((t) => t.id))
@@ -2079,7 +2198,8 @@ async function expand(sessionArg: Session | null = session): Promise<boolean> {
   )
   const seen = new Set<string>()
   const candidates: { id: string; name: string; parent: { id: string; name: string }; depth: number }[] = []
-  for (let i = 0; i < profiles.length; i++) {
+  const rounds = Math.max(0,...profiles.map(p => p?.related.length ?? 0))
+  outer: for (let round = 0; round < rounds; round++) for (let i = 0; i < profiles.length; i++) {
     const p = profiles[i]
     const anchor = anchors[i]
     if (!p || !anchor) continue
@@ -2088,14 +2208,14 @@ async function expand(sessionArg: Session | null = session): Promise<boolean> {
     const depth = parentDepth + 1
     // Глубже двух шагов не уходим: граф размывается и тянет лишнюю сеть.
     if (depth > 1) continue
-    for (const r of p.related) {
+    const r = p.related[round]
+    if (r) {
       if (seen.has(r.id) || s.known.has(r.id)) continue
       if (!keepArtist(s, r.name)) continue
       seen.add(r.id)
       candidates.push({ id: r.id, name: r.name, parent: anchor, depth })
-      if (candidates.length >= RING2_PICKS) break
+      if (candidates.length >= RING2_PICKS) break outer
     }
-    if (candidates.length >= RING2_PICKS) break
   }
   if (!candidates.length) return false
   for (const c of candidates) {
@@ -2237,6 +2357,8 @@ async function resolveFlowSeed(seed: FlowSeed): Promise<FlowSeed | null> {
  * семена не-YouTube провайдеров нормализуются в YouTube-каналы по имени;
  * пустой библиотеке помогает холодный старт из чарта.
  */
+export function cancelStart() { startGeneration++ }
+
 export async function start(
   options: FlowOptions = {}
 ): Promise<{ title: string; seeds: FlowSeed[]; tracks: Track[] }> {
@@ -2269,9 +2391,11 @@ export async function start(
   if (options.startGenre) {
     const byGenre = cachedArtistsByGenre(options.startGenre)
     if (!byGenre.length) {
-      throw new Error(
-        `Для жанра «${options.startGenre}» пока нет артистов в кэше. Откройте пару артистов этого жанра или запустите обычное течение.`
-      )
+      const genre = FLOW_GENRES.find(g => g.id === options.startGenre)
+      const tracks = await withTimeout(youtube.musicSearchAll((genre?.name ?? options.startGenre) + ' music').then(r=>r.tracks.slice(0,12)).catch(()=>[]),8000,[])
+      throwIfStale()
+      contextTracks.push(...tracks.filter(t => t.playable))
+      if (!contextTracks.length) throw new Error('Не удалось загрузить музыку')
     }
     startArtists = [...(startArtists ?? []), ...byGenre.slice(0, 12)]
   }
@@ -2345,24 +2469,14 @@ export async function start(
   )
 
   // Параллельно запускаем независимые сетевые шаги старта.
-  const trackPoolsPromise = trackPoolsFor(anchors, libraryIds, used, keys, routes, libraryArtists)
+  const trackPoolsPromise = trackPoolsFor(anchors.slice(0,5), libraryIds, used, keys, routes, libraryArtists)
+  const remainingPools = () => trackPoolsFor(anchors.slice(5), libraryIds, used, keys, routes, libraryArtists)
   const sourceAnchors = [...uniqueAnchors(anchors).map((a) => a.track), ...ctx.manualTracks]
   const sourcesPromise = withTimeout(
     gatherFlowSources(sourceAnchors).catch(() => [] as FlowSourcePool[]),
     12000,
     [] as FlowSourcePool[]
   )
-  const yearsPromise = withTimeout(
-    youtube
-      .fillYears(
-        anchors.map((a) => a.track),
-        8
-      )
-      .catch(() => [] as Track[]),
-    5000,
-    [] as Track[]
-  )
-
   const rawSeeds: FlowSeed[] = []
   const rawSeedNames = new Set<string>()
   for (const anchor of uniqueAnchors(anchors)) {
@@ -2389,7 +2503,7 @@ export async function start(
       weight: 0
     })
   }
-  const resolvedRaw = await mapLimit(rawSeeds.slice(0, 16), 4, (seed) => resolveFlowSeed(seed))
+  const resolvedRaw = rawSeeds.slice(0,16)
   throwIfStale()
 
   const anchorSeeds: FlowSeed[] = []
@@ -2415,13 +2529,12 @@ export async function start(
     )
   })
 
-  const [trackPoolsRaw, sourcePools, contextProfiles] = await Promise.all([
-    trackPoolsPromise,
-    sourcesPromise,
-    contextProfilesPromise
-  ])
+  const trackPoolsRaw = await trackPoolsPromise
   throwIfStale()
-  await yearsPromise
+  const background = trackPoolsRaw.length >= 4 ? remainingPools() : null
+  if (!background) trackPoolsRaw.push(...await remainingPools())
+  const contextProfiles = ctx.artistNames.length || !trackPoolsRaw.length ? await contextProfilesPromise : []
+  const sourcePools: FlowSourcePool[] = []
   throwIfStale()
 
   // 4.3: второй круг (expand()) ищет соседей по s.artists — заполняем только
@@ -2465,7 +2578,13 @@ export async function start(
     )
   ]
   profile.genre = options.startGenre ?? ''
-  profile.recent = [...lib.likes.filter(t=>Date.now()-lib.likedAt[t.id]<30*DAY),
+  const timestamps = new Map<number,number>()
+  for (const date of Object.values(lib.likedAt)) {
+    const minute = Math.floor(date/60000)
+    timestamps.set(minute,(timestamps.get(minute) ?? 0)+1)
+  }
+  profile.recent = [...lib.likes.filter(t=>Date.now()-lib.likedAt[t.id]<30*DAY &&
+    (timestamps.get(Math.floor(lib.likedAt[t.id]/60000)) ?? 0) < 20),
     ...lib.history.filter(t=>Date.now()-lib.playedAt[t.id]<14*DAY && trustedHistory(t))]
     .slice(0,100).map(t=>flat(artistOf(t)))
   profile.feedback = ctx.manualTracks.slice(0,6)
@@ -2492,7 +2611,7 @@ export async function start(
     trackShare: preset.trackShare ?? trackShareFor(novelty),
     tierWeights: applyModeWeights(weightsFor(novelty), mode),
     recentDays: PRESET.recentDays,
-    playedAt: lib.playedAt,
+    playedAt: {},
     trackPools: [],
     tierDrawn: { hit: 0, recent: 0, deep: 0 },
     unexpectedDrawn: 0,
@@ -2561,6 +2680,11 @@ export async function start(
   sess.trackPools = [...trackPoolsRaw, ...poolsFromSources(sess, sourcePools)]
 
   if (!sess.trackPools.length && !sess.pools.length && !sess.shelf.length) {
+    sourcePools.push(...await sourcesPromise)
+    sess.trackPools.push(...poolsFromSources(sess,sourcePools))
+    throwIfStale()
+  }
+  if (!sess.trackPools.length && !sess.pools.length && !sess.shelf.length) {
     // S2: контекст мог запускаться не с YouTube-якоря — добираем artist-пулы
     // по артистам-семенам (expand), иначе поток не из чего собрать.
     const expanded = await expand(sess).catch(() => false)
@@ -2584,14 +2708,11 @@ export async function start(
     if (alt > 0) tracks.unshift(...tracks.splice(alt, 1))
   }
   if (tracks.length) lastOpenedArtist = artistOf(tracks[0]).toLowerCase()
-  tracks = await withTimeout(
-    youtube.fillYears(tracks, 8).catch(() => tracks),
-    3500,
-    tracks
-  )
   throwIfStale()
   if (!tracks.length) throw new Error('Не получилось собрать поток')
 
+  events = timeline(1000)
+  point = undefined
   session = sess
   sessionEpoch += 1
   recentSkips.clear()
@@ -2599,6 +2720,34 @@ export async function start(
   lastSkip = null
   sessionQueue = []
   sessionIndex = 0
+  if (background) void background.then(pools => {
+    if (session === sess) sess.trackPools.push(...pools.filter(p=>sess.anchors.some(a=>a.track.id===p.anchor?.id)))
+  }).catch(()=>undefined)
+  if (!sourcePools.length) void sourcesPromise.then(sources => {
+    if (session === sess) sess.trackPools.push(...poolsFromSources(sess,sources))
+  })
+  if (!contextProfiles.length) void contextProfilesPromise.then(profiles => {
+    if (session !== sess) return
+    sess.pools.push(...poolsFrom(profiles.map(p => p && ({id:p.id,name:p.name,tracks:p.tracks})),
+      libraryIds,used,keys,routes,p => routeTo(sess,p),libraryArtists))
+  })
+  void mapLimit(anchorSeeds.filter(seed => !seed.id), 2, async seed => {
+    const resolved = await resolveFlowSeed(seed)
+    if (session === sess && resolved?.id && !sess.known.has(resolved.id)) {
+      sess.known.add(resolved.id)
+      sess.artists.push({id:resolved.id,name:resolved.name,depth:0})
+    }
+  }).catch(() => undefined)
+  if (new Set(trackPoolsRaw.flatMap(p => p.tracks.map(artistOf))).size < 24) {
+    for (const pool of trackPoolsRaw.filter(p => p.anchor?.id.startsWith('yt:')).slice(0,2)) {
+      const anchor = pool.anchor!
+      void youtube.relatedSections(anchor.id.slice(3)).then(rows => {
+        if (session !== sess) return
+        const seen = new Set(sess.trackPools.flatMap(p => p.tracks.map(t => t.id)))
+        pool.tracks.push(...rows.filter(t => !seen.has(t.id) && !sess.used.has(t.id)))
+      }).catch(() => undefined)
+    }
+  }
   recordSession()
   saveSession()
   return { title: ctx.title, seeds: sess.seeds, tracks }
@@ -2652,6 +2801,7 @@ async function rotateAnchors(s: Session, force = false): Promise<void> {
     }
     // Пока шёл await, пользователь мог закрепить/удалить/заменить якорь —
     // его действие важнее устаревшего плана ротации.
+    if (session !== s) return
     const oldStill = s.anchors.find((a) => a.track.id === replacement.old.track.id)
     if (!oldStill || s.pinnedAnchors.has(replacement.old.track.id)) continue
     if (
@@ -2807,7 +2957,7 @@ async function runMore(s: Session, epoch: number): Promise<FlowMoreResult> {
     withTimeout(promise, ms, fallback, () => { hadFailure = true })
   const fillExtra = (count: number) => {
     const tracks = draw(s, count)
-    return timed(youtube.fillYears(tracks, 5), 6000, tracks)
+    return Promise.resolve(tracks)
   }
   try {
     const pendingReaction = s.anchorReactions.slice(-2).some(
@@ -2815,6 +2965,17 @@ async function runMore(s: Session, epoch: number): Promise<FlowMoreResult> {
         !s.anchorReactionTried.has(t.id) &&
         !s.anchors.some((a) => a.track.id === t.id || flowAnchorKey(a.track) === flowAnchorKey(t))
     )
+    // Keep serving immediately available songs while the provider refreshes.
+    const ready = draw(s, REFILL)
+    if (ready.length === REFILL) {
+      if (s.refills % 3 === 0 || pendingReaction) void rotateAnchors(s,s.refills % 9 === 0).catch(()=>undefined)
+      if (s.refills % 4 === 0) void gatherFlowSources(s.anchors.map(a=>a.track),true).then(fresh=>{
+        if (alive()) s.trackPools.push(...poolsFromSources(s,fresh))
+      }).catch(()=>undefined)
+      s.stagnantRefills = 0
+      saveSession()
+      return {tracks:ready,exhausted:false,retryable:false}
+    }
     if (s.refills % 3 === 0 || s.direction.diagnostics.streak >= 3 || pendingReaction) await timed(
       rotateAnchors(s).catch(() => {
         hadFailure = true
@@ -2840,7 +3001,7 @@ async function runMore(s: Session, epoch: number): Promise<FlowMoreResult> {
       if (added.length) s.trackPools.push(...added)
     }
 
-    let batch = draw(s, REFILL)
+    let batch = [...ready,...draw(s, REFILL-ready.length)]
     // Сначала пробуем второй шаг по трек-графу: похожие на уже сыгранные
     // треки дают свежий материал без ухода в глубину.
     if (batch.length < 3) {
@@ -2855,14 +3016,21 @@ async function runMore(s: Session, epoch: number): Promise<FlowMoreResult> {
       if (!alive()) return { tracks: [], exhausted: false, retryable: true }
       batch = [...batch, ...draw(s, REFILL - batch.length)]
     }
-    const filled = await timed(
-      youtube.fillYears(batch, 5).catch(() => {
-        hadFailure = true
-        return batch
-      }),
-      6000,
-      batch
-    )
+    if (!batch.length && alive()) {
+      // A tiny library can run out of anchors. Expand from actual successful plays.
+      const fresh = [...s.direction.feedback].reverse().filter(t=>t.id.startsWith('yt:') &&
+        !s.secondHopSeeds.has(t.id) && !s.direction.avoid.includes(flat(artistOf(t))) &&
+        !s.removedAnchors.has(t.id) && !isBlocked(artistOf(t))).slice(0,2)
+      if (fresh.length) {
+        const pools = await trackPoolsFor(fresh.map(track=>({track,role:'session'})),
+          s.libraryIds,s.used,s.keys,s.routes,s.libraryArtists,2)
+        if (!alive()) return {tracks:[],exhausted:false,retryable:true}
+        for (const p of pools) if (p.anchor) s.secondHopSeeds.add(p.anchor.id)
+        s.trackPools.push(...pools)
+        batch = draw(s,REFILL)
+      }
+    }
+    const filled = batch
     if (!alive()) return { tracks: [], exhausted: false, retryable: true }
     if (filled.length >= 3) {
       s.stagnantRefills = 0
@@ -3006,7 +3174,10 @@ export function info(): FlowInfo {
     seeds: s.seeds.map((seed) => ({ ...seed, weight: s.seedWeights.get(seed.name) ?? seed.weight ?? 0 })),
     novelty: s.novelty,
     mode: s.mode,
-    diagnostics: { ...s.direction.diagnostics, samples: model.examples, chapter: chapter(s.stats.seconds,s.direction.plan).name },
+    diagnostics: { ...s.direction.diagnostics, samples: model.examples,
+      recentSources: new Set(s.direction.last.map(t=>s.routes.get(t.id)?.anchorId).filter(Boolean)).size,
+      recentArtists: new Set(s.direction.last.map(t=>flat(artistOf(t)))).size,
+      chapter: chapter(s.stats.seconds,s.direction.plan).name },
     anchors: s.anchors.map((a) => ({ ...a, pinned: s.pinnedAnchors.has(a.track.id) })),
     routes: recentRoutes(s),
     stats: statsOf(s),
@@ -3152,6 +3323,13 @@ export function tune(tuning:FlowSettings, reset:boolean, mode?:unknown): void {
   if (reset) {
     s.anchorReactions = []
     s.anchorReactionTried.clear()
+    d.genre = ''
+    s.anchorGroup = ''
+    s.included.clear()
+    for (const pool of s.pools) pool.context = false
+    const thematic = s.anchors.some(a=>a.role === 'manual')
+    for (const a of s.anchors) if (a.role === 'manual') a.role = 'recent'
+    if (thematic) void rotateAnchors(s,true).catch(()=>undefined)
     d.plan = newPlan()
     d.feedback = []
     d.avoid = []
@@ -3196,12 +3374,15 @@ export function order(ids: string[], recovery = false): string[] {
   const pools = new Map([...s.pools, ...s.trackPools].map((p) => [p.id, p]))
   const remaining = [...ids]
   const ordered: string[] = []
-  const ahead = recovery ? [] : sessionQueue.slice(sessionIndex, sessionIndex + 3)
+  const firstSlot = sessionQueue.findIndex((t,i)=>i>sessionIndex && ids.includes(t.id))
+  const ahead = recovery ? [] : sessionQueue.slice(sessionIndex, firstSlot > sessionIndex ? firstSlot : sessionIndex+1)
   const schedule = planner(s, tags, s.direction.plan.played, [], true)
   for (const t of ahead)
     schedule.advance(t, t === ahead[0] ? undefined : s.routes.get(t.id)?.selection?.group)
   let previous: Track | undefined = ahead.at(-1) ?? s.direction.last.at(-1)
+  const recent = [...s.direction.last, ...ahead.slice(1)]
   while (remaining.length) {
+    const cost = windowCost(s,recent)
     let pick = 0
     let best = -Infinity
     for (const [i, id] of remaining.entries()) {
@@ -3239,6 +3420,7 @@ export function order(ids: string[], recovery = false): string[] {
       const score =
         (result?.score ?? -1000) +
         schedule.score(t, pool, group, !!meta?.adjacent, artist).score -
+        cost(t,route.anchorId,route.anchorId ? route.seed : undefined) -
         i * 1.1 -
         (previous && artistOf(previous) === artistOf(t) ? 35 : 0)
       if (score > best) {
@@ -3249,6 +3431,7 @@ export function order(ids: string[], recovery = false): string[] {
     const [id] = remaining.splice(pick, 1)
     ordered.push(id)
     previous = tracks.get(id)
+    if (previous) recent.push(previous)
     if (previous) schedule.advance(previous, s.routes.get(id)?.selection?.group)
   }
   return ordered
@@ -3322,6 +3505,13 @@ export function notePlayed(track: Track): void {
   const artist = artistOf(track)
   const artistKey = flat(artist)
   const d = s.direction
+  const original = sessionQueue[sessionIndex]
+  if (original && original.id !== track.id && point?.id === original.id) {
+    const route = s.routes.get(original.id)
+    if (route) s.routes.set(track.id,route)
+    const features = d.features.find(([id])=>id===original.id)?.[1]
+    if (features) d.features = [...d.features.slice(-79),[track.id,features]]
+  }
   recentSkips.delete(track.id)
   const group = s.routes.get(track.id)?.selection?.group
   if (group && group!=='favorite' && group!=='heard' && !s.libraryIds.has(track.id)
@@ -3338,6 +3528,7 @@ export function notePlayed(track: Track): void {
   if (group) d.plan.played = [...d.plan.played.slice(-39),group]
   record(d.diagnostics,'start')
   d.last = [...d.last.slice(-9),track]
+  events = [...timeline(999), { track, playedAt: Date.now(), route: s.routes.get(track.id) }]
   s.playedAt[track.id] = Date.now()
   s.stats.tracks += 1
   s.stats.started += 1
@@ -3517,6 +3708,7 @@ export async function seedAction(
 function undoLastSkip(s: Session, track: Track): { tracks: Track[] } {
   const artistKey = flat(artistOf(track))
   const snap = lastSkip?.trackId === track.id ? lastSkip : null
+  if (!snap) return {tracks:[]}
   if (snap) {
     if (snap.before) {
       const prior = snap.before
@@ -3558,9 +3750,6 @@ function undoLastSkip(s: Session, track: Track): { tracks: Track[] } {
       bumpLearnedStat('anchors', snap.anchorId, Math.abs(snap.anchorDelta))
     }
     if (artistKey) bumpLearnedArtist(artistKey, -snap.artistDelta)
-  } else {
-    // старый скип без снимка: мягко возвращаем трек
-    applyTaste(trackTaste, track.id, 0.5)
   }
   // после отмены трек не должен оставаться под порогом бана
   const score = tasteOf(trackTaste, track.id)
@@ -3639,7 +3828,7 @@ export async function feedback(
   else await addSeedArtist(s,artist)
   if (session !== s) return {tracks:[]}
   const extra = draw(s, 2)
-  const tracks = await withTimeout(youtube.fillYears(extra, 3), 4000, extra).catch(() => extra)
+  const tracks = extra
   saveSession()
   return { tracks }
 }
@@ -3661,8 +3850,18 @@ export function signal(kind: 'like' | 'playlist' | 'offline' | 'replay', track: 
     model.update(trackKey(track),artistKey,'manual')
     // Every deliberate selection softens fatigue. Only the first return earns discovery credit.
     if (!origin) {
+      if (session && (model.choices.get(track.id) ?? 0) >= 2) {
+        rememberAnchorReaction(session,track)
+        session.direction.feedback = [...session.direction.feedback.slice(-5),track]
+        saveSession()
+      }
       persistModel()
       return
+    }
+    if (session && origin.discoveredAt && Date.now()-origin.discoveredAt >= 2*DAY) {
+      const d = session.direction.diagnostics
+      d.delayedReturns = (d.delayedReturns ?? 0)+1
+      saveSession()
     }
     if (origin.features.length) model.train(origin.features,1,6)
     if (origin.anchor) bumpLearnedStat('anchors',origin.anchor,3)
@@ -3673,6 +3872,13 @@ export function signal(kind: 'like' | 'playlist' | 'offline' | 'replay', track: 
   applyTaste(trackTaste, track.id, strength)
   applyTaste(artistTaste, artistKey, strength * 0.4)
   bumpLearnedArtist(artistKey, strength * 0.4)
+  if (session && !session.routes.has(track.id) && (kind === 'like' || (model.choices.get(track.id) ?? 0) >= 2)) {
+    const d = session.direction
+    d.recent = [artistKey,...d.recent.filter(a => a !== artistKey)].slice(0,100)
+    d.feedback = [...d.feedback.slice(-5), track]
+    rememberAnchorReaction(session,track)
+    saveSession()
+  }
   if (session?.routes.has(track.id)) {
     const d = session.direction
     const features = d.features.find(([id])=>id===track.id)?.[1]
@@ -3715,12 +3921,9 @@ export function seeds(): { name: string; weight: number }[] {
 }
 
 
-/** Все треки, которые уже выдал текущий/последний поток (для экспорта). */
 export function stream(): Track[] {
-  if (session) return [...session.stream]
-  const parsed = readSession()
-  const raw = parsed?.s.stream
-  return Array.isArray(raw) ? [...(raw as Track[])] : []
+  const today = new Date().setHours(0,0,0,0)
+  return timeline(1000).filter(item=>item.playedAt>=today).map(item => item.track)
 }
 
 /** Артисты, которых поток открыл впервые. */

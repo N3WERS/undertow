@@ -12,6 +12,7 @@
  */
 
 export interface FlowSound {
+  confidence?: number
   bpm: number
   energy: number
   bass: number
@@ -425,4 +426,16 @@ export class FlowSoundMeter {
     }
     return bestKey
   }
+}
+
+export function combineSound(samples: FlowSound[]): FlowSound | undefined {
+  if (!samples.length) return
+  const result = {...samples[0]}
+  for (const field of ['energy','bass','brightness','dynamics','rhythm'] as const) {
+    result[field] = samples.reduce((sum,s) => sum + s[field],0)/samples.length
+  }
+  result.bpm = samples.find(s => s.bpm && samples.every(t => !t.bpm || Math.abs(t.bpm-s.bpm)<8))?.bpm ?? 0
+  if (samples.some(t => t.key !== result.key)) result.key = -1
+  result.confidence = Math.min(1,samples.reduce((sum,s) => sum + (s.confidence ?? 1),0)/3)
+  return result
 }

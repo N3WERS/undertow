@@ -34,6 +34,7 @@ interface Props {
   volume: number
   source: 'yandex' | 'youtube' | 'local' | 'soundcloud' | null
   quality: string | null
+  historyPanel?: React.ReactNode
   queue: Track[]
   queueIndex: number
   shuffled: boolean
@@ -68,7 +69,7 @@ export default function MiniPlayer({
   queueIndex,
   shuffled,
   repeat,
-  flowActive,
+  flowActive, historyPanel,
   flowRoute,
   liked,
   onLike,
@@ -104,18 +105,6 @@ export default function MiniPlayer({
           ? `от ${flowRoute.seed}`
           : 'продолжение потока'
     : ''
-  const flowTier = flowActive
-    ? flowRoute?.hop === 2
-      ? 'второй шаг'
-      : flowRoute?.tier === 'hit'
-        ? 'хит'
-        : flowRoute?.tier === 'recent'
-          ? 'новинка'
-          : flowRoute?.tier === 'deep'
-            ? 'глубина'
-            : ''
-    : ''
-
   return (
     <div className="mini-player ui-surface ui-surface--raised">
       <div className="mini-drag">
@@ -133,15 +122,14 @@ export default function MiniPlayer({
         <div className="mini-queue-panel ui-surface ui-surface--raised">
           <div className="mini-queue-top">
             <div className="mini-queue-title">
-              <b>Очередь</b>
-              <span>{queue.length} треков</span>
+              {flowActive ? <b>Течение</b> : <><b>Очередь</b><span>{queue.length} треков</span></>}
             </div>
             <button className="mini-queue-close" onClick={() => setQueueOpen(false)} title="Закрыть очередь">
               <IconClose width={14} height={14} />
             </button>
           </div>
 
-          <div className="mini-queue-list">
+          {historyPanel ?? <div className="mini-queue-list">
             {panelQueue.length ? (
               panelQueue.map((item, i) => {
                 const at = panelStart + i
@@ -166,7 +154,7 @@ export default function MiniPlayer({
               <div className="mini-queue-empty">Очередь пуста</div>
             )}
             {queueTail > 0 ? <div className="mini-queue-more">и ещё {queueTail}</div> : null}
-          </div>
+          </div>}
         </div>
       ) : (
         <>
@@ -237,7 +225,7 @@ export default function MiniPlayer({
                 <div className="mini-flow-why" title={flowReason}>
                   <span className="mini-flow-why-label">почему</span>
                   <span className="mini-flow-why-text">{flowReason}</span>
-                  {flowTier ? <span className="mini-flow-tier">{flowTier}</span> : null}
+
                 </div>
               ) : null}
             </div>
@@ -248,7 +236,7 @@ export default function MiniPlayer({
               <button
                 className={`mini-mode${shuffled ? ' on' : ''}`}
                 onClick={() => onShuffle(!shuffled)}
-                disabled={!queue.length}
+                disabled={flowActive || !queue.length}
                 title={shuffled ? 'Выключить перемешивание' : 'Перемешать очередь'}
                 aria-pressed={shuffled}
               >
@@ -309,7 +297,7 @@ export default function MiniPlayer({
             </div>
           </div>
 
-          <div className="mini-queue-strip">
+          {flowActive ? <button className="ui-action" onClick={()=>setQueueOpen(true)}>История Течения</button> : <div className="mini-queue-strip">
             <div className="mini-queue-head">
               <span className="mini-queue-kicker">дальше</span>
               <span className="mini-queue-len">
@@ -318,7 +306,7 @@ export default function MiniPlayer({
               <button
                 className="mini-queue-open"
                 onClick={() => setQueueOpen(true)}
-                disabled={!queue.length}
+                disabled={flowActive || !queue.length}
                 title="Открыть очередь"
               >
                 <IconQueue width={13} height={13} />
@@ -346,7 +334,7 @@ export default function MiniPlayer({
             ) : (
               <div className="mini-next-empty">Дальше пока ничего нет</div>
             )}
-          </div>
+          </div>}
         </>
       )}
 

@@ -18,23 +18,18 @@ export function duration(track: Track): number {
   return Math.min(480, track.durationSec || 180)
 }
 
-// Interpolate between chapter centres. Forecasting a queue never advances the clock.
+// A successful detour gradually loses influence. There is no hourly restart.
 export function chapter(seconds: number, plan: Plan) {
-  const minute = (seconds % 3600) / 60
-  const accepted = seconds - plan.acceptedAt < 900 && plan.acceptedAt >= seconds - minute * 60
-  const ramp = (start: number, end: number) => Math.min(1, Math.max(0, (minute - start) / (end - start)))
-  const home = 1 - ramp(10, 20) + ramp(accepted ? 45 : 38, 54)
-  const bridge = ramp(26, 38) * (1 - ramp(accepted ? 47 : 38, 55))
-  const name =
-    minute < 15
-      ? 'Знакомое звучание'
-      : minute < 30
-        ? 'Близкие открытия'
-        : minute < 40
-          ? 'Смежное направление'
-          : minute < 50 && accepted
-            ? 'Развитие направления'
-            : 'Возвращение'
+  const recent = plan.skips.slice(-6)
+  const refusals = recent.filter(Boolean).length
+  const support = recent.length - refusals
+  const confidence = Math.min(1,support / 4) * Math.max(0,1-refusals/3)
+  const momentum = plan.acceptedAt < 0 ? 0 : Math.exp(-Math.max(0,seconds-plan.acceptedAt)/1200)
+  const accepted = momentum > 0.35 && refusals < 2
+  const bridge = Math.max(0,Math.min(1,(confidence * 0.55 + momentum * 0.45) * (1-refusals/3)))
+  const home = Math.max(0,1-bridge-confidence*0.25)
+  const name = refusals >= 2 ? 'Возвращение' : accepted ? 'Развитие направления'
+    : bridge > 0.4 ? 'Смежное направление' : support ? 'Близкие открытия' : 'Знакомое звучание'
   return { home, bridge, name, accepted }
 }
 

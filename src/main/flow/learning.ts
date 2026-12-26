@@ -44,6 +44,7 @@ export function validSound(input: unknown): input is FlowSound {
       [x.energy, x.bass, x.brightness, x.rhythm, x.dynamics].every(
         (n) => Number.isFinite(n) && n >= 0 && n <= 1
       ) &&
+      (x.confidence === undefined || (Number.isFinite(x.confidence) && x.confidence >= 0 && x.confidence <= 1)) &&
       Number.isInteger(x.key) &&
       x.key >= -1 &&
       x.key <= 11 &&
@@ -54,6 +55,7 @@ export function validSound(input: unknown): input is FlowSound {
 }
 
 interface Origin {
+  discoveredAt?: number
   features: number[]
   anchor?: string
   source?: string
@@ -145,13 +147,14 @@ export class LocalModel {
     }
   }
   sound(id: string, x: FlowSound): void {
+    if ((this.sounds.get(id)?.confidence ?? 0) > (x?.confidence ?? 1)) return
     if (validSound(x)) bounded(this.sounds, id, x, 3000)
   }
   hear(key: string): void {
     bounded(this.heard, key, Date.now(), 6000)
   }
   discover(key: string, origin: Origin) {
-    if (!this.heard.has(key) && !this.origins.has(key)) bounded(this.origins, key, origin, 3000)
+    if (!this.heard.has(key) && !this.origins.has(key)) bounded(this.origins, key, {...origin,discoveredAt:Date.now()}, 3000)
   }
   revisit(key: string) {
     const origin = this.origins.get(key)

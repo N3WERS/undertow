@@ -316,9 +316,9 @@ export function registerIpc(): void {
   ipcMain.handle('queue:get', async () => queueStore.load())
   ipcMain.handle('queue:save', async (_e, state: unknown) => {
     if (!state || typeof state !== 'object' || Array.isArray(state)) return
-    const raw = state as { tracks?: unknown; index?: unknown; shuffled?: unknown }
+    const raw = state as { tracks?: unknown; index?: unknown; shuffled?: unknown; flow?: unknown }
     const snapshot = queueWindow(Array.isArray(raw.tracks) ? raw.tracks : [], asInt(raw.index, 0, 1_000_000) ?? 0)
-    queueStore.save({ ...snapshot, tracks: asTracks(snapshot.tracks), shuffled: asBoolean(raw.shuffled) })
+    queueStore.save({ ...snapshot, flow: raw.flow === true, tracks: asTracks(snapshot.tracks), shuffled: asBoolean(raw.shuffled) })
   })
   ipcMain.handle('queue:clear', async () => queueStore.clear())
 
@@ -366,10 +366,22 @@ export function registerIpc(): void {
     if (!kind || !clean) invalid('flow:listen: некорректные аргументы')
     return providers.flowListen(kind, clean, Math.max(0, asNumber(playedSeconds, 0, 24 * 3600) ?? 0))
   })
+  ipcMain.handle('flow:cancel-start', (event) => {
+    requireSender(event)
+    providers.cancelFlowStart()
+  })
   ipcMain.handle('flow:last', async () => providers.flowLast())
   ipcMain.handle('flow:report', async (_e, days: unknown) =>
     providers.flowReport(asInt(days, 1, 90) ?? 7)
   )
+  ipcMain.handle('flow:point', (event, point: import('../shared/types').FlowPoint) => {
+    requireSender(event)
+    if (!point || typeof point.id !== 'string' || typeof point.sessionId !== 'string' ||
+        !Number.isFinite(point.position) || !Number.isFinite(point.listened) ||
+        point.position < 0 || point.listened < 0 || !Array.isArray(point.added)) return
+    providers.flowPoint({ id: point.id, position: point.position, listened: point.listened,
+      sessionId: point.sessionId.slice(0,120), added: point.added.filter(id => typeof id === 'string').slice(0,500) })
+  })
   ipcMain.handle('flow:resume', async () => providers.flowResume())
   ipcMain.handle('flow:queue', async (_e, queue: unknown, index: unknown) => {
     const snapshot = queueWindow(Array.isArray(queue) ? queue : [], asInt(index, 0, 1_000_000) ?? 0)
@@ -648,7 +660,7 @@ export function registerIpc(): void {
     const track = memoryTrack(v?.track)
     if (!sessionId || !track) invalid('memory: некорректный старт прослушивания')
     const startedAt = asNumber(v?.startedAt, 0, Date.now() + 86_400_000)
-    providers.memoryStart({ sessionId, track, startedAt: startedAt ?? undefined })
+    providers.memoryStart({ resume: v?.resume === true, sessionId, track, startedAt: startedAt ?? undefined })
   })
   ipcMain.handle('memory:progress', async (e, raw: unknown) => {
     requireSender(e)

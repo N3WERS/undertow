@@ -6,7 +6,7 @@ import { app } from 'electron'
 import { clearYandexToken } from './providers/index.ts'
 import { loadLibrary } from './library.ts'
 import { flushJsonWrites, jsonTransactions, writeJson } from './jsonStore.ts'
-import { flushFlowStores, resume, info, recover, setQueue, listen, feedback, notePlayed } from './flow.ts'
+import { flushFlowStores, lastFlow, resume, info, recover, setQueue, setPoint, timeline, listen, feedback, notePlayed } from './flow.ts'
 import { parseQueueFile } from './queueStore.ts'
 import * as albums from './savedAlbums.ts'
 import * as playlists from './playlists.ts'
@@ -169,6 +169,18 @@ describe('Windows client regressions', () => {
     await flushJsonWrites()
     const saved = resume()
     assert.equal(saved.queue[saved.index].id, '550')
+    const queued = saved.queue[saved.index]
+    notePlayed(queued)
+    notePlayed(queued)
+    const point = { id:queued.id,position:83.25,listened:12,sessionId:'saved',added:['551'] }
+    setPoint(point)
+    flushFlowStores()
+    await flushJsonWrites()
+    assert.deepEqual(resume().point,point)
+    assert.equal(lastFlow().paused?.track.id, queued.id)
+    assert.equal(lastFlow().paused?.position, point.position)
+    assert.deepEqual(timeline(2).map(row=>row.track.id),['550','550'])
+    assert.ok(!timeline(200).some(row=>row.track.id==='551'))
   })
 
   it('Flow 2.1: recovery uses queued alternatives, saves a streak and pulls a missing favorite once', async () => {

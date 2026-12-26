@@ -172,3 +172,20 @@ export function buildMusicMap(): MusicMap {
 
   return { nodes, edges: pairs, generatedAt: Date.now() }
 }
+
+// Shared local evidence. Very large playlists add little information about proximity.
+export function musicLinks() {
+  const memberships = new Map<string,string[]>()
+  for (const summary of playlists.list()) {
+    const tracks = playlists.get(summary.id)?.tracks ?? []
+    if (tracks.length < 2 || tracks.length > 80) continue
+    for (const t of tracks) memberships.set(t.id,[...(memberships.get(t.id) ?? []), 'list:'+summary.id].slice(-6))
+  }
+  return (t: Track): string[] => {
+    const links = [...(memberships.get(t.id) ?? [])]
+    if (t.albumId || t.album) links.push('album:'+(t.albumId || primaryArtist(t)+':'+t.album))
+    if (t.artistId) links.push('channel:'+t.artistId)
+    for (const artist of t.artists ?? []) links.push('artist:'+artist.name)
+    return links
+  }
+}

@@ -5,6 +5,7 @@ import type { AudioEngine, Snapshot } from './engine'
 export function createMemoryRecorder(onError: () => void) {
   const api = window.undertow
   let active: { sessionId: string; duration: number; saved: number; playing: boolean } | null = null
+  let offset = 0
   let closing = false
   let pending = Promise.resolve()
   const changed = () => { window.dispatchEvent(new Event('undertow:memory-changed')) }
@@ -15,18 +16,20 @@ export function createMemoryRecorder(onError: () => void) {
     active = null
     pending = api.memoryEnd({
       sessionId: play.sessionId,
-      listenedSeconds: Math.max(play.saved, seconds),
+      listenedSeconds: Math.max(play.saved, offset + seconds),
       durationSec: play.duration || undefined,
       endedAt: Date.now()
     }).then(changed, onError)
     return pending
   }
 
-  function start(track: Track): void {
-    if (closing || active) return
-    const sessionId = crypto.randomUUID()
+  function start(track: Track, point?: import('../../../shared/types').FlowPoint): string {
+    if (closing || active) return ''
+    offset = point?.listened ?? 0
+    const sessionId = point?.sessionId || crypto.randomUUID()
     active = { sessionId, saved: 0, duration: track.durationSec ?? 0, playing: true }
-    void api.memoryStart({ sessionId, track, startedAt: Date.now() }).then(changed, onError)
+    void api.memoryStart({ sessionId, track, resume: Boolean(point), startedAt: Date.now() }).then(changed, onError)
+    return sessionId
   }
 
   function update(snapshot: Snapshot, engine: AudioEngine): void {
@@ -36,7 +39,7 @@ export function createMemoryRecorder(onError: () => void) {
     if (snapshot.duration > 0) play.duration = snapshot.duration
     const paused = play.playing && !snapshot.playing
     play.playing = snapshot.playing
-    const seconds = engine.listenedSeconds()
+    const seconds = offset + engine.listenedSeconds()
     if (seconds <= play.saved || (!paused && seconds - play.saved < 5)) return
     play.saved = seconds
     void api.memoryProgress({
@@ -46,8 +49,9 @@ export function createMemoryRecorder(onError: () => void) {
     }).then(() => { if (paused) changed() }, onError)
   }
 
-  function connect(engine: AudioEngine): () => void {
+  function connect(engine: AudioEngine, save?: () => void): () => void {
     const flush = () => {
+      save?.()
       closing = true
       return finish(engine.listenedSeconds())
     }

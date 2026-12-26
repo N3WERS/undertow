@@ -336,3 +336,23 @@ export async function importYoutubeFromYandex(
     .map((track) => ({ track, likedAt: lib.likedAt?.[track.id] }))
   return importTracks(entries, { limit, onProgress })
 }
+
+// Cache entries contain the matched copy only. Require independent original metadata.
+export function confirmedImports(anchors: Track[], originals: Track[], entries: CacheFile = loadCache()) {
+  const available = new Map(originals.map(t=>[t.id,t]))
+  const wanted = new Map(anchors.filter(t=>t.id.startsWith('yt:')).map(t=>[t.id,t]))
+  const matches = new Map<string,Track[]>()
+  for (const [id,entry] of Object.entries(entries)) {
+    if (!id.startsWith('ym:') || 'miss' in entry || !entry.track || !wanted.has(entry.track.id)) continue
+    const copy = wanted.get(entry.track.id)!
+    const source = available.get(id)
+    if (!source || !source.durationSec || !copy.durationSec || Math.abs(source.durationSec-copy.durationSec)>3 ||
+        BAD_VERSION.test(source.title) || BAD_VERSION.test(copy.title) || matchScore(source,copy)<0.95) {
+      matches.set(copy.id,[])
+      wanted.delete(copy.id)
+      continue
+    }
+    matches.set(copy.id,[...(matches.get(copy.id) ?? []),source])
+  }
+  return [...matches.values()].filter(list=>list.length===1).map(list=>list[0])
+}

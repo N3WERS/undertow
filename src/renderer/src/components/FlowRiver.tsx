@@ -54,31 +54,9 @@ interface Reason {
  * и только потом «похоже на» и сырое семя.
  */
 function describeRoute(route?: FlowRoute): Reason {
-  if (!route) {
-    return { chip: 'без маршрута', detail: 'поток не запомнил, откуда он пришёл' }
-  }
-  if (route.library) {
-    return { chip: 'из библиотеки', detail: 'трек из вашей библиотеки' }
-  }
-  if (route.hop === 2) {
-    return {
-      chip: 'через соседа',
-      detail: route.via ? `сосед — «${route.via}»` : 'второй шаг по похожим трекам'
-    }
-  }
-  if (route.hop === 1) {
-    return { chip: 'прямой', detail: route.seed ? `от «${route.seed}»` : 'прямо от опорного трека' }
-  }
-  if (route.anchor) {
-    return { chip: 'похоже на', detail: `«${route.anchor}»` }
-  }
-  if (route.via) {
-    return { chip: 'через соседа', detail: `сосед — «${route.via}»` }
-  }
-  if (route.seed) {
-    return { chip: 'от трека', detail: `«${route.seed}»` }
-  }
-  return { chip: 'без маршрута', detail: 'поток не запомнил, откуда он пришёл' }
+  if (route?.library) return {chip:'Из библиотеки',detail:'Из вашей библиотеки'}
+  if (route?.anchor) return {chip:'Похоже на',detail:'«'+route.anchor+'»'}
+  return {chip:'Течение',detail:''}
 }
 
 /** Время точки на оси: `14:03`; `playedAt = 0` — время неизвестно, «—». */

@@ -184,6 +184,55 @@ async function audio() {
   check(manualStarts[4][1] === false && manualStarts.filter(x => x[1]).length === 2,
     'automatic/repeat transitions are not manual and history starts once')
   m.destroy()
+  const resume = new AudioEngine(handlers)
+  await resume.setQueue(list,0)
+  await until(()=>resume.started)
+  resume.seek(11.25)
+  await until(()=>resume.position()>=11.2)
+  const point=resume.position()
+  check(resume.listenedSeconds()<2,'seek is not listening time')
+  await resume.setQueue([list[1]],0,true)
+  await until(()=>resume.started)
+  await resume.setQueue([list[2]],0,true)
+  await until(()=>resume.started)
+  const resolver=window.undertow.resolve
+  window.undertow.resolve=async()=>{throw Error('offline')}
+  await resume.continueFlow(list,0,point,[],()=>true,()=>fail('offline commit')).catch(()=>{})
+  check(resume.queueTrack().id==='C' && !resume.els[resume.active].paused,'offline return preserves manual playback')
+  window.undertow.resolve=resolver
+  const late=resume.continueFlow(list,0,point,[],()=>false,()=>fail('late commit'))
+  check(!await late && resume.queueTrack().id==='C','late return ignored')
+  const positions=[]
+  for(const el of resume.els) el.addEventListener('playing',()=>positions.push(el.currentTime))
+  await resume.continueFlow(list,0,point,[],()=>true,()=>{})
+  await until(()=>resume.started)
+  check(resume.queueTrack().id==='A' && Math.abs(positions[0]-point)<0.3,'same second before first playing event')
+  resume.addToQueue(list[2])
+  check(resume.additions()[0].id==='C' && resume.getQueue()[1].id==='C','explicit additions precede recommendations')
+  resume.destroy()
+  const restarted=new AudioEngine(handlers)
+  const restoredPositions=[]
+  await restarted.restore(list,0,false,false,{id:'A',position:point,listened:2,sessionId:'one',added:['B']})
+  check(!restarted.playing && restarted.additions()[0].id==='B','restart is paused with explicit additions')
+  restarted.ensureGraph()
+  for (const el of restarted.els) el.addEventListener('playing',()=>restoredPositions.push(el.currentTime))
+  await restarted.toggle()
+  await until(()=>restarted.started)
+  check(Math.abs(restoredPositions[0]-point)<0.3,'restart seeks before playing')
+  restarted.destroy()
+  const rapid = new AudioEngine(handlers)
+  window.undertow.resolve=async()=>stream('B')
+  window.undertow.flowRecover=async ids=>({ids})
+  await rapid.setQueue(Array.from({length:15},(_,i)=>track('fast'+i)),0)
+  await until(()=>rapid.started)
+  for(let i=0;i<10;i++){
+    await rapid.next(true)
+    await wait(35)
+  }
+  await until(()=>rapid.started && !rapid.switching)
+  check(rapid.getIndex()===10 && rapid.queueTrack().id==='fast10','ten rapid skips end on the requested song')
+  rapid.destroy()
+  window.undertow.resolve=resolver
   const beforeFailure = starts.length
   let failed = false
   const unavailable = new AudioEngine(new Proxy({
@@ -518,7 +567,7 @@ async function ui() {
   Array.from(document.querySelectorAll('.flow-mode-chip')).find(b => b.textContent.includes('В моменте')).click()
   await until(() => localStorage.getItem('undertow.flowMode') === 'moment')
   check(true, 'flow settings and mode persist')
-  const roles = ['core', 'recent', 'session', 'adjacent', 'manual', 'top']
+  const roles = ['forgotten','core', 'recent', 'session', 'adjacent', 'manual', 'top']
   let anchors = roles.map(role => ({ role, track: track(role) }))
   window.undertow.flowDiscoveries = async () => []
   window.undertow.flowInfo = async () => ({ active: true, anchors })
@@ -534,11 +583,13 @@ async function ui() {
   }
   let toast
   root.render(<FlowView active queue={[]} index={-1} loading={false} playing={false} onToast={message => { toast = message }}/>)
+  await until(() => document.querySelector('.water-details'))
+  document.querySelector('.water-details').open = true
   await until(() => document.querySelectorAll('.flow-anchor').length === roles.length)
   check(roles.every(role => document.querySelector('.flow-anchor-role.role-' + role)?.textContent.trim()),
     'new and restored anchor roles have labels')
   const clickAnchor = label => document.querySelector('.flow-anchor-actions [aria-label="' + label + '"]').click()
-  clickAnchor('Закрепить трек')
+  clickAnchor('Учитывать при подборе')
   await until(() => document.querySelector('.flow-anchor.pinned [aria-pressed="true"]'))
   clickAnchor('Открепить трек')
   await until(() => !document.querySelector('.flow-anchor.pinned'))
@@ -556,6 +607,34 @@ async function ui() {
   const css = document.createElement('style')
   css.textContent = memoryCss
   document.head.appendChild(css)
+  for(const width of [540,960,1300]){
+    container.style.width=width+'px'
+    const renderSong=i=>root.render(<FlowView active playing actual={{...track('ui'+i),title:i%2?'Название '.repeat(60):'Вода'}}
+      loading={false} onNext={()=>{}} onToggle={()=>{}}/>)
+    renderSong(0)
+    await until(()=>document.querySelector('.water-meta h2')?.textContent==='Вода')
+    const skip=document.querySelector('.water-controls [aria-label="Пропустить"]')
+    skip.focus()
+    const scroller=document.querySelector('.flow-three')
+    scroller.style.height="485px"
+    scroller.scrollTop=20
+    await wait(240)
+    const before=skip.getBoundingClientRect()
+    const top=scroller.scrollTop
+    for(let i=1;i<=10;i++) {
+      renderSong(i)
+      await until(()=>document.querySelector('.water-art')?.getAttribute('src') && document.querySelector('.water-meta p')?.textContent==='ui'+i)
+      const now=skip.getBoundingClientRect()
+      const art=document.querySelector('.water-art').getBoundingClientRect()
+      const heading=document.querySelector('.water-meta h1').getBoundingClientRect()
+      if (heading.left >= art.right && Math.abs(heading.top-art.top)>1)
+        throw Error('Flow heading misaligned at '+width)
+      if(Math.abs(now.x-before.x)>1 || Math.abs(now.y-before.y)>1 || document.activeElement!==skip || top!==scroller.scrollTop)
+        throw Error('unstable controls at '+JSON.stringify([width,before.x,now.x,before.y,now.y,top,scroller.scrollTop,document.activeElement===skip]))
+    }
+    check(!document.querySelector('.flow-next') && scroller.scrollWidth<=scroller.clientWidth+1,'stable flow controls, focus and scroll at '+width)
+  }
+  container.style.width=''
   const cardTrack = { ...track('card-a'), title: 'Линия прилива', artist: 'Северный берег', durationSec: 200 }
   const cardLive = { ...cardTrack, id: 'card-b', title: 'Линия прилива (Live)', durationSec: 225 }
   const cardMissing = { ...cardTrack, id: 'card-c', playable: false }

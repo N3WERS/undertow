@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { FlowSoundMeter } from './flowSound.ts'
+import { combineSound, FlowSoundMeter } from './flowSound.ts'
 
 const SR = 44100
 const N = 1024
@@ -273,4 +273,14 @@ describe('FlowSoundMeter', () => {
     assert.ok(r)
     assertRanges(r)
   })
+})
+
+it('Flow 3: separate windows raise confidence without inventing a steady pitch', () => {
+  const section = {energy:0.2,bass:0.2,brightness:0.6,dynamics:0.2,rhythm:0.6,key:5,bpm:100}
+  const first = combineSound([section])!
+  const full = combineSound([section,{...section,energy:0.8,key:1},{...section,energy:0.5,bpm:155}])!
+  assert.ok(first.confidence! < full.confidence!)
+  assert.equal(full.energy,0.5)
+  assert.equal(full.bpm,0)
+  assert.equal(full.key,-1)
 })

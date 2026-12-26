@@ -1,8 +1,8 @@
 /**
- * Чистая логика выбора и ротации якорей «Течения 2.0».
+ * Выбор и ротация исходных записей «Течения 3.0».
  *
  * Ни сети, ни состояния модуля: на входе снимок библиотеки и реакции сессии,
- * на выходе до 12 уникальных якорей четырёх смысловых ролей (core/recent/
+ * на выходе до 12 уникальных якорей пяти смысловых ролей (core/recent/forgotten/
  * session/adjacent) плюс ручные контексты. Старые роли (like/top/middle/
  * history/unexpected/manual) остаются валидными при загрузке прежних сессий.
  *
@@ -18,12 +18,12 @@
 import type { FlowAnchor, FlowAnchorRole, FlowMode, Track } from '../../shared/types'
 
 export const MAX_ANCHORS = 12
-export const ANCHOR_QUOTA = { core: 5, recent: 3, session: 2, adjacent: 2 } as const
+export const ANCHOR_QUOTA = { core: 4, recent: 3, forgotten: 2, session: 2, adjacent: 1 } as const
 const DAY = 86_400_000
 const RECENT_LIKE_MS = 30 * DAY
 const RECENT_PLAY_MS = 14 * DAY
 
-export type NewAnchorRole = 'core' | 'recent' | 'session' | 'adjacent'
+export type NewAnchorRole = keyof typeof ANCHOR_QUOTA
 export type ScoreLookup =
   | Map<string, number>
   | Record<string, number>
@@ -172,7 +172,7 @@ function modeWeights(mode: FlowMode | undefined): RoleSplit {
   }
 }
 
-function extraArtists(track: Track): string[] {
+export function extraArtists(track: Track): string[] {
   const names = new Set<string>()
   for (const a of track.artists ?? []) {
     const key = token(typeof a === 'string' ? a : a?.name)
@@ -297,7 +297,15 @@ function buildWorld(input: AnchorSource): World {
   const historyKeys = new Set(history.map(anchorKey))
   const reactionIds = new Set(reactions.map((t) => t.id))
   const reactionKeys = new Set(reactions.map(anchorKey))
-  const likedAt = input.likedAt ?? {}
+  // Bulk imports have a synthetic timestamp shared by an entire batch.
+  const likedAt = { ...input.likedAt }
+  const batches = new Map<number, number>()
+  for (const t of likes) {
+    const minute = Math.floor(likedAt[t.id] / 60000)
+    if (minute) batches.set(minute, (batches.get(minute) ?? 0) + 1)
+  }
+  for (const id of Object.keys(likedAt))
+    if ((batches.get(Math.floor(likedAt[id] / 60000)) ?? 0) >= 20) delete likedAt[id]
   const playedAt = input.playedAt ?? {}
 
   let hasFeatures = false
@@ -366,7 +374,6 @@ function buildWorld(input: AnchorSource): World {
   if (!mainGroup) {
     let best = -Infinity
     for (const [key, score] of groupScore) {
-      if (key === 'untagged' && groups.size > 1) continue
       if (score > best || (score === best && key < mainGroup)) {
         best = score
         mainGroup = key
@@ -521,12 +528,27 @@ function compatiblePool(world: World): Track[] {
     if (!t?.id) continue
     if (seen.has(t.id) || seen.has(anchorKey(t))) continue
     if (world.removed.has(t.id) || world.removed.has(anchorKey(t))) continue
-    if (!inMainOrAdjacent(world, t)) continue
+    if (!inMainOrAdjacent(world, t) && world.mainGroup !== 'untagged') continue
     seen.add(t.id)
     seen.add(anchorKey(t))
     out.push(t)
   }
   return out
+}
+
+function diversity(existing: Track[]) {
+  const count = new Map<string, number>()
+  const primary = new Set<string>()
+  for (const t of existing) {
+    const names = extraArtists(t)
+    primary.add(names[0])
+    for (const name of names) count.set(name, (count.get(name) ?? 0) + 1)
+  }
+  return (track: Track) => {
+    const names = extraArtists(track)
+    const peak = Math.max(0, ...names.map(name => count.get(name) ?? 0))
+    return peak >= 2 ? 10 + peak : primary.has(names[0]) ? 2 : peak
+  }
 }
 
 export function selectAnchors(input: AnchorSource): AnchorSelection {
@@ -549,81 +571,38 @@ export function selectAnchors(input: AnchorSource): AnchorSelection {
     chosenKeys.add(anchorKey(track))
     return true
   }
-  const countRole = (role: FlowAnchorRole): number => chosen.filter((a) => a.role === role).length
-
-  // 1. Ручной контекст запуска сохраняется всегда.
-  for (const t of world.manual) {
-    if (chosen.length >= MAX_ANCHORS) break
-    add(t, 'manual')
+  for (const t of world.manual.slice(0, MAX_ANCHORS)) add(t, 'manual')
+  const sorted = sortByRating(world, compatiblePool(world))
+  const main = sorted.filter(t => primaryGroup(world,t) === world.mainGroup || primaryGroup(world,t) === 'untagged')
+  const reserve = main.filter(t => !isReaction(world,t))
+  function fill(role: keyof typeof ANCHOR_QUOTA, candidates: Track[]) {
+    for (let i = 0; i < ANCHOR_QUOTA[role] && chosen.length < MAX_ANCHORS; i++) {
+      const cost = diversity(chosen.map(a => a.track))
+      const list = candidates.filter(canAdd)
+      const reaction = role==='session' ? list.find(t => isReaction(world,t) && cost(t)<10) : undefined
+      const best = reaction ?? list.find(t => !cost(t)) ?? list.find(t => cost(t) < 2)
+      if (best) add(best, role)
+      else if (list.length && !sorted.some(t => canAdd(t) && cost(t) < 2))
+        add(list.find(t => cost(t) < 10) ?? list[0], role)
+      else break
+    }
   }
-
-  const pool = compatiblePool(world)
-  const sorted = sortByRating(world, pool)
-  // Резерв основной группы: без жанровых метаданных это весь общий резерв,
-  // иначе смежные соседи не размываются в core/recent/session.
-  const mainPool = pool.filter(t => primaryGroup(world,t) === world.mainGroup)
-  if (mainPool.length < 10 && world.mainGroup !== 'untagged') {
-    mainPool.push(...sortByArtistThenRating(world, sorted.filter(t => primaryGroup(world,t) === 'untagged')).slice(0, 10 - mainPool.length))
-  }
-
-  // 2. Core: до 5 любимых; сначала разные исполнители по силе артиста.
-  const corePool = sortByArtistThenRating(
-    world,
-    mainPool.filter((t) => !isReaction(world, t) && isFavorite(world, t))
-  )
-  const usedCoreArtists = new Set<string>()
-  for (const t of corePool) {
-    if (countRole('core') >= ANCHOR_QUOTA.core || chosen.length >= MAX_ANCHORS) break
-    const names = world.artists.get(t.id) ?? []
-    if (names.some((n) => usedCoreArtists.has(n))) continue
-    if (add(t, 'core')) for (const n of names) usedCoreArtists.add(n)
-  }
-  for (const t of corePool) {
-    if (countRole('core') >= ANCHOR_QUOTA.core || chosen.length >= MAX_ANCHORS) break
-    add(t, 'core')
-  }
-
-  // 3. Recent: актуальные лайки/прослушивания по времени, реакции не крадём.
-  const recentCandidates = mainPool
-    .filter((t) => !isReaction(world, t) && isRecentTrack(world, t) && !chosenIds.has(t.id))
-    .sort((a, b) => {
-      const ta = Math.max(world.likedAt[a.id] ?? 0, world.playedAt[a.id] ?? 0)
-      const tb = Math.max(world.likedAt[b.id] ?? 0, world.playedAt[b.id] ?? 0)
-      if (tb !== ta) return tb - ta
-      return ratingOf(world, b) - ratingOf(world, a) || tieKey(a) - tieKey(b)
-    })
-  for (const t of recentCandidates) {
-    if (countRole('recent') >= ANCHOR_QUOTA.recent || chosen.length >= MAX_ANCHORS) break
-    add(t, 'recent')
-  }
-
-  // 4. Session: явные положительные реакции текущей сессии; до них — резерв.
-  const reactions = world.reactions
-  for (let i = reactions.length - 1; i >= 0; i--) {
-    if (countRole('session') >= ANCHOR_QUOTA.session || chosen.length >= MAX_ANCHORS) break
-    const t = reactions[i]
-    if (!inMainOrAdjacent(world, t)) continue
-    add(t, 'session')
-  }
-  for (const t of sortByRating(world, mainPool)) {
-    if (countRole('session') >= ANCHOR_QUOTA.session || chosen.length >= MAX_ANCHORS) break
-    add(t, 'session')
-  }
-  // 5. Adjacent: только смежные совместимые группы.
-  const adjacent = sorted.filter((t) => {
-    if (chosenIds.has(t.id) || isReaction(world,t)) return false
-    const primary = primaryGroup(world, t)
-    return primary !== world.mainGroup && world.adjacentGroups.has(primary)
-  })
-  for (const t of adjacent) {
-    if (countRole('adjacent') >= ANCHOR_QUOTA.adjacent || chosen.length >= MAX_ANCHORS) break
-    add(t, 'adjacent')
-  }
-
-  // 6. Добираем до 12 совместимым резервом (включая общий резерв без тегов).
-  for (const t of sorted) {
-    if (chosen.length >= MAX_ANCHORS) break
-    if (!isReaction(world,t)) add(t, 'adjacent')
+  const byTime = (t: Track) => Math.max(world.likedAt[t.id] ?? 0, world.playedAt[t.id] ?? 0)
+  const core = sortByArtistThenRating(world,reserve.filter(t => isFavorite(world,t)))
+  const fresh = new Set(reserve.filter(t=>isRecentTrack(world,t)).sort((a,b)=>byTime(b)-byTime(a)).slice(0,3))
+  const old = new Set(reserve.filter(t=>byTime(t)>0 && !isRecentTrack(world,t)).sort((a,b)=>byTime(a)-byTime(b)).slice(0,2))
+  const available = core.filter(t => !fresh.has(t) && !old.has(t))
+  fill('core', core.length >= 12 ? [...available,...core] : core)
+  fill('recent', [...reserve.filter(t => isRecentTrack(world,t)).sort((a,b) => byTime(b)-byTime(a)), ...reserve])
+  fill('session', [...world.reactions.filter(t => inMainOrAdjacent(world,t)).reverse(), ...available, ...reserve])
+  fill('forgotten', [...reserve.filter(t => byTime(t)>0 && !isRecentTrack(world,t)).sort((a,b) => byTime(a)-byTime(b)), ...reserve.slice().reverse()])
+  fill('adjacent', [...sorted.filter(t => world.adjacentGroups.has(primaryGroup(world,t))), ...sorted.slice().reverse()])
+  while (chosen.length < MAX_ANCHORS) {
+    const cost = diversity(chosen.map(a => a.track))
+    const pool = sorted.filter(canAdd)
+    if (!pool.length) break
+    const next = pool.reduce((a,b) => cost(a) <= cost(b) ? a : b)
+    add(next, primaryGroup(world,next) === world.mainGroup ? 'core' : 'adjacent')
   }
 
   return { anchors: chosen, group: world.mainGroup }
@@ -718,12 +697,17 @@ export function planRotation(input: RotationInput): RotationPlan {
   }
 
   const takeCandidate = (old: FlowAnchor, preferSession: boolean): Candidate | undefined => {
-    const free = candidates.filter(c =>
+    let free = candidates.filter(c =>
       c.reaction === preferSession &&
       !usedCandidateIds.has(c.track.id) &&
       !usedCandidateKeys.has(anchorKey(c.track))
     )
     if (!free.length) return undefined
+    const cost = diversity([...current.filter(a => a !== old && !oldRemoved.has(a.track.id)).map(a => a.track),
+      ...replacements.map(r => r.next)])
+    const min = Math.min(...free.map(c => cost(c.track)))
+    if (min >= 10 && preferSession && candidates.some(c => cost(c.track) < 10)) return undefined
+    free = free.filter(c => cost(c.track) === min)
     const oldBucket = roleBucket(old.role)
     let pick: Candidate | undefined
     if (preferSession) {
@@ -824,6 +808,7 @@ export function pickAnchorReplacement(
   const currentIds = new Set(input.current.map((a) => a.track.id))
   const currentKeys = new Set(input.current.map((a) => anchorKey(a.track)))
   const oldBucket = roleBucket(old.role)
+  const cost = diversity(input.current.filter(a => a.track.id !== old.track.id).map(a => a.track))
   const list = compatiblePool(world)
     .filter((t) => {
       if (t.id === old.track.id || currentIds.has(t.id)) return false
@@ -842,6 +827,8 @@ export function pickAnchorReplacement(
       }
     })
     .sort((a, b) => {
+      const delta = cost(a.track) - cost(b.track)
+      if (delta) return delta
       if (oldBucket === 'core') {
         if (Number(b.main) !== Number(a.main)) return Number(b.main) - Number(a.main)
         if (Number(b.reaction) !== Number(a.reaction)) return Number(a.reaction) - Number(b.reaction)

@@ -51,7 +51,6 @@
 .eyebrow {display:flex;align-items:center;gap:10px;text-transform:uppercase;letter-spacing:2px;font-size:11.5px;font-weight:670;color:var(--ut-aqua)}
 .wave-actions {display:flex;align-items:center;gap:10px}
 .wave-actions .ui-action {font-size:14px; padding-inline:21px}
-.wave-actions .ui-action--secondary {background:#102839ab;border:0}
 .home-scroll .section.home-shelf {margin:0 0 42px;padding:0}
 .home-shelf .section-head {margin:0 0 16px}
 .home-shelf-grid {
