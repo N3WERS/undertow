@@ -1,3 +1,4 @@
+import { flowPreview } from './preview'
 import {
   app,
   BrowserWindow,
@@ -36,7 +37,7 @@ const MINI_W = 460
 const MINI_H = 300
 
 /** Тот же идентификатор, что `build.appId`: Windows связывает ярлык и уведомления по нему. */
-const APP_ID = 'ai.n3wers.undertow'
+const APP_ID = flowPreview ? 'ai.n3wers.undertow.flow4preview' : 'ai.n3wers.undertow'
 
 /**
  * Схемы, которые разрешено открывать во внешнем браузере.
@@ -428,12 +429,14 @@ function registerWindowIpc(): void {
     return presence.setConfig(enabled === undefined ? {} : { enabled: Boolean(enabled) })
   })
   ipcMain.handle('app:startup-get', () => {
+    if (flowPreview) return false
     const settings = loginSettings()
     return app.getLoginItemSettings(settings).openAtLogin
   })
   ipcMain.handle('app:startup-set', (e, on: unknown) => {
     // привилегированное действие (запись в реестр автозапуска)
     if (!assertSender(e)) throw new Error('Запрос отклонён')
+    if (flowPreview) return false
     const settings = { ...loginSettings(), openAtLogin: Boolean(on) }
     app.setLoginItemSettings(settings)
     return app.getLoginItemSettings(settings).openAtLogin
@@ -809,8 +812,10 @@ if (!singleInstance) {
     .whenReady()
     .then(async () => {
       app.setAppUserModelId(APP_ID)
-      setupProtocol()
-      setupJumpList()
+      if (!flowPreview) {
+        setupProtocol()
+        setupJumpList()
+      }
       setupMediaKeys()
       applyCsp()
       log('--- app start', app.getVersion(), '---', 'log:', logPath())
@@ -827,7 +832,7 @@ if (!singleInstance) {
       registerWindowIpc()
       createWindow()
       createTray()
-      initUpdater()
+      if (!flowPreview) initUpdater()
       // Необязательные подсистемы не должны ронять запуск и не должны
       // превращаться в «фатальную ошибку» через unhandledRejection (MC-15).
       void presence.init().catch((e: unknown) => {

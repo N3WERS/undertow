@@ -8,6 +8,9 @@ import { app, BrowserWindow } from 'electron'
 import { createRequire } from 'node:module'
 import type { AppUpdater } from 'electron-updater'
 import { log } from './log'
+import { flowPreview } from './preview'
+
+const updatesEnabled = app.isPackaged && !flowPreview
 
 // electron-updater — CommonJS. ESM named import падает в packaged-сборке.
 const { autoUpdater } = createRequire(import.meta.url)('electron-updater') as {
@@ -34,7 +37,7 @@ export interface UpdateState {
 }
 
 let state: UpdateState = {
-  status: app.isPackaged ? 'idle' : 'disabled',
+  status: updatesEnabled ? 'idle' : 'disabled',
   currentVersion: app.getVersion(),
   version: null,
   notes: null,
@@ -120,7 +123,7 @@ export function initUpdater(): void {
     })
   })
 
-  if (!app.isPackaged) {
+  if (!updatesEnabled) {
     publish({
       status: 'disabled',
       error: null,
@@ -145,7 +148,7 @@ export function initUpdater(): void {
 }
 
 export async function checkForUpdates(): Promise<UpdateState> {
-  if (!app.isPackaged) return getUpdateState()
+  if (!updatesEnabled) return getUpdateState()
   if (state.status === 'checking' || state.status === 'downloading') return getUpdateState()
   publish({ status: 'checking', error: null })
   try {
@@ -176,7 +179,7 @@ function updateErrorText(e: unknown): string {
 }
 
 export async function downloadUpdate(): Promise<UpdateState> {
-  if (!app.isPackaged) return getUpdateState()
+  if (!updatesEnabled) return getUpdateState()
   if (state.status !== 'available' && state.status !== 'error') return getUpdateState()
   publish({ status: 'downloading', progress: 0, error: null })
   try {
@@ -203,7 +206,7 @@ export function installUpdate(): boolean {
     log('update install: already in progress, ignored')
     return false
   }
-  if (!app.isPackaged) return false
+  if (!updatesEnabled) return false
   if (state.status !== 'downloaded') {
     log('update install: nothing downloaded, status=', state.status)
     return false

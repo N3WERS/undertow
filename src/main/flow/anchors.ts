@@ -30,10 +30,16 @@ export type ScoreLookup =
   | ((id: string) => number | undefined)
 
 export interface AnchorSource {
+  budget?: {
+    recent: boolean
+    fresh(t:Track): boolean
+    fit(t:Track): number
+  }
   likes: Track[]
   /** История уже может быть отфильтрована; дополнительно режется trustedHistory. */
   history: Track[]
   likedAt?: Record<string, number>
+  imported?: ReadonlySet<string>
   playedAt?: Record<string, number>
   /** Жанровые/иные теги трека (локальный кэш, без сети). */
   tagsOf?: (track: Track) => string[]
@@ -53,6 +59,9 @@ export interface AnchorSource {
   preferredGenres?: string[]
   /** Ключ основной группы, зафиксированный на сессию. */
   preferredGroup?: string
+  /** Evidence is optional for old sessions and callers without listening history. */
+  interest?: (track: Track) => number
+  variety?: number
   mode?: FlowMode
   now?: number
 }
@@ -65,6 +74,7 @@ export interface AnchorSelection {
 
 export interface RotationInput extends AnchorSource {
   current: FlowAnchor[]
+  review?: (anchor:FlowAnchor)=>boolean
   pinned?: Iterable<string>
   anchorScore?: ScoreLookup
   anchorYield?: ScoreLookup
@@ -298,15 +308,15 @@ function buildWorld(input: AnchorSource): World {
   const reactionIds = new Set(reactions.map((t) => t.id))
   const reactionKeys = new Set(reactions.map(anchorKey))
   // Bulk imports have a synthetic timestamp shared by an entire batch.
-  const likedAt = { ...input.likedAt }
+  const likedAt = input.budget?.recent===false ? {} : { ...input.likedAt }
   const batches = new Map<number, number>()
   for (const t of likes) {
     const minute = Math.floor(likedAt[t.id] / 60000)
     if (minute) batches.set(minute, (batches.get(minute) ?? 0) + 1)
   }
   for (const id of Object.keys(likedAt))
-    if ((batches.get(Math.floor(likedAt[id] / 60000)) ?? 0) >= 20) delete likedAt[id]
-  const playedAt = input.playedAt ?? {}
+    if (input.imported?.has(id) || (batches.get(Math.floor(likedAt[id] / 60000)) ?? 0) >= 20) delete likedAt[id]
+  const playedAt = input.budget?.recent===false ? {} : input.playedAt ?? {}
 
   let hasFeatures = false
   for (const t of all.values()) {
@@ -329,9 +339,18 @@ function buildWorld(input: AnchorSource): World {
   }
 
   const weights = modeWeights(input.mode)
+  const interest = new Map<string, number>()
+  for (const t of grouped.values()) interest.set(t.id, input.interest?.(t) ?? 0)
   const preferredArtists = new Set((input.preferredArtists ?? []).map(token).filter(Boolean))
   const preferredGenres = new Set((input.preferredGenres ?? []).map(token).filter(Boolean))
 
+  // Keep the entire imported catalogue available, but bound its aggregate
+  // support in each direction. Independent plays and reactions retain full weight.
+  const likeWeight = new Map<string, number>()
+  if (input.imported?.size) for (const list of groups.values()) {
+    const rows = list.filter(t=>input.imported!.has(t.id))
+    for (const t of rows) likeWeight.set(t.id, Math.min(1,3/rows.length))
+  }
   // Сила артиста: уникальные лайки + явные выборы/реакции в текущей группе.
   const artistRaw = new Map<string, number>()
   for (const t of grouped.values()) {
@@ -339,8 +358,9 @@ function buildWorld(input: AnchorSource): World {
     const names = artists.get(t.id) ?? []
     if (!names.length) continue
     let weight = 0
-    if (liked) weight += 1
+    if (liked) weight += likeWeight.get(t.id) ?? 1
     if (historyIds.has(t.id)) weight += 0.35
+    weight += (interest.get(t.id) ?? 0) * 0.6
     if (reactionIds.has(t.id) || reactionKeys.has(anchorKey(t))) weight += 2
     if (names.some((n) => preferredArtists.has(n))) weight += 8
     if (weight <= 0) continue
@@ -352,11 +372,15 @@ function buildWorld(input: AnchorSource): World {
   const groupScore = new Map<string, number>()
   for (const [key, list] of groups) {
     let score = 0
+    const listeners = new Map<string, number>()
     for (const t of list) {
       const liked = likedIds.has(t.id)
       const lt = likedAt[t.id] ?? 0
       const isRecent = liked && lt > 0 && now - lt <= RECENT_LIKE_MS
-      let w = liked ? 4 * weights.favorite : historyIds.has(t.id) ? 1.4 : 1
+      let w = liked ? 4 * weights.favorite * (likeWeight.get(t.id) ?? 1) : historyIds.has(t.id) ? 1.4 : 1
+      const support = interest.get(t.id) ?? 0
+      const artist = artists.get(t.id)?.[0]
+      if (artist && support > 0) listeners.set(artist, Math.max(support, listeners.get(artist) ?? 0))
       if (isRecent) w += 1.5 * weights.recent
       if (reactionIds.has(t.id)) w += 1.5
       const tTags = tags.get(t.id) ?? []
@@ -366,6 +390,12 @@ function buildWorld(input: AnchorSource): World {
       score += w
     }
     score *= Math.pow(Math.max(1, list.length), (weights.concentration - 1) * 0.5)
+    if (input.interest) {
+      // Imported likes provide a base, not an insurmountable vote total.
+      // Several artists with repeat listens can outweigh a much bigger archive.
+      const support = [...listeners.values()].reduce((sum, n) => sum + n, 0)
+      score = Math.sqrt(score) + Math.sqrt(support) * 1.65
+    }
     groupScore.set(key, score)
   }
 
@@ -422,7 +452,7 @@ function buildWorld(input: AnchorSource): World {
   }
 
   for (const t of all.values()) {
-    world.ratings.set(t.id, computeRating(world, t))
+    world.ratings.set(t.id, computeRating(world, t) + (interest.get(t.id) ?? 0))
   }
 
   for (const [key, list] of groups) {
@@ -573,10 +603,29 @@ export function selectAnchors(input: AnchorSource): AnchorSelection {
   }
   for (const t of world.manual.slice(0, MAX_ANCHORS)) add(t, 'manual')
   const sorted = sortByRating(world, compatiblePool(world))
+  // Keep the main style, but give other proven tastes real recommendation
+  // sources. A single tagged artist in an otherwise untagged import is not
+  // evidence that the whole library belongs to that style.
+  const alternatives: Track[] = []
+  if (input.variety != null && !chosen.length && !input.preferredGenres?.length && !input.preferredArtists?.length) {
+    const pool = sortByRating(world, [...world.likes, ...world.history])
+      .filter(t => !inMainOrAdjacent(world, t) &&
+        (world.mainGroup !== 'untagged' || (input.interest?.(t) ?? 0) >= 3))
+    const tags = new Set<string>()
+    const count = Math.max(1 + Math.round(input.variety * 0.03), MAX_ANCHORS - sorted.length)
+    while (alternatives.length < count) {
+      const cost = diversity(alternatives)
+      const next = pool.find(t => !cost(t) && !tags.has(primaryGroup(world, t))) ??
+        pool.find(t => !cost(t))
+      if (!next) break
+      alternatives.push(next)
+      tags.add(primaryGroup(world, next))
+    }
+  }
   const main = sorted.filter(t => primaryGroup(world,t) === world.mainGroup || primaryGroup(world,t) === 'untagged')
   const reserve = main.filter(t => !isReaction(world,t))
-  function fill(role: keyof typeof ANCHOR_QUOTA, candidates: Track[]) {
-    for (let i = 0; i < ANCHOR_QUOTA[role] && chosen.length < MAX_ANCHORS; i++) {
+  function fill(role: keyof typeof ANCHOR_QUOTA | 'release', candidates: Track[], count:number=role==='release'?2:ANCHOR_QUOTA[role]) {
+    for (let i = 0; i < count && chosen.length < MAX_ANCHORS; i++) {
       const cost = diversity(chosen.map(a => a.track))
       const list = candidates.filter(canAdd)
       const reaction = role==='session' ? list.find(t => isReaction(world,t) && cost(t)<10) : undefined
@@ -592,7 +641,33 @@ export function selectAnchors(input: AnchorSource): AnchorSelection {
   const fresh = new Set(reserve.filter(t=>isRecentTrack(world,t)).sort((a,b)=>byTime(b)-byTime(a)).slice(0,3))
   const old = new Set(reserve.filter(t=>byTime(t)>0 && !isRecentTrack(world,t)).sort((a,b)=>byTime(a)-byTime(b)).slice(0,2))
   const available = core.filter(t => !fresh.has(t) && !old.has(t))
+  if(input.budget) {
+    const budget=input.budget
+    const present=[...world.reactions.slice().reverse(),...sorted.filter(t=>isRecentTrack(world,t))]
+      .sort((a,b)=>budget.fit(b)-budget.fit(a)||byTime(b)-byTime(a))
+    const recentLikes=reserve.filter(t=>world.now-(world.likedAt[t.id]??0)<RECENT_LIKE_MS)
+      .sort((a,b)=>byTime(b)-byTime(a))
+    const releases=sorted.filter(budget.fresh).sort((a,b)=>budget.fit(b)-budget.fit(a))
+    const taste=[...core].sort((a,b)=> (input.interest?.(b)??0)-(input.interest?.(a)??0))
+    const near=[...present,...sorted.filter(t=>budget.fit(t)>0).sort((a,b)=>budget.fit(b)-budget.fit(a))]
+    fill('recent',near,2)
+    fill('core',taste,2)
+    fill('release',releases,1)
+    fill('session',[...world.reactions.slice().reverse(),...recentLikes],2)
+    fill('recent',near,1)
+    fill('adjacent',[...alternatives,...sorted.filter(t=>world.adjacentGroups.has(primaryGroup(world,t)))],2)
+    fill('release',releases,1)
+    fill('core',taste,1)
+    fill('forgotten',[...old],2)
+    // An undated library still supplies a full budget, without claiming recency.
+    fill('adjacent',sorted.slice().reverse(),MAX_ANCHORS)
+    return {anchors:chosen,group:world.mainGroup}
+  }
   fill('core', core.length >= 12 ? [...available,...core] : core)
+  // The first five seeds are fetched before playback. The rest arrive later.
+  for (const track of alternatives) {
+    if (diversity(chosen.map(a => a.track))(track) < 2) add(track, 'adjacent')
+  }
   fill('recent', [...reserve.filter(t => isRecentTrack(world,t)).sort((a,b) => byTime(b)-byTime(a)), ...reserve])
   fill('session', [...world.reactions.filter(t => inMainOrAdjacent(world,t)).reverse(), ...available, ...reserve])
   fill('forgotten', [...reserve.filter(t => byTime(t)>0 && !isRecentTrack(world,t)).sort((a,b) => byTime(a)-byTime(b)), ...reserve.slice().reverse()])
@@ -658,7 +733,14 @@ export function planRotation(input: RotationInput): RotationPlan {
 
   const candidates: Candidate[] = []
   const candidateSeen = new Set<string>()
-  for (const t of compatiblePool(world)) {
+  const themes = new Set(current.filter(a => a.role === 'adjacent')
+    .map(a => primaryGroup(world, a.track)).filter(key => key !== 'untagged' && key !== world.mainGroup))
+  const rotationPool = compatiblePool(world)
+  // Don't lose a whole secondary genre when its first seed runs dry.
+  if (input.variety != null && themes.size) {
+    rotationPool.push(...[...world.likes, ...world.history].filter(t => themes.has(primaryGroup(world, t))))
+  }
+  for (const t of rotationPool) {
     if (!t?.id || currentIds.has(t.id) || currentKeys.has(anchorKey(t))) continue
     // Не возвращаем на следующем пополнении то, что только что убрали за пропуски.
     if (lookupScore(input.anchorScore, t.id) < 0 && !isReaction(world, t)) continue
@@ -673,7 +755,7 @@ export function planRotation(input: RotationInput): RotationPlan {
       rating: ratingOf(world, t) - Math.min(2, lookupScore(input.anchorYield, t.id) * 0.15),
       artistPower: Math.max(0, ...names.map((n) => world.artistRank.get(n) ?? 0)),
       reaction: isReaction(world, t),
-      adjacent: world.adjacentGroups.has(primaryGroup(world,t))
+      adjacent: world.adjacentGroups.has(primaryGroup(world,t)) || themes.has(primaryGroup(world,t))
     })
   }
   const byRating = (a: Candidate, b: Candidate): number =>
@@ -689,6 +771,7 @@ export function planRotation(input: RotationInput): RotationPlan {
     if (pinned.has(a.track.id)) return false
     const bucket = roleBucket(a.role)
     if (bucket === 'manual') return false
+    if (input.review) return input.review(a)
     const score = scoreOf(a)
     if (score < 0) return true
     if (bucket === 'core') return Boolean(input.force && !score && !yieldOf(a))
@@ -697,12 +780,19 @@ export function planRotation(input: RotationInput): RotationPlan {
   }
 
   const takeCandidate = (old: FlowAnchor, preferSession: boolean): Candidate | undefined => {
+    const oldGroup = primaryGroup(world, old.track)
     let free = candidates.filter(c =>
       c.reaction === preferSession &&
+      (inMainOrAdjacent(world, c.track) || (old.role === 'adjacent' && primaryGroup(world,c.track) === oldGroup)) &&
       !usedCandidateIds.has(c.track.id) &&
       !usedCandidateKeys.has(anchorKey(c.track))
     )
     if (!free.length) return undefined
+    if(input.budget) {
+      const fresh=free.filter(c=>input.budget!.fresh(c.track))
+      if (fresh.length && old.role==='release') free=fresh
+      for(const c of free) c.rating=ratingOf(world,c.track)+input.budget.fit(c.track)
+    }
     const cost = diversity([...current.filter(a => a !== old && !oldRemoved.has(a.track.id)).map(a => a.track),
       ...replacements.map(r => r.next)])
     const min = Math.min(...free.map(c => cost(c.track)))
@@ -718,7 +808,8 @@ export function planRotation(input: RotationInput): RotationPlan {
         .filter((c) => !c.adjacent)
         .sort((a, b) => b.artistPower - a.artistPower || byRating(a, b))[0]
     } else if (oldBucket === 'adjacent') {
-      pick = free.filter((c) => c.adjacent).sort(byRating)[0] ?? free.sort(byRating)[0]
+      pick = free.filter(c => c.adjacent && primaryGroup(world, c.track) === oldGroup).sort(byRating)[0] ??
+        free.filter((c) => c.adjacent).sort(byRating)[0] ?? free.sort(byRating)[0]
     } else {
       pick = free.sort(byRating)[0]
     }
@@ -740,7 +831,8 @@ export function planRotation(input: RotationInput): RotationPlan {
     replacements.push({
       old,
       next: pick.track,
-      role: candidateRole(world, old, pick)
+      role: input.budget && !pick.reaction && old.role==='release' ?
+        input.budget.fresh(pick.track)?'release':'adjacent' : candidateRole(world, old, pick)
     })
     return true
   }
@@ -776,6 +868,7 @@ export function planRotation(input: RotationInput): RotationPlan {
     .sort((a, b) => {
       const negative = Math.min(0, scoreOf(a)) - Math.min(0, scoreOf(b))
       if (negative) return negative
+      if(input.review && scoreOf(a)!==scoreOf(b)) return scoreOf(a)-scoreOf(b)
       const pa = priority(a) - priority(b)
       if (pa !== 0) return pa
       const diff = performance(a) - performance(b)

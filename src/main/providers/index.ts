@@ -41,6 +41,7 @@ import { userMessage } from './types'
 import type {
   BrowsePage,
   FlowMoreResult,
+  FlowListenAction,
   FlowReport,
   FlowSkipReason,
   MusicMap,
@@ -365,9 +366,10 @@ export function flowFeedback(
   action: flow.FlowFeedback,
   track: Track,
   playedSeconds = 0,
-  reason?: FlowSkipReason
+  reason?: FlowSkipReason,
+  playId?: string
 ): Promise<{ tracks: Track[] }> {
-  return flow.feedback(action, track, playedSeconds, reason)
+  return flow.feedback(action, track, playedSeconds, reason, playId)
 }
 
 export function flowNovelty(value: number): flow.FlowInfo {
@@ -378,16 +380,16 @@ export function flowSeed(action: 'include' | 'exclude', name: string): Promise<f
   return flow.seedAction(action, name)
 }
 
-export function flowPlayed(track: Track): void {
-  flow.notePlayed(track)
+export function flowPlayed(track: Track, added = false, playId?:string, original?:string): void {
+  flow.notePlayed(track, added, playId, original)
 }
 
 export function flowListen(
-  action: 'completed' | 'skipped' | 'partial',
+  action: FlowListenAction,
   track: Track,
-  playedSeconds = 0
+  playedSeconds = 0, playId?:string
 ): void {
-  flow.listen(action, track, playedSeconds)
+  flow.listen(action, track, playedSeconds, playId)
 }
 
 export function flowLast(): flow.LastFlowInfo {
@@ -401,7 +403,7 @@ export function flowReport(days = 7): FlowReport {
 
 export const flowPoint = flow.setPoint
 function refreshEvidence() {
-  try { flow.setEvidence(getMemory().flowEvidence()) } catch { flow.setEvidence([]) }
+  try { flow.setEvidence(getMemory().flowEvidence()) } catch { flow.setEvidence([], false) }
 }
 export function flowResume() {
   refreshEvidence()
@@ -413,7 +415,7 @@ export function flowQueue(queue: Track[], index: number): void {
 }
 
 export function flowAnchor(
-  action: 'pin' | 'replace' | 'remove',
+  action: 'pin' | 'replace' | 'remove' | 'refresh',
   anchorId: string
 ): Promise<flow.FlowInfo> {
   return flow.anchorAction(action, anchorId)
@@ -481,6 +483,7 @@ export function addHistory(track: Track): void {
 export function clearHistory(): void {
   getMemory().clearAll()
   library.clearHistory()
+  flow.clearHistory()
 }
 
 export interface ImportResult {
@@ -953,9 +956,10 @@ export function playlistRemove(id: string): Promise<boolean> {
   return playlists.remove(String(id))
 }
 
-export async function playlistAdd(id: string, tracks: Track[]): Promise<number> {
+export async function playlistAdd(id: string, tracks: Track[], choice = false): Promise<number> {
   const added = await playlists.addTracks(String(id), Array.isArray(tracks) ? tracks : [])
-  for (const track of added) flow.signal('playlist', track)
+  // Only an explicit single choice in the picker expresses a preference.
+  if (choice && tracks.length === 1 && added.length === 1) flow.signal('playlist', added[0])
   return added.length
 }
 

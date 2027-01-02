@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { AudioInfo, DpiStatus, ProviderState, UpdateState } from '../../../shared/types'
+import type { AudioInfo, ProviderState, UpdateState } from '../../../shared/types'
 import SoundPanel from './SoundPanel'
 import type { OutputDeviceInfo, SoundSettings } from '../audio/sound'
 import FlowReportPanel from './FlowReportPanel'
@@ -33,9 +33,7 @@ interface Props {
   deviceSupported: boolean
   audioInfo: AudioInfo | null
   defaultOutput: { id: string; name: string }
-  dpi: DpiStatus | null
-  onDpi: (s: DpiStatus) => void
-  focus?: 'dpi' | 'updates' | 'sound' | null
+  focus?: 'updates' | 'sound' | null
   onFocusDone?: () => void
 }
 
@@ -63,17 +61,13 @@ export default function Settings({
   deviceSupported,
   audioInfo,
   defaultOutput,
-  dpi,
-  onDpi,
   focus,
   onFocusDone
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
-  const dpiRef = useRef<HTMLElement>(null)
   const updatesRef = useRef<HTMLElement>(null)
   const [token, setToken] = useState('')
   const [busy, setBusy] = useState<'save' | 'clear' | 'refresh' | null>(null)
-  const [dpiBusy, setDpiBusy] = useState(false)
   const [update, setUpdate] = useState<UpdateState | null>(null)
   const [updateBusy, setUpdateBusy] = useState(false)
   const [startup, setStartup] = useState<boolean | null>(null)
@@ -123,52 +117,13 @@ export default function Settings({
   useEffect(() => {
     if (!focus) return
     const scroller = scrollRef.current
-    const target = focus === 'sound' ? document.querySelector('.sound-panel') : focus === 'dpi' ? dpiRef.current : updatesRef.current
+    const target = focus === 'sound' ? document.querySelector('.sound-panel') : updatesRef.current
     if (!scroller || !target) return
     const top =
       scroller.scrollTop + target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12
     scroller.scrollTo({ top, behavior: 'smooth' })
     onFocusDone?.()
   }, [focus])
-
-  const refreshDpi = async () => {
-    try {
-      onDpi(await window.undertow.dpiStatus())
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : String(e), 'error')
-    }
-  }
-
-  const toggleDpi = async (next: boolean) => {
-    setDpiBusy(true)
-    try {
-      const status = await window.undertow.dpiSet(next)
-      onDpi(status)
-      // Запоминаем выбор: App.tsx при следующем запуске сам поднимет обход,
-      // если он был включён (в режиме службы — без окон и UAC). Пишем только
-      // фактический результат, чтобы настройка не разошлась с реальностью.
-      const active = status.state === 'on'
-      localStorage.setItem('undertow.dpi', active ? 'on' : 'off')
-      if (active === next) {
-        onToast(
-          next
-            ? 'Обход DPI включён — YouTube должен открываться заметно быстрее'
-            : 'Обход DPI выключен'
-        )
-      } else {
-        onToast(
-          next
-            ? `Обход DPI не включился${status.error ? `: ${status.error}` : ''}`
-            : 'Обход DPI остался включён'
-        )
-      }
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : String(e), 'error')
-      await refreshDpi()
-    } finally {
-      setDpiBusy(false)
-    }
-  }
 
   const run = async (kind: 'save' | 'clear' | 'refresh') => {
     setBusy(kind)
@@ -198,22 +153,6 @@ export default function Settings({
       setBusy(null)
     }
   }
-
-  const dpiLabel =
-    dpi?.state === 'on'
-      ? 'включён'
-      : dpi?.state === 'starting'
-        ? 'запускаю'
-        : dpi?.state === 'stopping'
-          ? 'останавливаю'
-          : dpi?.state === 'error'
-            ? 'ошибка'
-            : dpi?.state === 'unavailable'
-              ? 'недоступен'
-              : dpi
-                ? 'выключен'
-                : 'проверяю'
-  const dpiCanToggle = Boolean(dpi?.supported) && Boolean(dpi?.available || dpi?.running) && !dpiBusy
 
   return (
     <div className="scroll settings-page" ref={scrollRef}>
@@ -512,68 +451,6 @@ export default function Settings({
         </div>
       </section>
 
-      <section id="settings-dpi" ref={dpiRef} className="panel ui-surface ui-surface--panel">
-        <div className="panel-head">
-          <div>
-            <h2>Обход блокировок</h2>
-            <p>
-              YouTube в России часто открывается в разы медленнее из-за DPI. UndertowDPI сам перехватывает
-              TLS-рукопожатие к доменам YouTube и Google и делит его на два TCP-сегмента через WinDivert.
-              Остальной трафик не трогается. Переключение идёт через службу, без UAC.
-            </p>
-          </div>
-          <span className={`pill ui-badge ${dpi?.state === 'on' ? 'ok' : 'off'}`}>{dpiLabel}</span>
-        </div>
-
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={Boolean(dpi?.running)}
-            disabled={!dpiCanToggle}
-            onChange={(e) => void toggleDpi(e.target.checked)}
-          />
-          <span className="ui-switch" aria-hidden="true"><span /></span>
-          <span className="check-copy">
-            <b>Обход DPI для YouTube</b>
-            <em>
-              Служба UndertowDpi устанавливается вместе с приложением. Включение и выключение идут без UAC,
-              а при закрытии Undertow служба сама выключает обход.
-            </em>
-          </span>
-        </label>
-
-        <div className="status-list">
-          <div>
-            <span>Состояние</span>
-            <b>{dpiLabel}</b>
-          </div>
-          <div>
-            <span>Движок</span>
-            <b>UndertowDPI + WinDivert</b>
-          </div>
-          <div>
-            <span>Правила</span>
-            <b>TLS ClientHello · TCP 443</b>
-          </div>
-          <div>
-            <span>Режим</span>
-            <b>служба, без UAC</b>
-          </div>
-          <div>
-            <span>Права</span>
-            <b>служба работает от SYSTEM</b>
-          </div>
-        </div>
-
-        {dpi?.error && <div className="notice">{dpi.error}</div>}
-
-        <div className="panel-foot">
-          <button className="link-btn" onClick={() => void refreshDpi()} disabled={dpiBusy}>
-            Проверить
-          </button>
-        </div>
-      </section>
-
       <section className="panel ui-surface ui-surface--panel">
         <div className="panel-head">
           <div>
@@ -656,7 +533,7 @@ export default function Settings({
           <div>
             <h2>Диагностика</h2>
             <p>
-              Журнал приложения: запуск, включение DPI, разрешение ссылок, ошибки потока и ответы
+              Журнал приложения: запуск, разрешение ссылок, ошибки потока и ответы
               аудио-прокси. По нему видно, на каком треке и узле CDN всё сломалось.
             </p>
           </div>

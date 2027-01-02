@@ -7,9 +7,11 @@ import electron from 'electron'
 import { build } from 'vite'
 
 const dir = await mkdtemp(join(tmpdir(), 'undertow-electron-'))
+const flowStress = process.argv.includes('--flow-stress')
 try {
   await build({
     configFile: false, publicDir: false, logLevel: 'error',
+    define: { __FLOW_STRESS__: JSON.stringify(flowStress) },
     build: {
       outDir: dir, emptyOutDir: false, minify: false,
       rolldownOptions: { input: 'scripts/electron-check.jsx', output: { entryFileNames: 'check.mjs' } }
@@ -54,7 +56,7 @@ try {
         if (ev.message === 'PASS') app.exit(0)
         if (ev.message.startsWith('FAIL')) app.exit(1)
       })
-      setTimeout(() => app.exit(2), 60000)
+      setTimeout(() => app.exit(2), ${flowStress ? 180000 : 60000})
       await win.loadFile(require('node:path').join(__dirname, 'index.html'))
     }).catch(e => { console.error(e); app.exit(1) })
   `)

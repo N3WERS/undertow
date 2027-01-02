@@ -54,12 +54,151 @@ function makeSound() {
   dv.setUint32(40, 320000, true)
   return URL.createObjectURL(new Blob([sound], { type: 'audio/wav' }))
 }
+async function checkFlowTail(handlers, stream) {
+  const saved = {...window.undertow}
+  const batch = ids => ({tracks:ids.map(track), exhausted:false, retryable:false})
+  const future = ['B','C','D','E','F','G']
+  window.undertow.resolve = async id => stream(id === 'A' ? 'A' : 'B')
+  window.undertow.flowOrder = async ids => ids
+  window.undertow.flowRecover = async ids => ({ids})
+  for (const transition of ['gapless', 'crossfade']) {
+    let acknowledged
+    const starts = []
+    const player = new AudioEngine(new Proxy(handlers, { get(h,k) {
+      if (k === 'onQueue') return (q,i) => { acknowledged = q[i]?.id }
+      if (k === 'onStarted') return t => starts.push([t.id, acknowledged])
+      return h[k]
+    }}))
+    player.flowQueue(true)
+    await player.setQueue(['A', ...future].map(track), 0)
+    await until(() => player.started && player.loadedId[1-player.active] === 'B')
+    const revisions = []
+    window.undertow.flowRevise = async (id, action) => {
+      revisions.push(id + '/' + action)
+      return batch(['Z', ...future.slice(1)])
+    }
+    if (transition === 'gapless') await player.gaplessSwitch()
+    else await player.beginCrossfade(0.25, 0.25)
+    const first = player.reviseFlow('tune')
+    const latest = player.reviseFlow('tune')
+    await until(() => starts.length === 2)
+    check(starts.every(([id, queued]) => id === queued), 'queue IPC before flowPlayed / ' + transition)
+    check(await first === null && (await latest)?.changed && revisions.join() === 'B/tune' &&
+      player.getQueue()[player.getIndex()+1].id === 'Z', 'latest tuning survives a transition / ' + transition)
+    player.destroy()
+  }
+  for (const action of ['late skip','ended','pause','replace','manual','blocked','rejected again','duplicates','broken','cap']) {
+    let deliver, requests = 0
+    const plays = [], outcomes = [], failed = []
+    window.undertow.resolve = async id => {
+      if (id === 'missing') throw Error('unavailable')
+      return stream(id === 'A' ? 'A' : 'B')
+    }
+    window.undertow.flowMore = () => {
+      requests++
+      if (requests > 1) return Promise.resolve(batch(future))
+      return new Promise(resolve => { deliver = resolve })
+    }
+    window.undertow.flowCanStart = async t => t.id !== 'X'
+    const player = new AudioEngine(new Proxy(handlers, { get(h,k) {
+      if (k === 'onStarted') return t => plays.push(t.id)
+      if (k === 'onFinished') return (_, skip) => outcomes.push(!!skip)
+      if (k === 'onFailure') return t => failed.push(t.id)
+      return h[k]
+    }}))
+    player.flowQueue(true)
+    const ids = action === 'cap' ? [...Array.from({length:499},(_,i) => 'past'+i), 'A'] :
+      ['blocked','rejected again'].includes(action) ? ['A','X'] : action === 'broken' ? ['A','missing'] : ['A']
+    await player.setQueue(ids.map(track), ids.indexOf('A'))
+    await until(() => player.started)
+    player.listenedSeconds = () => 30
+    if (action === 'ended' || action === 'pause') {
+      player.seek(19.88)
+      await until(() => outcomes.length)
+    } else await player.next(true)
+    check(requests === 1 && outcomes.length === 1, 'one refill and outcome at tail / ' + action)
+    if (action === 'pause') await player.toggle()
+    if (action === 'replace') {
+      player.flowQueue(false)
+      await player.setQueue([track('Z')], 0)
+    }
+    if (action === 'manual') player.addToQueue(track('M'), 'next')
+    deliver(batch(action === 'duplicates' ? ['A','A'] : action === 'rejected again' ? ['X'] : future))
+    if (action === 'pause') {
+      await until(() => player.getQueue().length > 1)
+      await wait(100)
+      check(!player.playing && plays.join('') === 'A', 'late refill respects pause')
+      await player.toggle()
+    }
+    await until(() => plays.length === 2)
+    await wait(100)
+    const expected = action === 'replace' ? 'Z' : action === 'manual' ? 'M' : 'B'
+    check(plays.join('') === 'A'+expected && outcomes.length === 1 &&
+      outcomes[0] === !['ended','pause'].includes(action) &&
+      (action !== 'replace' || player.getQueue().length === 1) &&
+      (action !== 'broken' || failed.join() === 'missing') &&
+      (action !== 'cap' || player.getQueue().length === 500) &&
+      (!['duplicates','rejected again'].includes(action) || requests === 2), 'flow advances exactly once / ' + action)
+    player.destroy()
+  }
+  if (__FLOW_STRESS__) await stressFlow(handlers, stream)
+  Object.assign(window.undertow, saved)
+}
+
+// Exercise the real two-element player beyond its 500-row rolling window.
+// Only local silence is used. Seek to sample natural ends without a multi-hour run.
+async function stressFlow(handlers, stream) {
+  const starts = [], outcomes = []
+  let serial = 0, calls = 0, duplicate = 0, short = 0, acknowledged
+  const rows = n => Array.from({length:n}, () => track(String(++serial)))
+  window.undertow.resolve = async id => stream(+id % 2 ? 'A' : 'B')
+  window.undertow.flowCanStart = async () => true
+  window.undertow.flowMore = async () => {
+    const call = ++calls
+    if (call % 11 === 0) await wait(210)
+    if (call % 9 === 0) {
+      duplicate++
+      return {tracks:[track(String(serial))]}
+    }
+    if (call % 7 === 0) {
+      short++
+      return {tracks:rows(1)}
+    }
+    return {tracks:rows(5)}
+  }
+  const player = new AudioEngine(new Proxy(handlers, { get(h,k) {
+    if (k === 'onQueue') return (q,i) => {
+      if (q.length > 500) throw Error('Flow queue overflow')
+      acknowledged = q[i]?.id
+    }
+    if (k === 'onStarted') return t => starts.push([t.id, acknowledged])
+    if (k === 'onFinished') return (_, skip) => outcomes.push(!!skip)
+    return h[k]
+  }}))
+  player.flowQueue(true)
+  await player.setQueue(rows(6), 0)
+  await until(() => starts.length === 1)
+  const transitions = 550
+  for (let i=1; i<=transitions; i++) {
+    if (i % 20 === 0) player.seek(19.88)
+    else await player.next(true)
+    await until(() => starts.length > i)
+    if (starts[i][0] !== String(i+1) || starts[i][1] !== starts[i][0] ||
+        starts.length !== i+1 || outcomes.length !== i || outcomes[i-1] !== (i % 20 !== 0))
+      throw Error('Flow progress mismatch at transition ' + i + ': ' + JSON.stringify(starts.slice(-3)))
+  }
+  check(player.getQueue().length === 500 && duplicate > 0 && short > 0,
+    'Flow stress / ' + starts.length + ' starts, ' + calls + ' refills, ' + duplicate + ' duplicates, ' + short + ' short batches')
+  player.destroy()
+}
+
 async function audio() {
   const list = ['A', 'B', 'C'].map(track)
   const urls = list.map(makeSound)
   const stream = id => ({ url: urls['ABC'.indexOf(id)], mime: 'audio/wav',
     ...(id === 'A' ? { codec: 'pcm', sampleRate: 8000, channels: 1, bitrateKbps: 128 } : {}) })
-  window.undertow = { resolve: async id => stream(id), prewarm: async () => {}, log: () => {} }
+  window.undertow = { resolve: async id => stream(id), prewarm: async () => {}, log: () => {}, flowCanStart: async () => true,
+    flowMore: async () => ({tracks:[], exhausted:true, retryable:false}) }
   const starts = [], finishes = []
   const handlers = new Proxy({
     onError: fail, onStarted: t => starts.push(t.id), onFinished: n => finishes.push(n)
@@ -111,6 +250,57 @@ async function audio() {
   await until(() => starts.at(-1)==='C')
   check(finishes.length===before+1 && recovery.getQueue()[1].id==='C', 'quick skip reorders prepared slots and counts once')
   recovery.destroy()
+  for (const transition of ['next', 'gapless', 'crossfade']) {
+    const results = []
+    const guarded = new AudioEngine(new Proxy(handlers, {get: (h,k) => k === 'onFinished'
+      ? (seconds, next) => results.push({seconds, next}) : h[k]}))
+    guarded.flowQueue(true)
+    window.undertow.flowRecover = async keys => ({ids:keys})
+    await guarded.setQueue(list,0)
+    await until(() => guarded.started && guarded.loadedId[1-guarded.active] === 'B')
+    guarded.listenedSeconds = () => 30
+    const at = starts.length
+    window.undertow.flowCanStart = async t => t.id !== 'B'
+    if (transition === 'next') await guarded.next(true)
+    if (transition === 'gapless') await guarded.gaplessSwitch()
+    if (transition === 'crossfade') await guarded.beginCrossfade(0.15,0.15)
+    await until(() => starts.length > at)
+    check(starts.slice(at).join('') === 'C', 'blocked preload after 30 seconds / ' + transition)
+    check(results.length === 1 && results[0].seconds === 30 && results[0].next === (transition === 'next'),
+      'one outcome for ' + transition)
+    if (transition === 'next') {
+      check(guarded.restoreSkipped(list[0]) && guarded.getQueue()[guarded.getIndex()+1].id === 'A',
+        'undo late skip returns the song next')
+    }
+    guarded.destroy()
+    window.undertow.flowCanStart = async () => true
+  }
+  // A paused, ready element can miss its first playing event. Recovery must
+  // check the ban again, even if the original play() had already been allowed.
+  const stalled = new AudioEngine(handlers)
+  stalled.flowQueue(true)
+  await stalled.setQueue(list,0)
+  await until(()=>stalled.started && stalled.loadedId[1-stalled.active]==='B')
+  stalled.els[stalled.active].pause()
+  stalled.started=false
+  stalled.buffering=false
+  const beforeRetry=starts.length
+  window.undertow.flowCanStart=async t=>t.id!=='A'
+  stalled.checkActivePlayback(performance.now()+2000)
+  await until(()=>starts.length>beforeRetry)
+  check(starts.slice(beforeRetry).join('')==='B','stalled first start checks the ban again')
+  stalled.destroy()
+  window.undertow.flowCanStart=async()=>true
+  const correction = new AudioEngine(handlers)
+  await correction.setQueue([track('A')],0)
+  await until(() => correction.started)
+  correction.listenedSeconds = () => 43
+  window.undertow.flowRecover = async () => ({ids:['B'],extra:track('B')})
+  const beforeLate = finishes.length
+  await correction.next(true,true)
+  await until(() => starts.at(-1)==='B')
+  check(finishes.length===beforeLate+1 && correction.getIndex()===1,'late correction can replace the last song and finishes once')
+  correction.destroy()
   const fixed = new AudioEngine(handlers)
   await fixed.restore(list,0,false)
   fixed.moveInQueue(2,1)
@@ -118,6 +308,36 @@ async function audio() {
   await fixed.reorderFlow(true)
   check(fixed.getQueue().map(t=>t.id).join('')==='ACXB','recovery preserves manual next and inserts a favorite')
   fixed.destroy()
+
+  const course = new AudioEngine(handlers)
+  await course.restore(list,0,false)
+  course.flowQueue(true)
+  course.addToQueue(track('C'), 'next')
+  window.undertow.flowRevise = async () => ({tracks:[track('C'), track('B'), track('B')]})
+  const plays = starts.length
+  await course.reviseFlow('turn', undefined, () => fail('a turn started paused playback'))
+  check(starts.length === plays && course.getQueue().map(t=>t.id).join('')==='ACB' &&
+    course.additions().map(t=>t.id).join('')==='C','paused turn preserves explicit next and filters duplicates')
+  let finishTurn
+  window.undertow.flowRevise = () => new Promise(resolve => {finishTurn=resolve})
+  const turning = course.reviseFlow('turn')
+  course.addToQueue(track('B'), 'next')
+  finishTurn({tracks:[track('X')]})
+  check(await turning === null && course.getQueue().map(t=>t.id).join('')==='ABC',
+    'late turn cannot overwrite a manual edit')
+  window.undertow.flowRevise = async () => ({tracks:[]})
+  check(!(await course.reviseFlow('turn')).changed && course.getQueue().length===3,
+    'empty turn keeps the whole queue')
+  await course.restore([...'ABCD'].map(track),0,false)
+  course.moveInQueue(3,2)
+  window.undertow.flowRevise = () => new Promise(resolve => {finishTurn=resolve})
+  const focusing = course.reviseFlow('focus','style')
+  await course.reorderFlow()
+  check(await course.reviseFlow('adapt') === null, 'background update waits for the selected style')
+  finishTurn({tracks:[track('C'),track('B')]})
+  check((await focusing)?.changed && course.getQueue().map(t=>t.id).join('')==='ACDB',
+    'explicit direction survives automatic reorder and respects a later manual slot')
+  course.destroy()
 
   let release
   window.undertow.resolve = async id => id === 'B' ? new Promise(resolve => { release = resolve }) : stream(id)
@@ -232,6 +452,7 @@ async function audio() {
   await until(()=>rapid.started && !rapid.switching)
   check(rapid.getIndex()===10 && rapid.queueTrack().id==='fast10','ten rapid skips end on the requested song')
   rapid.destroy()
+  await checkFlowTail(handlers, stream)
   window.undertow.resolve=resolver
   const beforeFailure = starts.length
   let failed = false
@@ -555,8 +776,10 @@ async function ui() {
   await enqueueDownloads(Array.from({ length: 451 }, (_, i) => track(String(i))))
   check(batches.join() === '200,200,51', 'bulk download passes every track to IPC')
   window.undertow.flowLast = async () => null
-  window.undertow.flowStations = async () => []
-  root.render(<FlowView active={false} queue={[]} index={-1} loading={false} playing={false}/>)
+  window.undertow.flowStations = async () => [{
+    id:'quiet',name:'Вечер',options:{mode:'calm',novelty:15,tuning:{variety:80,mood:'calm'}}
+  }]
+  root.render(<FlowView active={false} queue={[]} index={-1} loading={false} playing={false} onStart={async()=>true}/>)
   await until(() => document.querySelector('.flow-setup-toggle'))
   document.querySelector('.flow-setup-toggle').click()
   await until(() => document.querySelector('#flow-mood-select'))
@@ -567,10 +790,22 @@ async function ui() {
   Array.from(document.querySelectorAll('.flow-mode-chip')).find(b => b.textContent.includes('В моменте')).click()
   await until(() => localStorage.getItem('undertow.flowMode') === 'moment')
   check(true, 'flow settings and mode persist')
+  document.querySelector('.flow-station-run').click()
+  await until(() => localStorage.getItem('undertow.flowMode') === 'calm' &&
+    document.querySelector('#flow-variety-range').value === '80' &&
+    document.querySelector('#flow-novelty-range').value === '15')
+  check(mood.value === 'calm', 'station restores style preferences and sliders')
+  document.querySelector('.flow-tuning-reset').click()
+  await until(() => localStorage.getItem('undertow.flowMode') === 'auto' &&
+    document.querySelector('#flow-variety-range').value === '35' &&
+    document.querySelector('#flow-novelty-range').value === '40')
+  check(mood.value === 'any', 'reset clears inactive direction settings')
   const roles = ['forgotten','core', 'recent', 'session', 'adjacent', 'manual', 'top']
   let anchors = roles.map(role => ({ role, track: track(role) }))
   window.undertow.flowDiscoveries = async () => []
-  window.undertow.flowInfo = async () => ({ active: true, anchors })
+  let notifyFlow, revision=1
+  window.undertow.onFlowChanged = cb=>{notifyFlow=cb;return ()=>{notifyFlow=undefined}}
+  window.undertow.flowInfo = async () => ({ active: true, anchors, update:{epoch:1,sessionId:'a',revision} })
   window.undertow.flowAnchor = async (action, id) => {
     anchors = anchors.flatMap(a => {
       if (a.track.id !== id) return [a]
@@ -583,11 +818,25 @@ async function ui() {
   }
   let toast
   root.render(<FlowView active queue={[]} index={-1} loading={false} playing={false} onToast={message => { toast = message }}/>)
-  await until(() => document.querySelector('.water-details'))
-  document.querySelector('.water-details').open = true
+  await until(() => document.querySelector('.flow-influence'))
+  document.querySelector('.flow-influence').open = true
   await until(() => document.querySelectorAll('.flow-anchor').length === roles.length)
   check(roles.every(role => document.querySelector('.flow-anchor-role.role-' + role)?.textContent.trim()),
     'new and restored anchor roles have labels')
+  const focusButton=document.querySelector('.flow-anchor-actions button')
+  focusButton.focus()
+  const changedAt=performance.now()
+  anchors=anchors.map((a,i)=>i===1?{...a,track:track('new root'),influence:{starts:3,recent:3,latest:3}}:a)
+  revision++
+  notifyFlow({sessionId:'a',revision,epoch:1})
+  await until(()=>container.textContent.includes('new root') && container.textContent.includes('Запусков — 3'))
+  check(document.activeElement===focusButton && performance.now()-changedAt<1000,'background anchor revision on pause preserves focus within 1 second')
+  const live=window.undertow.flowInfo
+  window.undertow.flowInfo=async()=>({active:true,anchors:[],update:{sessionId:'a',revision:1,epoch:1}})
+  notifyFlow({sessionId:'a',revision:1,epoch:1})
+  await wait(60)
+  check(container.textContent.includes('new root'),'stale snapshot cannot remove a new anchor')
+  window.undertow.flowInfo=live
   const clickAnchor = label => document.querySelector('.flow-anchor-actions [aria-label="' + label + '"]').click()
   clickAnchor('Учитывать при подборе')
   await until(() => document.querySelector('.flow-anchor.pinned [aria-pressed="true"]'))

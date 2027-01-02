@@ -68,7 +68,7 @@ export default function PlaylistPicker({ track, onClose, onAdded, onToast }: Pro
     setError('')
     setBusy(true)
     try {
-      const added = await window.undertow.playlistAdd(playlist.id, [track])
+      const added = await window.undertow.playlistAdd(playlist.id, [track], true)
       if (added > 0) {
         onAdded(playlist.title)
         onClose()
@@ -89,7 +89,7 @@ export default function PlaylistPicker({ track, onClose, onAdded, onToast }: Pro
     setBusy(true)
     try {
       const playlist = await window.undertow.playlistCreate(name)
-      await window.undertow.playlistAdd(playlist.id, [track])
+      await window.undertow.playlistAdd(playlist.id, [track], true)
       onAdded(playlist.title)
       onClose()
     } catch (e) {

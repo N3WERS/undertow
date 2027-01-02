@@ -115,6 +115,12 @@ export function recordListen(action: 'completed' | 'skipped' | 'partial', second
   })
 }
 
+/** Preserve actual listening time when withdrawing a rejection. */
+export function undoMetricSkip(at: number) {
+  const key=dayKey(at)
+  if (load().days[key]?.skipped) bump(key,{skipped:-1,partial:1})
+}
+
 /** Новая сессия «Течения». */
 export function recordSession(now = Date.now()): void {
   bump(dayKey(now), { sessions: 1 })

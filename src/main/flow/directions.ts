@@ -1,8 +1,10 @@
 import type { Track } from '../../shared/types'
 import type { FlowSound } from '../../shared/flowSound'
 import { similarity } from './ranking'
+import { similarity as originalSimilarity } from './control401'
 
 interface Context {
+  control401?: boolean
   seeds: Track[]
   feedback: Track[]
   rejected: Track[]
@@ -13,6 +15,7 @@ interface Context {
   tags(t: Track): string[]
   sound(t: Track): FlowSound | undefined
   source(t: Track): string | undefined
+  together?(a: string, b: string): number
   weight(t: Track): number
 }
 
@@ -22,6 +25,7 @@ const PRIMARY_LIMIT = 24
 
 // Unknown evidence is neutral. Avoid merging two styles through a single crossover song.
 export function directions(c: Context) {
+  const compare = c.control401 ? originalSimilarity : similarity
   const cache = new Map<Track, ReturnType<typeof describe>>()
   function describe(t: Track) {
     return { artist: c.artist(t), tags: c.tags(t), sound: c.sound(t) }
@@ -42,9 +46,15 @@ export function directions(c: Context) {
           ? 0.55 + (0.45 * overlap) / Math.max(a.tags.length, b.tags.length)
           : -0.85
         : 0
-    const sound =
-      a.sound && b.sound ? Math.max(-1, Math.min(1, (similarity(a.sound, b.sound) - 0.68) * 3.5)) : 0
-    return same ? 0.85 + 0.15 * sound : genre && sound ? 0.6 * genre + 0.4 * sound : genre || sound
+    const sound = a.sound && b.sound && Math.min(a.sound.confidence ?? 1, b.sound.confidence ?? 1) >= 0.55
+      ? Math.max(-1, Math.min(1, (compare(a.sound, b.sound) - 0.68) * 3.5)) : 0
+    if (c.control401) return same ? 0.85 + 0.15 * sound : genre && sound ? 0.6 * genre + 0.4 * sound : genre || sound
+    if (same) return 0.85 + 0.15 * sound
+    if (genre) return genre * 0.9 + sound * 0.1
+    const source = c.source(t)
+    const related = source && source !== 'shelf' && source === c.source(other) ? 0.7 :
+      c.together?.(a.artist, b.artist) ?? 0
+    return related + sound * 0.12
   }
   const groups: Track[][] = []
   const adjacentGroup: boolean[] = []

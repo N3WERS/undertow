@@ -365,17 +365,59 @@ const base = {
   onOffline: () => () => {}
 }
 
-const flowEvents = [], memoryEvents = [], outcomes = []
+const flowEvents = [], memoryEvents = [], outcomes = [], corrections = [], interruptions = [], flowListeners = new Set()
+let flowRevision=1
 let bookmark, personalQueue, personalIndex
+let pilotDemo, submittedRatings
+let failNextTune = false
+const moodRevisions = []
 if (__FLOW_ONLY__) {
   tracks.forEach(t=>{ t.provider='youtube' })
+  tracks[0].year='2024'
+  const directions = ['инди','электроника','джаз','Полярный маяк','рок','поп'].map((label,i)=>({label,id:'dir'+i}))
+  let course, adjustment, turns=0, mood='any'
+  const evidence = {
+    calm: {measured:3, related:2, metadata:0},
+    energetic: {measured:0, related:4, metadata:0},
+    atmosphere: {measured:0, related:0, metadata:0}
+  }
   Object.assign(base,{
+    onFlowChanged:handler=>{flowListeners.add(handler);return ()=>flowListeners.delete(handler)},
+    flowInfo:async()=>({active:true,anchors:flowAnchors,mode:'auto',directions,course,adjustment,
+      upcomingMood:evidence[mood] && {mood,total:6,...evidence[mood]},
+      update:{epoch:1,sessionId:'demo',revision:flowRevision},automatic:pilotDemo?.starts ?? flowEvents.length,
+      pilot:pilotDemo}),
+    flowRate:async(first,overall)=>{
+      submittedRatings=[first,overall]
+      pilotDemo.recorded=true
+      return base.flowInfo()
+    },
+    flowTune:async(tuning,reset)=>{
+      if(failNextTune) {await wait(100);failNextTune=false;throw new Error('test IPC failure')}
+      mood=tuning.mood
+      if(reset) {course=undefined;adjustment=undefined}
+    },
+    flowRecover:async ids=>({ids}),
+    flowCanStart:async()=>true,
+    flowFeedback:async(action,t,seconds,reason)=>{
+      corrections.push({action,id:t.id,seconds,reason})
+      adjustment=action==='less'?{kind:reason,remaining:6}:undefined
+      return {tracks:action==='undo'?[t]:[]}
+    },
+    flowRevise:async(id,action,target)=>{
+      if(action==='tune') moodRevisions.push(mood)
+      if(action==='adapt') return {tracks:personalQueue.slice(personalIndex+1)}
+      if(action==='vibe') adjustment=adjustment?undefined:{kind:'vibe',remaining:6}
+      if(action==='turn') course=directions[++turns]
+      if(action==='focus') course=directions.find(d=>d.id===target)
+      return {tracks:tracks.filter(t=>t.id!==id).reverse(),label:course?.label}
+    },
     flowLast:async()=>({available:false}),
     flowQueue:async(q,i)=>{personalQueue=q;personalIndex=i},
     flowPoint:async p=>{bookmark=p},
     flowResume:async()=>({queue:personalQueue,index:personalIndex,point:bookmark}),
     flowPlayed:async t=>{flowEvents.push(t)},
-    flowListen:async (...args)=>{outcomes.push(args)},
+    flowListen:async (...args)=>{(args[0]==='interrupted'?interruptions:outcomes).push(args)},
     flowOrder:async ids=>ids,
     flowTimeline:async()=>flowEvents.map((track,i)=>({track,playedAt:Date.now()+i})),
     flowRoute:async()=>({library:true}),
@@ -766,8 +808,44 @@ async function flowCheck() {
   await until(()=>flowEvents.length===1 && document.querySelector('.water-art'),'first song')
   await shot('playing',1440,900)
   assert(parseFloat(getComputedStyle(document.querySelector('.water-meta h1')).fontSize)>=25,'larger flow heading')
+  assert(document.querySelectorAll('.water-mood').length===4 &&
+    document.querySelectorAll('.water-mood[aria-pressed=true]').length===1,'four distinct mood choices')
+  await shot('wide',1920,1080)
+  assertFits('Flow 1920x1080')
   await shot('narrow',1000,660)
   assertFits('Flow 1000x660')
+  assert(document.querySelector('.water-byline span')?.textContent==='2024','Flow shows release year')
+  const moodButton = document.querySelector('.water-mood[data-mood=calm]')
+  const moodText = () => document.querySelector('#flow-mood-note')?.textContent ?? ''
+  moodButton.click()
+  await until(()=>moodButton.getAttribute('aria-pressed')==='true' && moodText().includes('3 из 6 по звучанию'),'mood selected')
+  assert(moodText().includes('2 из 6 по похожим трекам') && moodRevisions.at(-1)==='calm',
+    'measurements and indirect matches are distinct')
+  await shot('mood',1000,660,800)
+  assert(document.querySelector('#flow-mood-note').getBoundingClientRect().bottom <
+    document.querySelector('.player').getBoundingClientRect().top,'evidence clears the player')
+  const dates=document.querySelector('.water-dates select')
+  dates.value='fresh'
+  dates.dispatchEvent(new Event('change', {bubbles:true}))
+  await until(()=>JSON.parse(localStorage.getItem('undertow.flowTuning')).freshness==='fresh','release preference saved')
+  assert(flowEvents.length===1 && !outcomes.length,'quick preferences keep the playhead')
+  document.querySelector('.water-skip').click()
+  await until(()=>document.querySelector('.water-reasons:popover-open'),'reasons opened')
+  await shot('corrections',1000,660)
+  const reasons = document.querySelector('.water-reasons')
+  const bounds = reasons.getBoundingClientRect()
+  assert(bounds.top>=0 && bounds.bottom<=document.querySelector('.player').getBoundingClientRect().top &&
+    bounds.left>=0 && bounds.right<=innerWidth &&
+    reasons.querySelectorAll('button').length===5,'all five corrections are reachable')
+  reasons.hidePopover()
+  const lock = document.querySelector('.water-feedback [aria-pressed]')
+  lock.click()
+  await until(()=>lock.getAttribute('aria-pressed')==='true','mood held')
+  await shot('vibe',1440,900)
+  await shot('held-narrow',1000,660)
+  assert(flowEvents.length===1 && !outcomes.length,'hold keeps playback')
+  lock.click()
+  await until(()=>lock.getAttribute('aria-pressed')==='false','mood released')
   const box=document.querySelector('.player').getBoundingClientRect()
   const x=box.left+box.width*.42
   document.querySelector('.player-seek').dispatchEvent(new MouseEvent('mousedown',{bubbles:true,clientX:x}))
@@ -798,6 +876,15 @@ async function flowCheck() {
   await shot('settings',1000,660)
   assertFits('Paused settings')
   assert(document.querySelector('.flow-setup-head h2').getBoundingClientRect().top >= 56, 'settings heading clears navigation')
+  const page = document.querySelector('.flow-page')
+  page.scrollTop += 140
+  const settingsTop = page.scrollTop
+  NAV(4)
+  await until(()=>document.activeElement?.matches('.search-field input'),'search from Flow settings')
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))
+  await until(()=>page.clientHeight>0,'back to Flow settings')
+  await wait(100)
+  assert(Math.abs(page.scrollTop-settingsTop)<2,'search preserves position in Flow settings')
   document.querySelector('.flow-setup-toggle').click()
   assert(memoryEvents.length===3,'opening paused flow leaves manual song playing')
   document.querySelector('.flow-main-play').click()
@@ -818,6 +905,114 @@ async function flowCheck() {
   await until(()=>document.querySelector('.queue-panel .water-row'),'history')
   assert(document.querySelectorAll('.queue-panel .water-row').length===1,'no future songs')
   await shot('history',1000,660)
+  document.querySelector('.queue-btn').click()
+  NAV(2)
+  await until(()=>document.querySelector('.flow-course-turn') && !document.querySelector('.queue-panel'),'return to Flow')
+  document.querySelector('.flow-setup-toggle').click()
+  await until(()=>document.querySelector('.flow-direction-options button'),'course choices')
+  await scrollToEl('.flow-setup-head')
+  await shot('directions',1000,660)
+  assertFits('Course settings')
+  document.querySelector('.flow-direction-options button').click()
+  await until(()=>document.querySelector('.flow-direction-options [aria-pressed=true]'),'personal direction selected')
+  assert(flowEvents.length===1 && bookmark.id===point.id && !outcomes.length,'style choice preserves the current song')
+  document.querySelector('.flow-setup-toggle').click()
+  document.querySelector('.flow-three').scrollTop=0
+  document.querySelector('.flow-course-turn').click()
+  await until(()=>flowEvents.length===2 && document.querySelector('.water-course')?.textContent.includes('электроника'),'change course')
+  assert(outcomes.length===1 && outcomes[0][0]==='redirected' && outcomes[0][2]<30,'turn counts only listened time without a skip')
+  assert(bookmark.id===flowEvents[1].id && bookmark.id!==point.id,'playing turn advances immediately')
+  await shot('course',1440,900)
+  assertFits('Course playing')
+  document.querySelector('.flow-main-play').click()
+  await until(()=>document.querySelector('.flow-main-play[aria-label="Воспроизвести"]'),'pause before turning')
+  const pausedId=bookmark.id
+  document.querySelector('.water-mood[data-mood=atmosphere]').click()
+  await until(()=>moodText().includes('Пока нет явных совпадений'),'unknown mood evidence')
+  document.querySelector('.water-mood[data-mood=energetic]').click()
+  await until(()=>moodText().includes('4 из 6 по похожим трекам'),'indirect evidence')
+  assert(!moodText().includes('по звучанию') && moodRevisions.at(-1)==='energetic' &&
+    document.querySelector('.flow-main-play[aria-label="Воспроизвести"]') && bookmark.id===pausedId &&
+    flowEvents.length===2 && outcomes.length===1,'mood while paused preserves song and history')
+  await shot('mood-paused',1440,900,850)
+  failNextTune=true
+  document.querySelector('.water-mood[data-mood=calm]').click()
+  await until(()=>!failNextTune && document.body.textContent.includes('Не удалось сохранить настройки Течения') &&
+    document.querySelector('.water-mood[data-mood=energetic][aria-pressed=true]') &&
+    JSON.parse(localStorage.getItem('undertow.flowTuning')).mood==='energetic','restore previous mood after failed IPC')
+  assert(moodRevisions.at(-1)==='energetic' && moodText().includes('4 из 6'),
+    'failed preference was not applied / ' + moodRevisions.at(-1) + ' / ' + moodText())
+  document.querySelector('.flow-course-turn').click()
+  await until(()=>document.querySelector('.water-course')?.textContent.includes('джаз'),'paused course change')
+  assert(flowEvents.length===2 && outcomes.length===1 && bookmark.id===flowEvents[1].id,'paused turn keeps song and history')
+  assert(document.querySelector('.flow-main-play[aria-label="Воспроизвести"]'),'turn keeps pause')
+  assert(interruptions.length===2 && interruptions.every(x=>x[3]===point.sessionId),'departures separate from feedback')
+  const panel=document.querySelector('.flow-influence')
+  panel.open=true
+  await until(()=>panel.querySelector('.flow-anchor'),'sources opened')
+  const focus=panel.querySelector('.flow-anchor-actions button')
+  focus.focus()
+  flowAnchors[0].influence={starts:1,completed:1,likes:1,early:0,recent:1,latest:1,lastAt:Date.now()}
+  flowAnchors[1]={role:'release',track:{...tracks[6],title:'Отложенная замена на паузе'}}
+  flowAnchors[2].influence={starts:1,completed:0,likes:0,early:0,recent:1,latest:1,lastAt:Date.now()}
+  flowRevision++
+  const at=performance.now()
+  for(const fn of flowListeners) fn({epoch:1,sessionId:'demo',revision:flowRevision})
+  await until(()=>panel.textContent.includes('Отложенная замена на паузе'),'background rotation')
+  assert(performance.now()-at<1000 && document.activeElement===focus,'live update without focus loss')
+  for (const [w,h] of [[1440,900],[1000,660]]) {
+    await sizeTo(w,h)
+    panel.scrollIntoView({block:'start'})
+    await wait(180)
+    await shot('influence-'+w,w,h)
+    assert(panel.scrollWidth<=panel.clientWidth+1,'anchor layout '+w)
+  }
+  panel.open=false
+  document.querySelector('.flow-three').scrollTop=0
+  document.querySelector('.flow-setup-toggle').click()
+  await until(()=>document.querySelector('.flow-tuning-reset'),'open settings to reset')
+  document.querySelector('.flow-tuning-reset').click()
+  await until(()=>!document.querySelector('.water-course')?.textContent,'clear course')
+  assert(flowEvents.length===2 && outcomes.length===1,'reset has no playback side effects')
+  document.querySelector('[aria-label="Закрыть настройки потока"]').click()
+  await until(()=>!document.querySelector('.flow-setup.open'),'settings closed')
+  document.querySelector('.flow-main-play').click()
+  await until(()=>document.querySelector('.flow-main-play[aria-label="Пауза"]'),'resume before feedback')
+  document.querySelector('.water-skip').click()
+  document.querySelector('.water-reasons button').click()
+  await until(()=>flowEvents.length===3 && document.querySelector('.water-undo'),'skip by reason')
+  assert(corrections.length===1 && corrections[0].reason==='old' && outcomes.length===1,'one correction, no duplicate skip')
+  await shot('adjusted',1440,900)
+  document.querySelector('.water-undo').click()
+  await until(()=>!document.querySelector('.water-undo'),'cancel correction')
+  assert(corrections.at(-1).action==='undo' && corrections[0].id===corrections.at(-1).id,'undo the corrected song')
+  const lab=document.querySelector('.flow-lab')
+  lab.querySelector('summary').click()
+  function showPilot(starts) {
+    pilotDemo={active:true,count:1,pairs:0,starts}
+    for (const fn of flowListeners) fn({epoch:1,sessionId:'demo',revision:++flowRevision})
+  }
+  showPilot(9)
+  await until(()=>lab.querySelector('fieldset select'),'pilot form')
+  for(const [i,select] of lab.querySelectorAll('fieldset select').entries()) {
+    select.value=String(4+i)
+    select.dispatchEvent(new Event('change',{bubbles:true}))
+  }
+  const rate=lab.querySelector('fieldset button')
+  assert(rate.disabled,'too early to rate a pair')
+  showPilot(10)
+  await until(()=>!rate.disabled,'pilot ready at ten automatic starts')
+  await until(()=>!document.querySelector('.toasts .toast'),'notifications clear')
+  await scrollToEl('.flow-lab')
+  await shot('pilot',1000,660)
+  assert(lab.scrollWidth<=lab.clientWidth+1,'pilot fits narrow view')
+  assertHitPoints('.flow-lab fieldset select','Оценки пилота')
+  assertHitPoints('.flow-lab fieldset button','Сохранение оценок')
+  assert(rate.getBoundingClientRect().bottom<=document.querySelector('.player').getBoundingClientRect().top,
+    'player leaves pilot controls accessible')
+  rate.click()
+  await until(()=>lab.textContent.includes('Оценка сохранена'),'pilot score saved')
+  assert(submittedRatings.join(',')==='4,5' && !lab.textContent.includes('вариант'),'first arm hidden')
   console.log('QA_DONE')
 }
 
@@ -989,11 +1184,19 @@ async function main() {
   rec('panel', '.flow-setup', 'Течение: настройка')
   const flowBottom = document.querySelector('#flow-setup')
   if (flowBottom) {
-    flowBottom.scrollIntoView({ block: 'start' })
-    await wait(320)
-    assertInViewport('#flow-setup', 'Течение: блок настройки')
+    // At minimum window height the settings span more than one screen.
+    // Check both ends of the scrollable page, including click targets.
+    flowBottom.scrollIntoView({ block: 'end' })
+    await wait(450)
+    assertInViewport('.flow-stations-head', 'Течение: сохранение станции')
+    assertHitPoints('.flow-station-save input', 'Течение: название станции')
+    assert(flowBottom.getBoundingClientRect().bottom<=document.querySelector('.player').getBoundingClientRect().top+1,
+      'Конец настроек Течения выше плеера')
     await shot('flow-bottom-1000x660', 1000, 660)
     await scrollToEl('.flow-setup-head')
+    assertInViewport('.flow-setup-head', 'Течение: начало настроек')
+    assertInViewport('.flow-eras', 'Течение: год выпуска')
+    assertHitPoints('#flow-freshness-select', 'Течение: выбор года')
     assertFits('Течение с открытыми настройками')
     rec('field', '.flow-station-save input', 'Течение · станция')
     rec('field', '.flow-tuning-field select', 'Течение · настроение')
@@ -1216,7 +1419,8 @@ async function main() {
   rec('formAction', '.token-row .ui-action--primary', 'Настройки · подключение')
   rec('switch', '.settings-page .check .ui-switch', 'Подсветка обложки')
   rec('heading', '.panel-head h2', 'Настройки · панель')
-  assert(document.querySelector('#settings-dpi') && document.querySelector('.settings-page').textContent.includes(__APP_VERSION__),'Версия и DPI в настройках')
+  assert(document.querySelector('.settings-page').textContent.includes(__APP_VERSION__),'Версия в настройках')
+  assert(!document.querySelector('#settings-dpi'),'Настройки обхода DPI удалены')
   rec('switch', '.motion-switch', 'Настройки: переключатель')
   contrastCheck('.panel-head p', 'Настройки: описание панели', 4.5)
   assertFits('Настройки 1440x900')

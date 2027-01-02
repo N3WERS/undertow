@@ -5,7 +5,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { proxify, rememberStreamOwner, setStaleStreamHooks } from './audioProxy'
 import * as providers from './providers'
-import { ytWarmup } from './ytdlp'
 import type { Track } from './providers/types'
 import * as queueStore from './queueStore'
 import * as versions from './versions'
@@ -17,11 +16,10 @@ import * as links from './links'
 import * as genres from './genres'
 import * as imageProxy from './imageProxy'
 import { validSound } from './flow/learning'
-import { settings } from '../shared/flowSettings'
-import { rememberSound, tune, order, recover } from './flow'
+import { isCorrection, playerSettings } from '../shared/flowSettings'
+import { rememberSound, tune, order, recover, revise, rate, diagnosticsAction, onFlowChanged, canStart } from './flow'
 import type { FlowFeedback, FlowOptions } from './flow'
 import type { FlowSkipReason } from '../shared/types'
-import * as dpi from './dpi'
 import * as updater from './updater'
 import { getYandexToken } from './store'
 import { log, logPath } from './log'
@@ -91,6 +89,21 @@ function memoryTrack(raw: unknown): Track | null {
 }
 
 export function registerIpc(): void {
+  onFlowChanged(change=>{
+    for(const win of BrowserWindow.getAllWindows())
+      if(!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('flow:changed',change)
+  })
+  ipcMain.handle('flow:diagnostics',(event,action:unknown)=>{
+    requireSender(event)
+    if(action!=='on'&&action!=='off'&&action!=='clear'&&action!=='export') invalid('flow:diagnostics')
+    return diagnosticsAction(action)
+  })
+  ipcMain.handle('flow:rating',(event,first:unknown,overall:unknown)=>{
+    requireSender(event)
+    const a=asInt(first,1,5), b=asInt(overall,1,5)
+    if(!a||!b) invalid('flow:rating')
+    return rate(a,b)
+  })
   ipcMain.handle('update:state', async () => updater.getUpdateState())
   ipcMain.handle('update:check', async (e) => {
     requireSender(e)
@@ -117,20 +130,6 @@ export function registerIpc(): void {
     if (answer.response !== 0) return false
     // реальный результат, а не безусловный true
     return updater.installUpdate()
-  })
-  ipcMain.handle('dpi:status', async () => dpi.getStatus())
-  ipcMain.handle('dpi:set', async (e, on: unknown) => {
-    requireSender(e)
-    const enabled = asBoolean(on)
-    // Без нативного подтверждения: тумблер в настройках — уже явное действие
-    // пользователя, а автовключение при старте (App.tsx по сохранённой настройке)
-    // из-за диалога превращалось в «окно при каждом запуске». Права всё равно
-    // ограничены службой/секретом UAC, а не этим диалогом.
-    log('dpi:set', enabled)
-    const status = await dpi.setEnabled(enabled)
-    log('dpi:set ->', status.state, status.mode, status.error || '')
-    if (enabled && status.state === 'on') void ytWarmup()
-    return status
   })
   ipcMain.on('log', (e, message: unknown, data?: unknown) => {
     if (!assertSender(e)) return
@@ -328,7 +327,7 @@ export function registerIpc(): void {
   )
   ipcMain.handle(
     'flow:feedback',
-    async (_e, action: unknown, track: unknown, playedSeconds: unknown, reason: unknown) => {
+    async (_e, action: unknown, track: unknown, playedSeconds: unknown, reason: unknown, playId:unknown) => {
       const clean = asTrack(track)
       const kind: FlowFeedback | null =
         action === 'more' || action === 'less' || action === 'skipArtist' || action === 'undo'
@@ -337,10 +336,10 @@ export function registerIpc(): void {
       if (!clean || !kind) invalid('flow:feedback: некорректные аргументы')
       const seconds = Math.max(0, asNumber(playedSeconds, 0, 24 * 3600) ?? 0)
       const cleanReason: FlowSkipReason | undefined =
-        reason === 'mood' || reason === 'genre' || reason === 'old' || reason === 'other'
+        isCorrection(reason) || reason === 'genre' || reason === 'other'
           ? reason
           : undefined
-      return providers.flowFeedback(kind, clean, seconds, cleanReason)
+      return providers.flowFeedback(kind, clean, seconds, cleanReason, asString(playId,120)??undefined)
     }
   )
   ipcMain.handle('flow:novelty', async (_e, value: unknown) => {
@@ -355,17 +354,17 @@ export function registerIpc(): void {
     if (!kind) return providers.flowInfo()
     return providers.flowSeed(kind, asString(name, 200)?.trim() ?? '')
   })
-  ipcMain.handle('flow:played', async (_e, track: unknown) => {
+  ipcMain.handle('flow:played', async (_e, track: unknown, added: unknown, playId: unknown, original:unknown) => {
     const clean = asTrack(track)
     if (!clean) return
-    return providers.flowPlayed(clean)
+    return providers.flowPlayed(clean, added === true, asString(playId,120)??undefined, asId(original)??undefined)
   })
-  ipcMain.handle('flow:listen', async (_e, action: unknown, track: unknown, playedSeconds: unknown) => {
+  ipcMain.handle('flow:listen', async (_e, action: unknown, track: unknown, playedSeconds: unknown, playId:unknown) => {
     const kind =
-      action === 'completed' || action === 'skipped' || action === 'partial' ? action : null
+      action === 'completed' || action === 'skipped' || action === 'partial' || action === 'redirected' || action==='failed' || action==='interrupted' ? action : null
     const clean = asTrack(track)
     if (!kind || !clean) invalid('flow:listen: некорректные аргументы')
-    return providers.flowListen(kind, clean, Math.max(0, asNumber(playedSeconds, 0, 24 * 3600) ?? 0))
+    return providers.flowListen(kind, clean, Math.max(0, asNumber(playedSeconds, 0, 24 * 3600) ?? 0),asString(playId,120)??undefined)
   })
   ipcMain.handle('flow:cancel-start', (event) => {
     requireSender(event)
@@ -389,7 +388,7 @@ export function registerIpc(): void {
     providers.flowQueue(asTracks(snapshot.tracks), snapshot.index)
   })
   ipcMain.handle('flow:anchor', async (_e, action: unknown, id: unknown) => {
-    const kind = action === 'pin' || action === 'replace' || action === 'remove' ? action : null
+    const kind = action === 'pin' || action === 'replace' || action === 'remove' || action==='refresh' ? action : null
     const trackId = asId(id)
     if (!kind || !trackId) invalid('flow:anchor: некорректные аргументы')
     return providers.flowAnchor(kind, trackId)
@@ -448,12 +447,12 @@ export function registerIpc(): void {
     const playlistId = asId(id)
     return playlistId ? providers.playlistRemove(playlistId) : false
   })
-  ipcMain.handle('playlists:add', async (e, id: unknown, tracks: unknown) => {
+  ipcMain.handle('playlists:add', async (e, id: unknown, tracks: unknown, choice: unknown) => {
     requireSender(e)
     const playlistId = asId(id)
     if (!playlistId) invalid('playlists:add: некорректный id плейлиста')
     if (!Array.isArray(tracks) || tracks.length > 3000) invalid('Плейлист может содержать до 3000 треков')
-    return providers.playlistAdd(playlistId, asTracks(tracks, 3000))
+    return providers.playlistAdd(playlistId, asTracks(tracks, 3000), choice === true && tracks.length === 1)
   })
   ipcMain.handle('playlists:remove-track', async (e, id: unknown, trackId: unknown) => {
     requireSender(e)
@@ -496,7 +495,13 @@ export function registerIpc(): void {
   })
   ipcMain.handle('flow:tune', (event,value:unknown,reset:unknown,mode:unknown)=>{
     requireSender(event)
-    tune(settings(value),reset===true,mode)
+    tune(playerSettings(value),reset===true,mode)
+  })
+  ipcMain.handle('flow:can-start', (event, track:unknown, actual:unknown) => {
+    requireSender(event)
+    const queued = asTrack(track)
+    const resolved = asTrack(actual)
+    return !!queued && !!resolved && canStart(queued, resolved)
   })
   ipcMain.handle('flow:recover', (event,ids:unknown)=>{
     requireSender(event)
@@ -507,6 +512,14 @@ export function registerIpc(): void {
     requireSender(event)
     if (!Array.isArray(ids) || ids.length>20 || !ids.every(id=>asId(id))) return []
     return order(ids)
+  })
+  ipcMain.handle('flow:revise', (event, current: unknown, action: unknown, target: unknown) => {
+    requireSender(event)
+    const id = asId(current)
+    const selected = asId(target)
+    if (!id || (action !== 'turn' && action !== 'focus' && action !== 'adapt' && action !== 'tune' && action !== 'vibe' && action !== 'arrival')) return null
+    if (action === 'focus' && !selected) return null
+    return revise(id, action, selected ?? undefined)
   })
   ipcMain.handle('flow:more', async () => providers.flowMore())
   ipcMain.handle('flow:info', async () => providers.flowInfo())
@@ -822,7 +835,7 @@ function asFlowOptions(value: unknown): FlowOptions | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
   const raw = value as Record<string, unknown>
   const options: FlowOptions = {}
-  if (raw.tuning) options.tuning = settings(raw.tuning)
+  if (raw.tuning) options.tuning = playerSettings(raw.tuning)
   // Новизна «Течения» живёт в шкале 0…100 (см. flow.weightsFor/applyNovelty),
   // поэтому верхняя граница именно 100, а не 1.
   const novelty = asNumber(raw.novelty, 0, 100)

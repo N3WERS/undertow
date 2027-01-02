@@ -1081,6 +1081,8 @@ export async function topChart(scope: ChartScope = 'ru', force = false): Promise
 const MUSIC_TTL = 30 * 60_000
 const artistCache = new LruCache<YmArtistProfile>({ max: 120, ttlMs: MUSIC_TTL })
 const albumCache = new LruCache<YmAlbumDetails>({ max: 80, ttlMs: MUSIC_TTL })
+// Reuse years from the catalog without a network request on the playback path.
+const releaseYears = new LruCache<string>({ max: 2000, ttlMs: MUSIC_TTL })
 
 export interface YmArtistRef {
   id: string
@@ -1236,12 +1238,17 @@ export function musicTrack(item: ParserItem, album?: YmAlbumRef, fallback?: Trac
   const artistName = artists.map((a) => a.name).join(', ')
   const rawAlbum = album?.title ?? rowAlbumName(item)
   const albumTitle = rawAlbum && !/^n\/a$/i.test(rawAlbum) ? rawAlbum : undefined
-  const year =
-    text(item.year) ||
-    text((item as { album?: { year?: unknown } }).album?.year) ||
-    album?.year ||
-    text(item.subtitle).match(/(?:19|20)[0-9]{2}/)?.[0] ||
-    undefined
+  const ref = item.album as { id?: unknown; year?: unknown } | undefined
+  const albumId = album?.id ?? (typeof ref?.id === 'string' && /^MPR[\w-]+$/.test(ref.id) ? ref.id : undefined)
+  // Up Next can put the last text run (even the album title) into album.year.
+  const rowYear = text(ref?.year).trim()
+  const row = text(item.year).trim()
+  const years = [row, album?.year, rowYear !== albumTitle ? rowYear : undefined,
+    ...text(item.subtitle).split(/[•·]/), albumId && releaseYears.get(albumId)]
+    .map(value=>value?.trim()).filter((value):value is string=>!!value && /^(19|20)\d{2}$/.test(value))
+  const year=years[0]
+  const conflict=new Set(years).size>1
+  if (albumId && year && !conflict && Number(year)<=new Date().getFullYear()) releaseYears.set(albumId,year)
   return {
     id: `yt:${id}`,
     provider: 'youtube',
@@ -1256,7 +1263,8 @@ export function musicTrack(item: ParserItem, album?: YmAlbumRef, fallback?: Trac
     album: albumTitle,
     plays: musicPlays(item),
     year,
-    albumId: album ? `yt-album:${album.id}` : undefined,
+    yearSource:!year?undefined:conflict?'conflict':row===year?'row':'album',
+    albumId: albumId ? `yt-album:${albumId}` : undefined,
     durationSec: parseDuration(item.duration),
     coverUrl: bigCover(coverOf(item)) ?? fallback?.coverUrl,
     kind: 'song',
@@ -1390,6 +1398,15 @@ export async function musicArtist(ref: { id?: string; name?: string }, overview 
     tracks,
     albums: dedupe(albums),
     related: dedupe(related)
+  }
+  for (const album of value.albums) {
+    if (album.year && /^(19|20)\d{2}$/.test(album.year)) releaseYears.set(album.id, album.year)
+  }
+  for (const track of tracks) {
+    if (!track.year && track.albumId) {
+      track.year = releaseYears.get(track.albumId.slice('yt-album:'.length))
+      if(track.year) track.yearSource='album'
+    }
   }
   // Пустую страницу не кэшируем: иначе один сбой схемы залипнет на 30 минут.
   if (tracks.length || value.albums.length) artistCache.set(overview ? 'brief:' + id : id, value)
@@ -1649,7 +1666,7 @@ export async function fillYears(tracks: Track[], maxAlbums = 8): Promise<Track[]
     [...groups.entries()].slice(0, maxAlbums).map(async ([, list]) => {
       const first = list[0]
       const year = await albumYear(first.album as string, first.artists?.[0]?.name ?? first.artist)
-      if (year) for (const t of list) t.year = year
+      if (year) for (const t of list) {t.year = year; t.yearSource='album'}
     })
   )
   return tracks

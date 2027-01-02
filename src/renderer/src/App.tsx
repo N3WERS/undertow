@@ -1,4 +1,5 @@
 import { queueWindow } from '../../shared/queueWindow'
+import { FLOW_CORRECTIONS, isCorrection, listenResult } from '../../shared/flowSettings'
 import { Activity, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Ocean from './components/Ocean'
 import Navigation, { type View } from './components/Sidebar'
@@ -27,6 +28,7 @@ import CloseDialog from './components/CloseDialog'
 
 import { Splash } from './components/Brand'
 import { createMemoryRecorder } from './audio/memory'
+import type { FlowTailStatus } from './audio/flowRefill'
 import { AudioEngine, type RepeatMode, type Snapshot } from './audio/engine'
 import { loadSoundSettings, normalizeOutputDevices, currentOutput, saveSoundSettings, type OutputDeviceInfo, type SoundSettings } from './audio/sound'
 import { getProgress, setProgress } from './audio/progress'
@@ -44,7 +46,6 @@ import type {
   ReleaseItem,
   SavedAlbum,
   ChartScope,
-  DpiStatus,
   FlowMode,
   FlowOptions,
   FlowRoute,
@@ -138,9 +139,7 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [homeError, setHomeError] = useState<string | null>(null)
   const [state, setState] = useState<ProviderState | null>(null)
-  const [dpi, setDpi] = useState<DpiStatus | null>(null)
-  const [settingsFocus, setSettingsFocus] = useState<'dpi' | 'updates' | 'sound' | null>(null)
-  const dpiAutoTried = useRef(false)
+  const [settingsFocus, setSettingsFocus] = useState<'updates' | 'sound' | null>(null)
   const [toasts, setToasts] = useState<Toast[]>([])
 
   const [snap, setSnap] = useState<Snapshot>(EMPTY_SNAP)
@@ -195,47 +194,6 @@ export default function App() {
     return () => {
       document.removeEventListener('visibilitychange', sync)
       document.documentElement.classList.remove('app-hidden')
-    }
-  }, [])
-
-  useEffect(() => {
-    let alive = true
-    const refresh = () => {
-      void window.undertow
-        .dpiStatus()
-        .then((next) => {
-          if (!alive) return
-          setDpi(next)
-          // Если обход был включён в прошлый раз — включаем его снова, иначе
-          // после перезапуска YouTube снова едет на 20 секунд.
-          //
-          // Только в режиме службы: без неё включение идёт через запрос UAC, и
-          // автовключение показывало бы системное окно прав при каждом старте.
-          // Без службы пользователь включает обход вручную (один UAC-запрос).
-          if (
-            !dpiAutoTried.current &&
-            next.state === 'off' &&
-            next.mode === 'service' &&
-            localStorage.getItem('undertow.dpi') === 'on'
-          ) {
-            dpiAutoTried.current = true
-            void window.undertow
-              .dpiSet(true)
-              .then((after) => {
-                if (alive) setDpi(after)
-              })
-              .catch(() => undefined)
-          }
-        })
-        .catch(() => undefined)
-    }
-    refresh()
-    const timer = window.setInterval(refresh, 15000)
-    window.addEventListener('focus', refresh)
-    return () => {
-      alive = false
-      window.clearInterval(timer)
-      window.removeEventListener('focus', refresh)
     }
   }, [])
 
@@ -322,10 +280,20 @@ export default function App() {
   const adaptFlow = useCallback(() => {
     if (flowRef.current) void engineRef.current?.reorderFlow().catch(()=>undefined)
   }, [])
+  const refreshFlow = useCallback((action: 'adapt' | 'tune' | 'arrival', targetId?: string) => {
+    if (flowRef.current) void engineRef.current?.reviseFlow(action, targetId).catch(adaptFlow)
+  }, [adaptFlow])
+  const retuneFlow = useCallback(async () => {
+    if (flowRef.current) await engineRef.current?.reviseFlow('tune')
+  }, [])
   useEffect(()=>{
-    window.addEventListener('undertow:flow-reorder',adaptFlow)
-    return ()=>window.removeEventListener('undertow:flow-reorder',adaptFlow)
-  },[adaptFlow])
+    const stop=window.undertow.onFlowChanged?.(change=>{
+      if(change.refreshQueue && flowRef.current) refreshFlow(change.refreshQueue === 'arrival' ? 'arrival' : 'tune')
+    })
+    return ()=>{
+      stop?.()
+    }
+  },[refreshFlow])
   const toastRef = useRef<(text: string, kind?: Toast['kind'], action?: Toast['action']) => void>(() => undefined)
   const currentId = track?.id ?? null
   // кнопка «текст» появляется только там, где LRCLIB реально что-то отдал
@@ -653,12 +621,12 @@ export default function App() {
       return window.undertow
         .like(t, liked)
         .then((res) => {
-          if (liked) adaptFlow()
+          if (liked) refreshFlow('adapt', t.id)
           if (res.syncError) toast(`Локально сохранено, Яндекс не принял: ${res.syncError}`, 'error')
         })
         .catch((e: Error) => toast(`Не сохранилось: ${e.message}`, 'error'))
     },
-    [likedIds, toast]
+    [likedIds, toast, refreshFlow]
   )
 
   const autoImported = useRef(false)
@@ -775,6 +743,7 @@ export default function App() {
   const positionRef = useRef(0)
   // Ручной пропуск уже учтён в flow.feedback — не считаем его второй раз.
   const suppressSkipRef = useRef<string | null>(null)
+  const redirecting = useRef(false)
 
   // Прогрев — это несколько тяжёлых resolve. Держим поколение: при смене
   // очереди старые таймеры больше не стреляют и не отбирают слоты у нового трека.
@@ -798,7 +767,7 @@ export default function App() {
 
   // Запрос нового Течения закрывает обучение предыдущего, но пока собирается
   // очередь, плеер продолжает звучать и время в памяти продолжает идти.
-  const finishFlowListen = useCallback((seconds: number) => {
+  const finishFlowListen = useCallback((seconds: number, next = false) => {
     const prev = lastListenRef.current
     lastListenRef.current = null
     if (!prev || prev.epoch !== flowEpochRef.current) return
@@ -807,11 +776,9 @@ export default function App() {
       return
     }
     seconds += prev.offset
-    const duration = prev.duration
-    const completed = duration > 0 && (seconds >= duration * 0.8 || duration - seconds <= 3)
-    const skipped = seconds < (duration > 0 ? Math.min(20, duration * 0.25) : 20)
-    const outcome = completed ? 'completed' : skipped ? 'skipped' : 'partial'
-    void window.undertow.flowListen(outcome, prev.track, seconds).catch(() => undefined)
+    const outcome = listenResult(seconds, prev.duration, next, redirecting.current)
+    redirecting.current = false
+    void window.undertow.flowListen(outcome, prev.track, seconds, prev.sessionId).catch(() => undefined)
   }, [])
 
   useEffect(() => {
@@ -859,18 +826,25 @@ export default function App() {
                 buffering: Boolean(s.buffering)
               }
         )
-        if (s.duration > 0 && !flowRef.current) setResolving(false)
+        if (!s.playing || (s.duration > 0 && !flowRef.current)) setResolving(false)
       },
       onSongUnavailable: t => {
         setResolving(false)
         setTrack(t)
         setSongCardTrack(t)
       },
-      onFinished: (seconds) => {
-        void memory.finish(seconds)
-        finishFlowListen(seconds)
+      onFailure: t => {
+        if(!flowRef.current) return
+        const current=lastListenRef.current
+        void window.undertow.flowListen('failed',current?.track??t,
+          (current?.offset??0)+engine.listenedSeconds(),current?.sessionId).catch(()=>undefined)
+        lastListenRef.current=null
       },
-      onStarted: (t, manual) => {
+      onFinished: (seconds, next) => {
+        void memory.finish(seconds)
+        finishFlowListen(seconds, next)
+      },
+      onStarted: (t, manual, added) => {
         setTrack(t)
         setResolving(false)
         const resume = flowRef.current && pendingReturn.current?.id === engine.queueTrack()?.id ? pendingReturn.current : undefined
@@ -884,20 +858,23 @@ export default function App() {
           if (resume) {
             // Preferences can change while a different source is playing.
             // Send them before the reorder IPC, without delaying audio.
+            let retune = false
             try {
               const tuning = JSON.parse(localStorage.getItem('undertow.flowTuning') ?? 'null')
               const novelty = JSON.parse(localStorage.getItem('undertow.flowOptions') ?? '{}')?.novelty
-              if (tuning) void window.undertow.flowTune(tuning, false, savedFlowMode()).catch(() => undefined)
+              const mode = savedFlowMode()
+              retune = (tuning?.mood && tuning.mood !== 'any') || mode === 'calm' || mode === 'energetic'
+              if (tuning) void window.undertow.flowTune(tuning, false, mode).catch(() => undefined)
               if (Number.isFinite(novelty)) void window.undertow.flowNovelty(novelty).catch(() => undefined)
             } catch { /* Keep the saved session settings. */ }
-            adaptFlow()
+            refreshFlow(retune ? 'tune' : 'adapt')
             return
           }
         }
         void window.undertow.addHistory(t).catch(() => undefined)
         if (manual) void window.undertow.flowSignal('replay', t).catch(() => undefined)
         if (flowRef.current) {
-          void window.undertow.flowPlayed(t).then(adaptFlow).catch(() => undefined)
+          void window.undertow.flowPlayed(t, added, sessionId, engine.queueTrack()?.id).then(adaptFlow).catch(() => undefined)
         }
         setLib((prev) =>
           prev.history[0]?.id === t.id
@@ -905,8 +882,8 @@ export default function App() {
             : { ...prev, history: [t, ...prev.history.filter((x) => x.id !== t.id)].slice(0, 2000) }
         )
       },
-      onTrackChange: (t) => {
-        if (flowRef.current && t && lastListenRef.current?.track.id !== t.id) {
+      onTrackChange: (t, autoplay = true) => {
+        if (flowRef.current && autoplay && t && lastListenRef.current?.track.id !== t.id) {
           setResolving(true)
           return
         }
@@ -927,7 +904,10 @@ export default function App() {
           checkpoint.current()
         }
         refillRadio(queue.length, index)
-        refillFlow(queue.length, index)
+      },
+      onFlowStatus: status => {
+        setFlowEnded(status)
+        if (status) setResolving(false)
       },
       onRepeat: setRepeat,
       onError: (m, retry) => {
@@ -996,14 +976,16 @@ export default function App() {
         const track = queue[index]
         if (flow) {
           flowRef.current = true
+          engine.flowQueue(true)
           pendingReturn.current = flow.point
           setFlowActive(true)
           setCanReturn(true)
         }
-        void engine.restore(queue,index,saved.shuffled,false,flow?.point)
+        const shuffled = !flow && saved.shuffled
+        void engine.restore(queue,index,shuffled,false,flow?.point)
         setProgress(flow?.point?.position ?? 0, track?.durationSec ?? 0, 0, track?.id ?? null)
         setTrack(track ?? null)
-        setQueueState({ queue, index, shuffled: saved.shuffled })
+        setQueueState({ queue, index, shuffled })
         setSnap({
           playing: false,
           time: 0,
@@ -1164,87 +1146,15 @@ export default function App() {
       })
   }, [])
 
-  // «Течение»: пока оно активно, очередь дозаправляется после каждого трека
-  const flowBusy = useRef(false)
-  const flowRetryTimer = useRef<number | null>(null)
-  const flowRetryCount = useRef(0)
   const startSeqRef = useRef(0)
   const flowEpochRef = useRef(0)
   const [flowActive, setFlowActive] = useState(false)
-  /** Почему поток закончился: «всё кончилось» и «сеть подвела» — разные сообщения. */
-  const [flowEnded, setFlowEnded] = useState<'exhausted' | 'error' | null>(null)
+  const [flowEnded, setFlowEnded] = useState<FlowTailStatus>(null)
   const [routeEntry, setFlowRoute] = useState<{id:string;route:FlowRoute | null} | null>(null)
   const flowRoute = routeEntry?.id === track?.id ? routeEntry?.route ?? null : null
   const [flowSaving, setFlowSaving] = useState(false)
   const [releases, setReleases] = useState<(ReleaseFeed & {loading:boolean}) | null>(null)
   const [flowLoading, setFlowLoading] = useState(false)
-
-  // Спринт 2: пока Течение играет, заранее резолвим следующие 2–3 трека.
-  const stopFlowRetry = useCallback(() => {
-    if (flowRetryTimer.current !== null) {
-      window.clearTimeout(flowRetryTimer.current)
-      flowRetryTimer.current = null
-    }
-    flowRetryCount.current = 0
-  }, [])
-
-  const refillFlow = useCallback(
-    (len: number, index: number) => {
-      if (!flowRef.current || flowBusy.current) return
-      if (index < 0 || len === 0 || len-index-1 > 4) return
-      if (flowRetryTimer.current !== null) {
-        window.clearTimeout(flowRetryTimer.current)
-        flowRetryTimer.current = null
-      }
-      const retry = (): void => {
-        flowBusy.current = false
-        if (!flowRef.current) return
-        const attempt = flowRetryCount.current + 1
-        if (attempt > 3) {
-          flowRetryCount.current = 0
-          setFlowEnded('error')
-          return
-        }
-        flowRetryCount.current = attempt
-        const delay = attempt === 1 ? 2500 : attempt === 2 ? 5000 : 9000
-        if (attempt === 1) toast('Не получилось добрать треки — попробую ещё раз')
-        flowRetryTimer.current = window.setTimeout(() => {
-          flowRetryTimer.current = null
-          refillFlow(len, index)
-        }, delay)
-      }
-      flowBusy.current = true
-      const epoch = flowEpochRef.current
-      void window.undertow
-        .flowMore()
-        .then((result) => {
-          // пока refill был в пути, поток могли перезапустить или остановить
-          if (epoch !== flowEpochRef.current || !flowRef.current) return
-          const tracks = result?.tracks ?? []
-          if (tracks.length) {
-            flowBusy.current = false
-            flowRetryCount.current = 0
-            setFlowEnded(null)
-            engineRef.current?.appendQueue(tracks)
-            adaptFlow()
-            return
-          }
-          flowBusy.current = false
-          if (result?.retryable) {
-            retry()
-            return
-          }
-          // действительно кончились кандидаты
-          flowRetryCount.current = 0
-          setFlowEnded('exhausted')
-        })
-        .catch(() => {
-          if (epoch !== flowEpochRef.current || !flowRef.current) return
-          retry()
-        })
-    },
-    [toast]
-  )
 
   /**
    * Поколение воспроизведения: растёт на каждом ручном/программном старте.
@@ -1263,8 +1173,6 @@ export default function App() {
     if (!inFlow) { cancelStart(); setFlowEnded(null) }
     playGen.current += 1
     radioBusy.current = false
-    flowBusy.current = false
-    stopFlowRetry()
     cancelPrewarm()
     const playable = list.filter((x) => x.playable)
     const at = playable.findIndex((x) => x.id === t.id)
@@ -1275,6 +1183,8 @@ export default function App() {
     if (flowRef.current) {
       if (!inFlow) {
         const interrupted = lastListenRef.current?.track ?? engineRef.current?.queueTrack()
+        if(lastListenRef.current) void window.undertow.flowListen('interrupted',lastListenRef.current.track,
+          0,lastListenRef.current.sessionId).catch(()=>undefined)
         if (interrupted) setPausedFlow({ track: interrupted, position: engineRef.current?.position() ?? 0 })
         checkpoint.current()
       }
@@ -1288,7 +1198,7 @@ export default function App() {
     flowRef.current = inFlow
     setFlowActive(inFlow)
     void engineRef.current?.setQueue(playable, at >= 0 ? at : 0, at >= 0 && !inFlow && !collection, exact)
-  }, [cancelPrewarm, stopFlowRetry, cancelStart])
+  }, [cancelPrewarm, cancelStart])
 
 
   const playTrack = useCallback(
@@ -1416,7 +1326,6 @@ export default function App() {
     radioRequest.current++
     setRadioLoading(false)
     const seq = ++startSeqRef.current
-    stopFlowRetry()
     setFlowLoading(true)
     setFlowEnded(null)
     // F2-4: если экран не задал режим сам, берём выбранный в настройках Течения.
@@ -1448,14 +1357,11 @@ export default function App() {
     } finally {
       if (seq === startSeqRef.current) setFlowLoading(false)
     }
-  }, [playTrackNow, stopFlowRetry, toast])
+  }, [playTrackNow, toast])
 
   const resumeFlow = useCallback(async () => {
     if (flowRef.current) {
-      if (flowEnded) {
-        const engine = engineRef.current
-        if (engine) refillFlow(engine.getQueue().length,engine.getIndex())
-      } else void engineRef.current?.toggle()
+      void engineRef.current?.toggle()
       return
     }
     if (!canReturn) {
@@ -1479,10 +1385,8 @@ export default function App() {
       if (!queue.length) { await startFlow(); return }
       const ok = await engineRef.current?.continueFlow(queue, flow.queue.length ? flow.index : 0,
         flow.point?.position ?? 0, flow.point?.added ?? [], valid, () => {
-          stopFlowRetry()
           playGen.current++
           flowEpochRef.current++
-          flowBusy.current = false
           radioRef.current = null
           radioBusy.current = false
           pendingReturn.current = flow.point
@@ -1496,7 +1400,7 @@ export default function App() {
     } finally {
       if (seq === startSeqRef.current) setFlowLoading(false)
     }
-  }, [canReturn, startFlow, stopFlowRetry, toast, flowEnded, refillFlow])
+  }, [canReturn, startFlow, toast])
 
   const startFlowFrom = useCallback(
     (tracks: Track[], title: string) => {
@@ -1571,6 +1475,28 @@ export default function App() {
     }
   }, [toast])
 
+  const changeCourse = useCallback(async (targetId?: string, vibe = false) => {
+    const engine = engineRef.current
+    if (!engine || !flowRef.current) return
+    const epoch = flowEpochRef.current
+    try {
+      const result = await engine.reviseFlow(vibe ? 'vibe' : targetId ? 'focus' : 'turn', targetId, () => {
+        redirecting.current = true
+      })
+      if (!result || epoch !== flowEpochRef.current) return
+      if (!result.changed) {
+        toast('Пока нет других треков. Попробуйте позже')
+        return
+      }
+      setFlowEnded(null)
+      if (!vibe && !result.label) toast('Течение сменило курс')
+    } catch {
+      if (epoch === flowEpochRef.current) toast('Не удалось сменить курс', 'error')
+    } finally {
+      redirecting.current = false
+    }
+  }, [toast])
+
   const flowFeedback = useCallback(
     async (
       action: 'more' | 'less' | 'skipArtist' | 'undo',
@@ -1582,7 +1508,8 @@ export default function App() {
         const gen = playGen.current
         const playedSeconds = (action === 'less' || action === 'skipArtist') && lastListenRef.current?.track.id === t.id
           ? lastListenRef.current.offset + (engineRef.current?.listenedSeconds() ?? 0) : 0
-        const res = await window.undertow.flowFeedback(action, t, playedSeconds, opts?.reason)
+        const res = await window.undertow.flowFeedback(action, t, playedSeconds, opts?.reason,
+          lastListenRef.current?.track.id===t.id ? lastListenRef.current.sessionId : undefined)
         if (!flowRef.current || gen !== playGen.current || epoch !== flowEpochRef.current) return
         if (action === 'more') {
           if (res.tracks.length) engineRef.current?.preferFlow(res.tracks)
@@ -1599,8 +1526,11 @@ export default function App() {
           window.setTimeout(() => {
             if (suppressSkipRef.current === t.id) suppressSkipRef.current = null
           }, 3000)
-          if (!opts?.silent) toast(opts?.reason === 'mood' || opts?.reason === 'old' ? 'Пропускаю без изменения вкусов' : 'Буду предлагать реже')
-          void engineRef.current?.next(true)
+          const correction = opts?.reason
+          if (!opts?.silent) toast(isCorrection(correction)
+            ? FLOW_CORRECTIONS[correction].label + ' · на несколько песен'
+            : 'Буду предлагать реже')
+          await engineRef.current?.next(true, isCorrection(correction))
         } else {
           suppressSkipRef.current = t.id
           window.setTimeout(() => {
@@ -1809,11 +1739,11 @@ export default function App() {
   useEffect(()=>{
     const retry = () => {
       const engine = engineRef.current
-      if (flowRef.current && engine) refillFlow(engine.getQueue().length,engine.getIndex())
+      if (flowRef.current) engine?.refillFlow(true)
     }
     window.addEventListener('online',retry)
     return ()=>window.removeEventListener('online',retry)
-  },[refillFlow])
+  },[])
 
   const go = useCallback((delta: number) => {
     cancelStart()
@@ -2115,12 +2045,11 @@ export default function App() {
 
     setRadioLoading(false)
     setFlowLoading(false)
-    stopFlowRetry()
     cancelPrewarm()
     radioRef.current = null
     radioBusy.current = false
     flowRef.current = false
-    flowBusy.current = false
+    setFlowEnded(null)
     engineRef.current?.clearQueue()
     flowEpochRef.current++
     setFlowActive(false)
@@ -2130,7 +2059,7 @@ export default function App() {
     setSource(null)
     void window.undertow.queueClear().catch(() => undefined)
     toast('Очередь очищена')
-  }, [toast, stopFlowRetry, cancelPrewarm])
+  }, [toast, cancelPrewarm])
 
   const reloadReleases = useCallback(() => void loadReleases(true), [loadReleases])
 
@@ -2415,6 +2344,8 @@ export default function App() {
               onToggle={toggle}
               onArtistRadio={(name) => void startRadio({ name })}
               onFeedback={flowFeedback}
+              onCourse={changeCourse}
+              onRetune={retuneFlow}
               onToast={toast}
             />
           )}
@@ -2500,8 +2431,6 @@ export default function App() {
               deviceSupported={deviceSupported}
               audioInfo={audioInfo}
               defaultOutput={defaultOutput}
-              dpi={dpi}
-              onDpi={setDpi}
               focus={settingsFocus}
               onFocusDone={() => setSettingsFocus(null)}
             />

@@ -10,7 +10,7 @@
  */
 import { contextBridge, ipcRenderer } from 'electron'
 import type { DownloadsSnapshot, OfflineProgress, PlayerCommand, UpdateState, YoutubeImportProgress } from '../shared/types'
-import type { UndertowApi } from '../shared/types'
+import type { FlowListenAction, FlowRevisionAction, UndertowApi } from '../shared/types'
 
 // Раньше здесь был `process.env['ELECTRON_RENDERER_URL']`, но с `sandbox: true`
 // в предзагрузке нет полноценного `process`. Режим спрашиваем у main (см. ниже).
@@ -93,22 +93,30 @@ const api = {
   queueSave: (state: unknown) => ipcRenderer.invoke('queue:save', state),
   queueClear: () => ipcRenderer.invoke('queue:clear'),
   flowStart: (options?: unknown) => ipcRenderer.invoke('flow:start', options),
-  flowFeedback: (action: string, track: unknown, playedSeconds?: number, reason?: string) =>
-    ipcRenderer.invoke('flow:feedback', action, track, playedSeconds, reason),
+  flowFeedback: (action: string, track: unknown, playedSeconds?: number, reason?: string, playId?:string) =>
+    ipcRenderer.invoke('flow:feedback', action, track, playedSeconds, reason, playId),
   flowNovelty: (value: number) => ipcRenderer.invoke('flow:novelty', value),
   flowResetTaste: () => ipcRenderer.invoke('flow:reset-taste'),
   flowSeed: (action: 'include' | 'exclude', name: string) =>
     ipcRenderer.invoke('flow:seed', action, name),
-  flowPlayed: (track: unknown) => ipcRenderer.invoke('flow:played', track),
-  flowListen: (action: 'completed' | 'skipped' | 'partial', track: unknown, playedSeconds: number) =>
-    ipcRenderer.invoke('flow:listen', action, track, playedSeconds),
+  flowPlayed: (track: unknown, added?: boolean, playId?:string, original?:string) =>
+    ipcRenderer.invoke('flow:played', track, added, playId, original),
+  flowDiagnostics: (action:string) => ipcRenderer.invoke('flow:diagnostics',action),
+  flowRate: (first:number,overall:number) => ipcRenderer.invoke('flow:rating',first,overall),
+  onFlowChanged: (callback:(change:import('../shared/types').FlowRevision)=>void) => {
+    const handler=(_event:unknown, change:import('../shared/types').FlowRevision)=>callback(change)
+    ipcRenderer.on('flow:changed',handler)
+    return ()=>ipcRenderer.removeListener('flow:changed',handler)
+  },
+  flowListen: (action: FlowListenAction, track: unknown, playedSeconds: number, playId?:string) =>
+    ipcRenderer.invoke('flow:listen', action, track, playedSeconds, playId),
   flowCancelStart: () => ipcRenderer.invoke('flow:cancel-start'),
   flowLast: () => ipcRenderer.invoke('flow:last'),
   flowReport: (days?: number) => ipcRenderer.invoke('flow:report', days),
   flowPoint: (point: unknown) => ipcRenderer.invoke('flow:point', point),
   flowResume: () => ipcRenderer.invoke('flow:resume'),
   flowQueue: (queue: unknown, index: number) => ipcRenderer.invoke('flow:queue', queue, index),
-  flowAnchor: (action: 'pin' | 'replace' | 'remove', id: string) =>
+  flowAnchor: (action: 'pin' | 'replace' | 'remove' | 'refresh', id: string) =>
     ipcRenderer.invoke('flow:anchor', action, id),
   genreForArtist: (name: string, yandexId?: string) =>
     ipcRenderer.invoke('genres:artist', name, yandexId),
@@ -119,7 +127,7 @@ const api = {
   playlistCreate: (title: string) => ipcRenderer.invoke('playlists:create', title),
   playlistRename: (id: string, title: string) => ipcRenderer.invoke('playlists:rename', id, title),
   playlistRemove: (id: string) => ipcRenderer.invoke('playlists:remove', id),
-  playlistAdd: (id: string, tracks: unknown[]) => ipcRenderer.invoke('playlists:add', id, tracks),
+  playlistAdd: (id: string, tracks: unknown[], choice?: boolean) => ipcRenderer.invoke('playlists:add', id, tracks, choice),
   playlistRemoveTrack: (id: string, trackId: string) =>
     ipcRenderer.invoke('playlists:remove-track', id, trackId),
   playlistReorder: (id: string, from: number, to: number) =>
@@ -129,7 +137,10 @@ const api = {
   flowSound: (id:string,sound:unknown) => ipcRenderer.invoke('flow:sound',id,sound),
   flowTune: (value: unknown, reset: boolean, mode?: string) => ipcRenderer.invoke('flow:tune', value, reset, mode),
   flowRecover: (ids:string[]) => ipcRenderer.invoke('flow:recover',ids),
+  flowCanStart: (track: unknown, actual: unknown) => ipcRenderer.invoke('flow:can-start', track, actual),
   flowOrder: (ids:string[]) => ipcRenderer.invoke('flow:order',ids),
+  flowRevise: (currentId: string, action: FlowRevisionAction, targetId?: string) =>
+    ipcRenderer.invoke('flow:revise', currentId, action, targetId),
   flowMore: () => ipcRenderer.invoke('flow:more'),
   flowInfo: () => ipcRenderer.invoke('flow:info'),
   flowRoute: (trackId: string) => ipcRenderer.invoke('flow:route', trackId),
@@ -212,8 +223,6 @@ const api = {
   setYandexToken: (token: string) => ipcRenderer.invoke('yandex:set', token),
   clearYandexToken: () => ipcRenderer.invoke('yandex:clear'),
   refreshYandex: () => ipcRenderer.invoke('yandex:refresh'),
-  dpiStatus: () => ipcRenderer.invoke('dpi:status'),
-  dpiSet: (on: boolean) => ipcRenderer.invoke('dpi:set', on),
   log: (message: string, data?: unknown) => ipcRenderer.send('log', message, data),
   logPath: () => ipcRenderer.invoke('log:path'),
   openLog: () => ipcRenderer.invoke('log:open'),

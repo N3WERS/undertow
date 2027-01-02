@@ -854,11 +854,7 @@ function openUpstream(
         // Не переиспользуем сокеты: после сброса на rr-хосте глобальный
         // keep-alive агент может отдавать мёртвое соединение повторно.
         agent: false,
-        timeout: 3_500,
-        // ClientHello TLS 1.3 у Node бывает слишком большим и не помещается
-        // в один TCP-сегмент: наш SNI-парсер не видит его и DPI сбрасывает
-        // соединение. TLS 1.2 даёт компактный hello, который делится штатно.
-        maxVersion: 'TLSv1.2'
+        timeout: 3_500
       },
       (up) => {
         if (timer) clearTimeout(timer)

@@ -105,8 +105,13 @@ async function releasePools(): Promise<FlowSourcePool[]> {
       const album = albums[i]
       const item = items[i]
       if (!album || !item) continue
-      const tracks = dedupe(album.tracks, 10)
-      if (tracks.length < 3) continue
+      // Singles have one playable song. Keep the release date when the row lacks it.
+      const tracks = dedupe(album.tracks, 10).map(track => ({
+        ...track, year: track.year || album.year || item.year, catalog: true,
+        yearSource: track.year && album.year && track.year!==album.year ? 'conflict' as const :
+          track.year ? track.yearSource : 'album' as const
+      }))
+      if (!tracks.length) continue
       pools.push({
         id: `rel:${item.id}`,
         name: `Новинка: ${item.artist} — ${album.title}`,

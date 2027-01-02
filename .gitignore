@@ -10,8 +10,6 @@ Thumbs.db
 it.json
 docs/
 
-resources/undertowdpi/*.old
-
 # локальный dev-профиль для npm run dev:safe
 .devdata/
 .probe/
@@ -32,3 +30,19 @@ start-freepi.cmd
 scripts/freepi.ps1
 scripts/opencode.ps1
 scripts/codex-usage.mjs
+
+# Локальные отчёты и экспериментальные прогоны Течения
+FLOW-*-HANDOFF.md
+scripts/build-flow-preview.mjs
+scripts/flow-401-alternatives.ts
+scripts/flow-401.ts
+scripts/flow-audit.ts
+scripts/flow-catalog.mjs
+scripts/flow-compare.mjs
+scripts/flow-contrast.ts
+scripts/flow-coverage.ts
+scripts/flow-matrix.mjs
+scripts/flow-pilot.ts
+scripts/flow-public-search.ts
+scripts/flow-series.ts
+scripts/flow-upnext.ts

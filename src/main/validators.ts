@@ -56,10 +56,7 @@ export function asNumber(value: unknown, min: number, max: number): number | nul
   return num < min || num > max ? null : num
 }
 
-/**
- * Булево из IPC. Строгое `true` — чтобы строка "false" не включала DPI-обход
- * и не запускала установщик обновления.
- */
+/** Булево из IPC. Только значение `true` считается истинным. */
 export function asBoolean(value: unknown): boolean {
   return value === true
 }
@@ -122,6 +119,7 @@ export function asTrack(value: unknown): Track | null {
   if (album) track.album = album
   const year = asString(raw.year, 4)
   if (year) track.year = year
+  if(raw.yearSource==='row'||raw.yearSource==='album'||raw.yearSource==='conflict') track.yearSource=raw.yearSource
   const albumId = asId(raw.albumId)
   if (albumId) track.albumId = albumId
   if (typeof raw.coverUrl === 'string' && raw.coverUrl) track.coverUrl = raw.coverUrl.slice(0, MAX_TEXT)

@@ -11,7 +11,16 @@
  * разрывы и паузы сбрасывают конверт/хрому, тишина обнуляет тональность.
  */
 
+export const soundFields = ['energy','bass','brightness','dynamics','rhythm','key','bpm','valence'] as const
+export type SoundField = typeof soundFields[number]
+export type SoundSource = 'player' | 'recording' | 'artist' | 'anchor' | 'neighbors'
+
 export interface FlowSound {
+  reliability?: Partial<Record<SoundField,number>>
+  provenance?: Partial<Record<SoundField,SoundSource>>
+  /** Optional, independently measured. The local energy meter cannot infer valence. */
+  valence?: number
+  valenceConfidence?: number
   confidence?: number
   bpm: number
   energy: number
@@ -20,6 +29,23 @@ export interface FlowSound {
   dynamics: number
   rhythm: number
   key: number
+}
+
+export function confidenceOf(sound: FlowSound | undefined, field: SoundField) {
+  if (!sound || sound[field] == null || (field === 'bpm' && !sound.bpm) || (field === 'key' && sound.key < 0)) return 0
+  if (field === 'valence') return sound.valenceConfidence ?? 0
+  return sound.reliability?.[field] ?? sound.confidence ?? 1
+}
+
+export function inferredSound(sound: FlowSound, source: SoundSource, factor: number): FlowSound {
+  const reliability: FlowSound['reliability'] = {}
+  const provenance: FlowSound['provenance'] = {}
+  for (const field of soundFields) {
+    const confidence = confidenceOf(sound,field) * factor
+    reliability[field] = confidence
+    if (confidence) provenance[field] = source
+  }
+  return {...sound, confidence:(sound.confidence ?? 1) * factor, valenceConfidence:reliability.valence, reliability, provenance}
 }
 
 const GRID_HZ = 32
@@ -437,5 +463,11 @@ export function combineSound(samples: FlowSound[]): FlowSound | undefined {
   result.bpm = samples.find(s => s.bpm && samples.every(t => !t.bpm || Math.abs(t.bpm-s.bpm)<8))?.bpm ?? 0
   if (samples.some(t => t.key !== result.key)) result.key = -1
   result.confidence = Math.min(1,samples.reduce((sum,s) => sum + (s.confidence ?? 1),0)/3)
-  return result
+  const measured = inferredSound(result, 'player', 1)
+  // A changing section reduces certainty for that feature only.
+  for (const field of ['energy','bass','brightness','dynamics','rhythm'] as const) {
+    const values = samples.map(s => s[field])
+    measured.reliability![field] = result.confidence * (1 - (Math.max(...values) - Math.min(...values)) * 0.6)
+  }
+  return measured
 }

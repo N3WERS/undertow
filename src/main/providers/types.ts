@@ -10,7 +10,6 @@ export type {
   UpdateStatus,
   UpdateState,
   ProviderState,
-  DpiStatus,
   LibrarySnapshot,
   LikeResult,
   SavedAlbum,

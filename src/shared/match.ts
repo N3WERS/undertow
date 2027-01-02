@@ -277,3 +277,31 @@ export function rankMatches<T extends { title: string; artist?: string; duration
     .map((item) => ({ item, score: scoreMatch(input, item, options) }))
     .sort((a, b) => b.score.total - a.score.total)
 }
+
+/** Keep performance qualifiers before cleanTitle removes parentheses. */
+export function performanceKind(title:string) {
+  const x=foldText(title)
+  // A song can itself be called "Кавер" or be a classical concerto.
+  if (/^(кавер|cover|live|remix|ремикс|концерт)$/.test(x)) return 'studio'
+  if (/\blive\b|концертн|[([]концерт(?!\s*(?:№|для))|живое исполнение|лайв/.test(x)) return 'live'
+  if (/\bremix\b|ремикс/.test(x)) return 'remix'
+  if (/\bcover\b|кавер/.test(x)) return 'cover'
+  if (/\bacoustic\b|акустич/.test(x)) return 'acoustic'
+  if (/\b(sped ?up|slowed|nightcore|reverb)\b|ускорен|замедлен/.test(x)) return 'speed'
+  if (/\bremaster(ed)?\b|ремастер/.test(x)) return 'remaster'
+  return 'studio'
+}
+
+/** Conservative metadata-only match. A close runner-up is a reason to abstain. */
+export function recordingMatch<T extends MatchTarget & {id:string}>(input:MatchInput, targets:T[]) {
+  const kind=performanceKind(input.title)
+  const ranked=targets.flatMap(target=>{
+    if(!input.artist||!target.artist||performanceKind(target.title)!==kind) return []
+    const score=scoreMatch(input,target,{toleranceSec:3})
+    if(score.durationUnknown||score.duration!==1||score.title<0.96||score.artist<0.94) return []
+    if(kind!=='studio' && foldText(input.title)!==foldText(target.title)) return []
+    return [{target,score:score.total}]
+  }).sort((a,b)=>b.score-a.score)
+  if(!ranked.length || ranked.some(x=>x.target.id!==ranked[0].target.id && ranked[0].score-x.score<0.04))return
+  return ranked[0].target
+}

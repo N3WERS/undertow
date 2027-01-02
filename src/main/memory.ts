@@ -306,12 +306,19 @@ export class MemoryStore {
   }
 
   flowEvidence(now = Date.now()) {
-    return this.db.prepare(`SELECT track_id AS id, MAX(started_at) AS last,
+    return this.db.prepare(`WITH recent AS (
+      SELECT track_id, started_at, completed, listened_sec,
+        CASE WHEN completed = 1 OR listened_sec >= COALESCE(NULLIF(duration_sec, 0), 180) * 0.5
+          THEN started_at END AS engaged_at
+      FROM plays WHERE legacy = 0 AND started_at BETWEEN ? AND ?
+        AND (ended_at IS NULL OR ended_at <= ?) AND (listened_sec >= 20 OR completed = 1)
+    )
+    SELECT track_id AS id, MAX(started_at) AS last, MAX(engaged_at) AS lastEngaged,
+      GROUP_CONCAT(DISTINCT CAST(engaged_at / 60000 AS INTEGER)) AS minutes,
       COUNT(DISTINCT date(started_at / 1000, 'unixepoch','localtime')) AS days,
       SUM(completed) AS finishes, SUM(listened_sec) AS seconds
-      FROM plays WHERE legacy = 0 AND started_at >= ? AND (listened_sec >= 20 OR completed = 1)
-      GROUP BY track_id ORDER BY last DESC LIMIT 2000`).all(now - 90 * 86400000) as
-        {id:string; last:number; days:number; finishes:number; seconds:number}[]
+      FROM recent GROUP BY track_id ORDER BY last DESC LIMIT 2000`).all(now - 90 * 86400000,now,now) as
+        {id:string; last:number; lastEngaged:number | null; minutes:string | null; days:number; finishes:number; seconds:number}[]
   }
 
   close(): void {

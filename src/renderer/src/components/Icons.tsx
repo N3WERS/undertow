@@ -33,6 +33,13 @@ export const IconWave = (p: P) => (
   </svg>
 )
 
+export const IconCourse = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M2 16c5.8 0 5.2-9 11-9h8m-4-4 4 4-4 4" />
+    <path d="M3 21c6.5 0 6.3-9 11-9" />
+  </svg>
+)
+
 /** Идея 4: «Река» — лента прослушанного с точками. */
 export const IconRiver = (p: P) => (
   <svg {...base(p)}>

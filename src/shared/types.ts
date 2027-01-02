@@ -10,6 +10,7 @@ export interface Track {
   album?: string
   /** год выпуска, если провайдер его отдал: «2019» */
   year?: string
+  yearSource?: 'row' | 'album' | 'conflict'
   /** id альбома в провайдере — чтобы открыть его страницу из трека */
   albumId?: string
   durationSec: number | null
@@ -157,17 +158,6 @@ export interface ProviderState {
     error: string | null
   }
   primary: 'yandex' | 'youtube'
-}
-
-export interface DpiStatus {
-  supported: boolean
-  available: boolean
-  running: boolean
-  state: 'off' | 'on' | 'starting' | 'stopping' | 'error' | 'unavailable'
-  path: string | null
-  bundled: boolean
-  mode: 'service' | 'uac'
-  error: string | null
 }
 
 export interface LibrarySnapshot {
@@ -431,7 +421,17 @@ export interface FlowOptions {
   sourceTitle?: string
 }
 
+export interface FlowMoodMatch {
+  mood: import('./flowSettings').FlowSettings['mood']
+  basis: 'measured' | 'related' | 'metadata'
+}
+
 export interface FlowRoute {
+  moodMatch?: FlowMoodMatch
+  evidence?: {source?: import('./flowSound').SoundSource; confidence:number; candidates?:number; reliable?:number}
+  decision?: number
+  confirmations?: string[]
+  explanation?: string
   selection?: {
     group: 'artist' | 'similar' | 'favorite' | 'bold' | 'heard'
     adjacent: boolean
@@ -456,6 +456,7 @@ export interface FlowRoute {
 }
 
 export type FlowAnchorRole =
+  | 'release'
   | 'forgotten'
   | 'core'
   | 'recent'
@@ -469,7 +470,20 @@ export type FlowAnchorRole =
   | 'unexpected'
   | 'manual'
 
+export interface FlowInfluence {
+  starts: number
+  recent: number
+  latest: number
+  completed: number
+  early: number
+  likes: number
+  returns: number
+  lastAt?: number
+  lastSuccess?: number
+}
+
 export interface FlowAnchor {
+  influence?: FlowInfluence
   track: Track
   role: FlowAnchorRole
   pinned?: boolean
@@ -518,6 +532,8 @@ export interface FlowReport {
 
 /** Идея 4: один проигранный трек «Течения» для «Реки сессии». */
 export interface FlowTimelineItem {
+  playId?: string
+  manual?: boolean
   track: Track
   /** Когда трек последний раз звучал в этом потоке (мс). 0 — время неизвестно. */
   playedAt: number
@@ -576,9 +592,11 @@ export interface TasteArtist {
 }
 
 export type FlowFeedbackAction = 'more' | 'less' | 'skipArtist' | 'undo'
+export type FlowListenAction = 'completed' | 'skipped' | 'partial' | 'redirected' | 'failed' | 'interrupted'
+export type FlowRevisionAction = 'turn' | 'focus' | 'adapt' | 'tune' | 'vibe' | 'arrival'
 
 /** ??????? ??????? ????????: ?????? ?? ???????? ??????. */
-export type FlowSkipReason = 'mood' | 'genre' | 'old' | 'other'
+export type FlowSkipReason = import('./flowSettings').FlowCorrection | 'genre' | 'other'
 
 /** ????????? ??????????: ????? ?????? ???????? ?????????? ?????? ?? ????? ????????. */
 export interface FlowMoreResult {
@@ -597,7 +615,23 @@ export interface FlowStation {
   updatedAt: number
 }
 
+export interface FlowRevision {
+  sessionId: string
+  revision: number
+  epoch: number
+  refreshQueue?: boolean | 'arrival'
+}
 export interface FlowInfo {
+  update?: FlowRevision
+  upcomingMood?: { mood: FlowMoodMatch['mood']; total: number; measured: number; related: number; metadata: number }
+  review?: { changed: number; message: string }
+  tracing?: boolean
+  pilot?: { active: boolean; rated?: 'A' | 'B'; count: number; recorded?:boolean; pairs?:number }
+  automatic?: number
+  directions?: { id: string; label: string }[]
+  course?: { id: string; label: string }
+  adjustments?: {kind: import('./flowSettings').FlowCorrection|'vibe'; remaining:number}[]
+  adjustment?: { kind: import('./flowSettings').FlowCorrection | 'vibe'; remaining: number }
   diagnostics?: import('./flowSettings').FlowDiagnostics
   active: boolean
   seeds: FlowSeed[]
@@ -812,7 +846,7 @@ export interface UndertowApi {
   playlistCreate(title: string): Promise<Playlist>
   playlistRename(id: string, title: string): Promise<Playlist | null>
   playlistRemove(id: string): Promise<boolean>
-  playlistAdd(id: string, tracks: Track[]): Promise<number>
+  playlistAdd(id: string, tracks: Track[], choice?: boolean): Promise<number>
   playlistRemoveTrack(id: string, trackId: string): Promise<Playlist | null>
   playlistReorder(id: string, from: number, to: number): Promise<Playlist | null>
   playlistsImport(): Promise<{ created: number; skipped: number; titles: string[] }>
@@ -820,9 +854,15 @@ export interface UndertowApi {
   flowSound(id: string, sound: import('./flowSound').FlowSound): Promise<void>
   flowTune(tuning: import('./flowSettings').FlowSettings, reset: boolean, mode?: FlowMode): Promise<void>
   flowRecover(ids: string[]): Promise<{ ids: string[]; extra?: Track }>
+  flowCanStart(track: Track, actual: Track): Promise<boolean>
   flowOrder(ids: string[]): Promise<string[]>
+  flowRevise(currentId: string, action: FlowRevisionAction, targetId?: string):
+    Promise<{ tracks: Track[]; label?: string } | null>
   flowMore(): Promise<FlowMoreResult>
   flowInfo(): Promise<FlowInfo>
+  onFlowChanged(callback: (change: FlowRevision) => void): () => void
+  flowDiagnostics(action: 'on' | 'off' | 'clear' | 'export'): Promise<string>
+  flowRate(first: number, overall: number): Promise<FlowInfo>
   flowRoute(trackId: string): Promise<FlowRoute | null>
   /** id треков, которые выдало текущее «Течение» — для пометок в очереди. */
   flowRouteIds(): Promise<string[]>
@@ -830,9 +870,10 @@ export interface UndertowApi {
     action: FlowFeedbackAction,
     track: Track,
     playedSeconds?: number,
-    reason?: FlowSkipReason
+    reason?: FlowSkipReason,
+    playId?: string
   ): Promise<{ tracks: Track[] }>
-  flowListen(action: 'completed' | 'skipped' | 'partial', track: Track, playedSeconds: number): Promise<void>
+  flowListen(action: FlowListenAction, track: Track, playedSeconds: number, playId?: string): Promise<void>
   flowCancelStart(): Promise<void>
   flowLast(): Promise<LastFlowInfo>
   /** F2-2: локальный отчёт о потоке за последние N дней. */
@@ -840,11 +881,11 @@ export interface UndertowApi {
   flowPoint(point: FlowPoint): Promise<void>
   flowResume(): Promise<{ point?: FlowPoint; tracks: Track[]; info: FlowInfo; queue: Track[]; index: number }>
   flowQueue(queue: Track[], index: number): Promise<void>
-  flowAnchor(action: 'pin' | 'replace' | 'remove', id: string): Promise<FlowInfo>
+  flowAnchor(action: 'pin' | 'replace' | 'remove' | 'refresh', id: string): Promise<FlowInfo>
   flowNovelty(value: number): Promise<FlowInfo>
   flowResetTaste(): Promise<FlowInfo>
   flowSeed(action: 'include' | 'exclude', name: string): Promise<FlowInfo>
-  flowPlayed(track: Track): Promise<void>
+  flowPlayed(track: Track, added?: boolean, playId?: string, original?: string): Promise<void>
   flowSeeds(): Promise<{ name: string; weight: number }[]>
   flowTracks(): Promise<Track[]>
   flowDiscoveries(): Promise<{ name: string; coverUrl?: string; at: number }[]>
@@ -914,8 +955,6 @@ export interface UndertowApi {
   setYandexToken(token: string): Promise<ProviderState>
   clearYandexToken(): Promise<ProviderState>
   refreshYandex(): Promise<ProviderState>
-  dpiStatus(): Promise<DpiStatus>
-  dpiSet(on: boolean): Promise<DpiStatus>
   log(message: string, data?: unknown): void
   logPath(): Promise<string>
   openLog(): Promise<string>

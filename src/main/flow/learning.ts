@@ -1,4 +1,4 @@
-import type { FlowSound } from '../../shared/flowSound'
+import { soundFields, confidenceOf, type FlowSound } from '../../shared/flowSound'
 import type { FlowDiagnostics } from '../../shared/flowSettings'
 
 export function diagnostics(): FlowDiagnostics {
@@ -41,9 +41,14 @@ export function validSound(input: unknown): input is FlowSound {
   const x = input as FlowSound
   return Boolean(
     x &&
+      (!x.reliability || soundFields.every(k => {
+        const n = x.reliability?.[k]
+        return n === undefined || (Number.isFinite(n) && n >= 0 && n <= 1)
+      })) &&
       [x.energy, x.bass, x.brightness, x.rhythm, x.dynamics].every(
         (n) => Number.isFinite(n) && n >= 0 && n <= 1
       ) &&
+      [x.valence,x.valenceConfidence].every(n=>n===undefined||Number.isFinite(n)&&n>=0&&n<=1) &&
       (x.confidence === undefined || (Number.isFinite(x.confidence) && x.confidence >= 0 && x.confidence <= 1)) &&
       Number.isInteger(x.key) &&
       x.key >= -1 &&
@@ -65,6 +70,10 @@ interface Exposure {
   plays: number
   cooling: number
 }
+interface Discovery {
+  at: number
+  returned?: boolean
+}
 
 const day = 86400000
 function faded(x: Exposure | undefined, now: number) {
@@ -74,6 +83,7 @@ function faded(x: Exposure | undefined, now: number) {
 
 export interface ModelData {
   origins: [string, Origin][]
+  discoveries?: [string, Discovery][]
   exposure: [string, Exposure][]
   weights: number[]
   examples: number
@@ -91,6 +101,7 @@ function bounded<T>(map: Map<string, T>, id: string, value: T, max: number): voi
 /** Online logistic regression. Only actual feedback updates weights. */
 export class LocalModel {
   origins = new Map<string, Origin>()
+  discoveries = new Map<string, Discovery>()
   exposure = new Map<string, Exposure>()
   weights: number[] = []
   examples = 0
@@ -111,6 +122,13 @@ export class LocalModel {
           (x.source === undefined || typeof x.source === 'string')
         )
           this.origins.set(pair[0], x)
+      }
+    for (const [key,x] of this.origins)
+      if (x.discoveredAt && Number.isFinite(x.discoveredAt)) this.discoveries.set(key,{at:x.discoveredAt})
+    if (Array.isArray(data.discoveries))
+      for (const pair of data.discoveries.slice(-3000)) {
+        if (!Array.isArray(pair) || typeof pair[0]!=='string' || !Number.isFinite(pair[1]?.at)) continue
+        bounded(this.discoveries,pair[0],{at:pair[1].at,returned:pair[1].returned===true},3000)
       }
     if (Array.isArray(data.exposure))
       for (const pair of data.exposure.slice(-8000)) {
@@ -138,6 +156,7 @@ export class LocalModel {
   save(): ModelData {
     return {
       origins: [...this.origins],
+      discoveries: [...this.discoveries],
       exposure: [...this.exposure],
       weights: [...this.weights],
       examples: this.examples,
@@ -147,14 +166,39 @@ export class LocalModel {
     }
   }
   sound(id: string, x: FlowSound): void {
-    if ((this.sounds.get(id)?.confidence ?? 0) > (x?.confidence ?? 1)) return
-    if (validSound(x)) bounded(this.sounds, id, x, 3000)
+    if (!validSound(x)) return
+    const old = this.sounds.get(id)
+    const merged = {...x, reliability:{...x.reliability}, provenance:{...x.provenance}}
+    for (const field of soundFields) {
+      if (old && confidenceOf(old,field) > confidenceOf(x,field)) {
+        Object.assign(merged, {[field]:old[field]})
+        merged.reliability[field] = confidenceOf(old,field)
+        if (field === 'valence') merged.valenceConfidence = old.valenceConfidence
+        merged.provenance[field] = old.provenance?.[field] ?? 'player'
+      } else if (confidenceOf(x,field)) {
+        merged.reliability[field] = confidenceOf(x,field)
+        merged.provenance[field] = x.provenance?.[field] ?? 'player'
+      }
+    }
+    if (old) merged.confidence = Math.max(old.confidence ?? 1, x.confidence ?? 1)
+    bounded(this.sounds, id, merged, 3000)
   }
   hear(key: string): void {
     bounded(this.heard, key, Date.now(), 6000)
   }
   discover(key: string, origin: Origin) {
-    if (!this.heard.has(key) && !this.origins.has(key)) bounded(this.origins, key, {...origin,discoveredAt:Date.now()}, 3000)
+    if (this.heard.has(key) || this.origins.has(key) || this.discoveries.has(key)) return
+    const at = Date.now()
+    bounded(this.origins, key, {...origin,discoveredAt:at}, 3000)
+    bounded(this.discoveries,key,{at},3000)
+  }
+  // The first deliberate replay consumes training features. The return window
+  // is independent and survives both an early replay and a restart.
+  delayedReturn(key:string, now=Date.now()) {
+    const hit = this.discoveries.get(key)
+    if (!hit || hit.returned || now-hit.at<2*day || now-hit.at>7*day) return false
+    hit.returned = true
+    return true
   }
   revisit(key: string) {
     const origin = this.origins.get(key)
